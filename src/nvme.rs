@@ -1,0 +1,404 @@
+//! QEMU-only NVMe polling driver. Writes restricted to two separately scoped fixture sectors.
+use core::{arch::asm, ptr::{read_volatile, write_volatile}};
+use crate::{block::{Backend, Device, Error, Geometry, WriteBackend}, memory::EarlyAllocator,
+    paging::{self, MmioPage}, pci, serial, timer, uefi::MemoryMap};
+const DEPTH: u32 = 4;
+const BLOCKS: u64 = 143905;
+const PAGE: u64 = 4096;
+const SCRATCH_LBA: u64 = 8190;
+const NOTE_LBA: u64 = 293;
+const SETTINGS_LBA: u64 = 294;
+fn log(label: &str, value: u64) { serial::write(label); serial::number(value); serial::line(""); }
+unsafe fn load(base: u64, offset: u64) -> u32 { read_volatile((base + offset) as *const u32) }
+unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset) as *mut u32, v); }
+unsafe fn byte(base: u64, offset: u64) -> u8 { read_volatile((base+offset) as *const u8) }
+unsafe fn clear(base: u64) { for i in 0..PAGE/4 { store(base, i*4, 0); } }
+unsafe fn fence() { asm!("mfence", options(nostack, preserves_flags)); }
+struct Queue { sq: u64, cq: u64, id: u32, tail: u32, head: u32, phase: u32, cid: u32 }
+impl Queue {
+    fn new(sq: u64, cq: u64, id: u32) -> Self { Self { sq, cq, id, tail:0, head:0, phase:1, cid:0 } }
+    unsafe fn submit(&mut self, regs: &MmioPage, db: &MmioPage, mut cmd: [u32;16]) -> bool {
+        self.cid = (self.cid + 1) & 0xffff;
+        cmd[0] |= self.cid << 16;
+        for (i,v) in cmd.iter().enumerate() { store(self.sq, u64::from(self.tail)*64+i as u64*4, *v); }
+        fence();
+        self.tail = (self.tail+1)%DEPTH;
+        if !db.write32(self.id as usize*8, self.tail) { return false; }
+        let start = timer::tsc(); let rate = timer::calibrated_tsc_rate();
+        if rate == 0 { return false; }
+        let cqe = u64::from(self.head)*16;
+        while timer::tsc().wrapping_sub(start) < rate.saturating_mul(3) {
+            if regs.read32(0x1c).unwrap_or(2) & 2 != 0 { return false; }
+            let status = load(self.cq, cqe+12);
+            if (status >> 16)&1 == self.phase {
+                fence(); let sq = load(self.cq,cqe+8);
+                let valid = status & 0xffff == self.cid && (status >> 17)&0x7ff == 0
+                    && sq >> 16 == self.id && sq & 0xffff == self.tail;
+                if !valid { log("NVME CQ STATUS: ", status as u64); log("NVME CQ SQ: ", sq as u64); return false; }
+                self.head = (self.head+1)%DEPTH;
+                if self.head == 0 { self.phase ^= 1; }
+                return db.write32(self.id as usize*8+4, self.head);
+            }
+            core::hint::spin_loop();
+        }
+        serial::line("NVME COMMAND TIMEOUT"); false
+    }
+}
+fn command(op: u32, nsid: u32, prp: u64, dw10: u32, dw11: u32, dw12: u32) -> [u32;16] {
+    let mut c = [0;16]; c[0]=op; c[1]=nsid; c[6]=prp as u32; c[7]=(prp>>32) as u32;
+    c[10]=dw10; c[11]=dw11; c[12]=dw12; c
+}
+unsafe fn ready(regs: &MmioPage, enabled: bool) -> bool {
+    let start=timer::tsc(); let rate=timer::calibrated_tsc_rate();
+    if rate == 0 { return false; }
+    while timer::tsc().wrapping_sub(start) < rate.saturating_mul(5) {
+        let s=regs.read32(0x1c).unwrap_or(u32::MAX);
+        if s & 2 != 0 && enabled { return false; }
+        if (s & 1 != 0)==enabled { return true; }
+        core::hint::spin_loop();
+    }
+    false
+}
+unsafe fn reg64(regs: &MmioPage, offset: usize, value: u64) -> bool {
+    regs.write32(offset,value as u32) && regs.write32(offset+4,(value>>32) as u32)
+}
+struct Nvme<'a> { regs:&'a MmioPage, db:&'a MmioPage, io:Queue, data:u64, commands:u32, failed:bool, write_target:u64 }
+impl Backend for Nvme<'_> {
+    fn geometry(&self)->Geometry { Geometry { blocks:BLOCKS,block_bytes:512,max_transfer:2 } }
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut [u8])->Result<(),Error> {
+        if self.failed { return Err(Error::Io); }
+        if count==0 || count>2 || lba>=BLOCKS || u64::from(count)>BLOCKS-lba || dst.len()!=count as usize*512 { return Err(Error::Range); }
+        unsafe {
+            for i in 0..PAGE { write_volatile((self.data+i) as *mut u8,0xa5); }
+            self.commands+=1;
+            let c=command(2,1,self.data,lba as u32,(lba>>32) as u32,count-1);
+            if !self.io.submit(self.regs,self.db,c) || (dst.len() as u64..PAGE).any(|i|byte(self.data,i)!=0xa5) {
+                self.failed=true; return Err(Error::Io);
+            }
+            for (i,b) in dst.iter_mut().enumerate() { *b=byte(self.data,i as u64); }
+        }
+        Ok(())
+    }
+}
+impl WriteBackend for Nvme<'_> {
+    fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),Error>{
+        if self.failed {return Err(Error::Io);}
+        // Only the explicitly selected fixture sector is writable.
+        if lba!=self.write_target || count!=1 {return Err(Error::Range);}
+        if src.len()!=512 {return Err(Error::Buffer);}
+        unsafe {
+            for i in 0..PAGE {write_volatile((self.data+i) as *mut u8,0xa5);}
+            for (i,&v) in src.iter().enumerate(){write_volatile((self.data+i as u64) as *mut u8,v);}
+            self.commands+=1;
+            // NVM Write, namespace 1, one block, FUA. No PRP2 needed.
+            if !self.io.submit(self.regs,self.db,command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30))
+                || !src.iter().enumerate().all(|(i,&v)|byte(self.data,i as u64)==v)
+                || (512..PAGE).any(|i|byte(self.data,i)!=0xa5){self.failed=true;return Err(Error::Io);}
+        }
+        Ok(())
+    }
+    fn flush_raw(&mut self)->Result<(),Error>{
+        if self.failed {return Err(Error::Io);}
+        self.commands+=1;
+        if !unsafe {self.io.submit(self.regs,self.db,command(0,1,0,0,0,0))}{self.failed=true;return Err(Error::Io);}
+        Ok(())
+    }
+}
+#[inline(never)]
+unsafe fn open<'a>(regs:&'a MmioPage,db:&'a MmioPage,p:[u64;5])->Option<Nvme<'a>> {
+    let cap= u64::from(regs.read32(0).unwrap_or(0)) | (u64::from(regs.read32(4).unwrap_or(0))<<32);
+    let vs=regs.read32(8).unwrap_or(0);
+    log("NVME CAP: ",cap); log("NVME VERSION: ",vs as u64);
+    // NVM command set, 4 KiB MPS, 4 byte doorbell stride, >=4 entries.
+    if cap&0xffff < u64::from(DEPTH-1) || cap&(1<<37)==0 || (cap>>32)&15!=0 || (cap>>48)&15!=0 || vs>>16==0 { return None; }
+    serial::line("NVME_CAP_SELF_TEST_OK");
+    if !regs.write32(0x14,0) || !ready(regs,false) { return None; }
+    serial::line("NVME_RESET_SELF_TEST_OK");
+    for &page in &p { clear(page); }
+    let [asq,acq,iosq,iocq,data]=p;
+    if !regs.write32(0x0c,u32::MAX) || !regs.write32(0x24,(DEPTH-1)|((DEPTH-1)<<16))
+        || !reg64(regs,0x28,asq) || !reg64(regs,0x30,acq) { return None; }
+    fence();
+    if !regs.write32(0x14,0x0046_0001) || !ready(regs,true) { return None; }
+    serial::line("NVME_ADMIN_QUEUE_SELF_TEST_OK");
+    let mut admin=Queue::new(asq,acq,0);
+    if !admin.submit(regs,db,command(6,0,data,1,0,0)) { return None; }
+    let serial_ok=b"ZEROOSNVME".iter().enumerate().all(|(i,&b)| byte(data,4+i as u64)==b);
+    let nn=load(data,516);
+    log("NVME NAMESPACES: ",nn as u64);
+    serial::write("NVME MODEL: "); for i in 24..64 { let b=byte(data,i); if !(32..=126).contains(&b) { return None; } serial::write_byte(b); } serial::line("");
+    if !serial_ok || nn==0 { return None; }
+    serial::line("NVME_IDENTIFY_CONTROLLER_SELF_TEST_OK");
+    clear(data);
+    if !admin.submit(regs,db,command(6,1,data,0,0,0)) { return None; }
+    let nsze=u64::from(load(data,0)) | (u64::from(load(data,4))<<32);
+    let flbas=byte(data,26);
+    if flbas & 0xf0 !=0 || flbas&15 > byte(data,25) { return None; }
+    let lbaf=load(data,128+u64::from(flbas&15)*4);
+    log("NVME NAMESPACE BLOCKS: ",nsze); log("NVME LBA FORMAT: ",lbaf as u64);
+    if nsze!=BLOCKS || lbaf&0xffff!=0 || (lbaf>>16)&255!=9 { return None; }
+    serial::line("NVME_IDENTIFY_NAMESPACE_SELF_TEST_OK");
+    // Set number of queues (one SQ and one CQ, zero based), create CQ/SQ.
+    if !admin.submit(regs,db,command(9,0,0,7,0,0))
+        || !admin.submit(regs,db,command(5,0,iocq,1|((DEPTH-1)<<16),1,0))
+        || !admin.submit(regs,db,command(1,0,iosq,1|((DEPTH-1)<<16),0x0001_0001,0)) { return None; }
+    if admin.phase!=0 || admin.head!=1 { return None; }
+    serial::line("NVME_IO_QUEUE_SELF_TEST_OK");
+    Some(Nvme { regs,db,io:Queue::new(iosq,iocq,1),data,commands:0,failed:false,write_target:u64::MAX })
+}
+#[inline(never)]
+unsafe fn run(regs:&MmioPage,db:&MmioPage,p:[u64;5], app:&mut [u8], app_len:&mut usize,catalog:&mut crate::files::Catalog)->bool {
+    let Some(backend)=open(regs,db,p) else {return false;};
+    let Ok(mut dev)=Device::new(backend) else {return false;};
+    let mut out=[0u8;1024]; let mut scratch=[0u8;512];
+    if dev.capacity()!=Ok(73679360) { return false; }
+    for lba in [7u64,23,7,24,7] {
+        let count=if lba==23 {2} else {1}; let bytes=count as usize*512;
+        if dev.read_blocks(lba,count,&mut out[..bytes]).is_err() { return false; }
+        if !out[..bytes].iter().enumerate().all(|(i,&v)| v==((lba+i as u64/512)*31+(i as u64%512)*17+((i as u64%512)>>8)*13) as u8) { return false; }
+    }
+    if dev.read_at(23*512+500,&mut out[..40],&mut scratch).is_err() { return false; }
+    if !out[..40].iter().enumerate().all(|(i,&v)| { let j=500+i as u64; v==((23+j/512)*31+(j%512)*17+((j%512)>>8)*13) as u8 }) { return false; }
+    if dev.read_blocks(BLOCKS,1,&mut out[..512])!=Err(Error::Range) { return false; }
+    let backend=dev.into_inner();
+    log("NVME READ COMMANDS: ",backend.commands as u64);
+    log("NVME IO CQ HEAD: ",backend.io.head as u64);
+    if backend.commands!=7 || backend.io.head!=3 || backend.io.phase!=0 { return false; }
+    serial::line("NVME_READ_SELF_TEST_OK"); serial::line("NVME_QUEUE_WRAP_SELF_TEST_OK"); serial::line("NVME_BLOCK_SELF_TEST_OK");
+    let Ok(mut dev)=Device::new(backend) else {return false;};
+    if !crate::fat16::self_test(&mut dev) {serial::line("FAT16_SELF_TEST_FAILED");return false;}
+    if !crate::fat32::self_test(&mut dev) {serial::line("FAT32_SELF_TEST_FAILED");return false;}
+    let Some(part)=crate::gpt::self_test(&mut dev) else {serial::line("GPT_SELF_TEST_FAILED");return false;};
+    let Ok(mut dev)=crate::gpt::volume(&mut dev,part) else {return false;};
+    let Some(n)=crate::vfs::boot_test(&mut dev,catalog,app) else {serial::line("VFS_SELF_TEST_FAILED");return false;};
+    *app_len=n;
+    log("DISK APP BYTES: ",n as u64);
+    serial::line("DISK_APP_READ_SELF_TEST_OK");
+    true
+}
+// Keep the same controller, DMA mappings, GPT validation, FAT16 and VFS.
+// Normal boot reads only the required catalog and cached executable.
+unsafe fn load_boot_data(regs:&MmioPage,db:&MmioPage,p:[u64;5],app:&mut[u8],catalog:&mut crate::files::Catalog)->Option<usize> {
+    let backend=open(regs,db,p)?;
+    let mut disk=Device::new(backend).ok()?;
+    let part=crate::gpt::runtime_partition(&mut disk,0)?;
+    let mut volume=crate::gpt::volume(&mut disk,part).ok()?;
+    let mut fs=crate::fat16::Fat16::mount_at(&mut volume,0).ok()?;
+    let mut vfs=crate::vfs::Vfs::new();
+    vfs.mount("nvme",&mut fs).ok()?;
+    let n=crate::vfs::load_catalog_app(&mut vfs,catalog,app)?;
+    serial::line("NVME_NORMAL_BOOT_DATA_OK");
+    Some(n)
+}
+pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mut [u8],app_len:&mut usize,catalog:&mut crate::files::Catalog,diagnostic:bool)->Option<Runtime> {
+    let Some(bar)=pci::nvme_bar(map) else { serial::line("NVME PCI BAR unavailable"); return None; };
+    log("NVME MMIO BASE: ",bar);
+    let mut pages=[0u64;5];
+    for p in &mut pages { let Some(base)=allocator.reserve(1) else { return None; }; if !paging::dma_identity_page(base) { return None; } *p=base; }
+    serial::line("NVME_DMA_FRAMES_SELF_TEST_OK");
+    if !pci::nvme_enable_dma(true) { return None; }
+    let ok=paging::with_nvme_mmio(bar,|regs,db| {
+        let passed=if diagnostic { run(regs,db,pages,app,app_len,catalog) }
+            else { load_boot_data(regs,db,pages,app,catalog).map(|n|{*app_len=n;}).is_some() };
+        // Never release reserved DMA memory, even on failure.
+        let stopped=regs.write32(0x14,0) && ready(regs,false);
+        if stopped { serial::line("NVME_STOP_SELF_TEST_OK"); }
+        passed && stopped
+    });
+    let disabled=pci::nvme_enable_dma(false);
+    if !ok || !disabled {return None;}
+    Some(Runtime {bar,pages,root:paging::current_cr3(),failed:false})
+}
+
+/// Private QEMU fixture only. Owned by BSP console after the AP STOP handshake.
+/// Each request maps registers, reinitializes queues, reads, and quiesces DMA.
+/// Never reuses reserved pages after transport failure. Only write_check may write the fixture.
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, failed:bool }
+impl Runtime {
+    fn with_device<T>(&mut self, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+        self.with_device_mode(u64::MAX,operation)
+    }
+    #[inline(never)]
+    fn with_device_mode<T>(&mut self, target:u64, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+        use crate::vfs::Error as E;
+        let flags:u64;
+        unsafe {asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));}
+        if self.failed || flags&0x200!=0 || unsafe {paging::current_cr3()}!=self.root {return Err(E::Io);}
+        let mut result=Err(E::Io);
+        let mut transport_ok=false;
+        unsafe {
+            if !pci::nvme_enable_dma(true) {self.failed=true;let _=pci::nvme_enable_dma(false);return Err(E::Io);}
+            let mapped=paging::with_nvme_mmio(self.bar,|regs,db| {
+                if let Some(mut backend)=open(regs,db,self.pages) {
+                    backend.write_target=target;
+                    if let Ok(mut dev)=Device::new(backend) {
+                        result=operation(&mut dev);
+                        let backend=dev.into_inner();
+                        transport_ok=!backend.failed && backend.commands>0;
+                        log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);
+                    }
+                }
+                regs.write32(0x14,0) && ready(regs,false)
+            });
+            let disabled=pci::nvme_enable_dma(false);
+            if !mapped || !disabled || !transport_ok {self.failed=true;return Err(E::Io);}
+        }
+        serial::line("STORAGE_LIVE_STOP_OK");
+        result
+    }
+    pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
+        use crate::vfs::{self,Error as E};
+        let (mount,_)=vfs::split(path)?;
+        let index=match mount {"nvme"=>0,"fat32"=>1,"ntfs"=>2,"exfat"=>3,_=>return Err(E::Mount)};
+        self.with_device(|disk| {
+            let part=crate::gpt::runtime_partition(disk,index).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            // Exactly one volume is borrowed at a time; the VFS handles file names.
+            match index {
+                0=>{let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;let mut v=crate::vfs::Vfs::new();v.mount("nvme",&mut fs)?;v.read(path,out)},
+                1=>{let mut fs=crate::fat32::Fat32::mount(&mut dev,0)?;let mut v=crate::vfs::Vfs::new();v.mount("fat32",&mut fs)?;v.read(path,out)},
+                2=>{let mut fs=crate::ntfs::Ntfs::mount(&mut dev)?;let mut v=crate::vfs::Vfs::new();v.mount("ntfs",&mut fs)?;v.read(path,out)},
+                3=>{let mut fs=crate::exfat::Exfat::mount(&mut dev)?;let mut v=crate::vfs::Vfs::new();v.mount("exfat",&mut fs)?;v.read(path,out)},
+                _=>Err(E::Mount)
+            }
+        })
+    }
+    pub fn refresh(&mut self)->Result<crate::files::Catalog,crate::vfs::Error> {
+        use crate::vfs::Error as E;
+        self.with_device(|disk| {
+            let part=crate::gpt::runtime_partition(disk,0).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;
+            let mut v=crate::vfs::Vfs::new();v.mount("nvme",&mut fs)?;
+            let mut catalog=crate::files::Catalog::new();let mut buffer=[0;8192];
+            if !crate::files::snapshot(&mut v,"nvme",&mut catalog,&mut buffer){return Err(E::Format);}
+            Ok(catalog)
+        })
+    }
+}
+
+fn write_pattern(seed:u8)->[u8;512]{
+    let mut b=[0;512];for (i,v) in b.iter_mut().enumerate(){*v=(i as u8).wrapping_mul(37).wrapping_add(seed);}b
+}
+fn scratch_guards<B:Backend>(disk:&mut Device<B>)->Result<(),crate::vfs::Error>{
+    use crate::vfs::Error as E;
+    let mut b=[0;512];
+    for (lba,mul,seed) in [(SCRATCH_LBA-1,13u8,0x71u8),(SCRATCH_LBA+1,19u8,0xb3u8)]{
+        disk.read_blocks(lba,1,&mut b).map_err(|_|E::Io)?;
+        if !b.iter().enumerate().all(|(i,&v)|v==(i as u8).wrapping_mul(mul).wrapping_add(seed)){return Err(E::Format);}
+    }
+    Ok(())
+}
+impl Runtime {
+    // Writes a known pattern to one sector of the disposable snapshot only.
+    // Two separate controller sessions prove data survives a controller reset.
+    pub fn write_check(&mut self)->Result<u32,crate::vfs::Error>{
+        let result=self.write_check_inner();
+        if result.is_err(){self.failed=true;}
+        result
+    }
+    fn write_check_inner(&mut self)->Result<u32,crate::vfs::Error>{
+        use crate::vfs::Error as E;
+        let expected=self.with_device_mode(SCRATCH_LBA,|disk|{
+            if !crate::gpt::scratch_allowed(disk){return Err(E::Format);}
+            scratch_guards(disk)?;
+            let mut old=[0;512];disk.read_blocks(SCRATCH_LBA,1,&mut old).map_err(|_|E::Io)?;
+            let a=write_pattern(0x53);let b=write_pattern(0xb9);
+            let next=if old==[0;512] || old==b {a} else if old==a {b} else {return Err(E::Format);};
+            serial::line("STORAGE_WRITE_TARGET_OK");
+            // Both the block interface and backend must reject invalid requests.
+            if disk.write_blocks(SCRATCH_LBA-1,1,&next)!=Err(Error::Range)
+                || disk.write_blocks(SCRATCH_LBA+1,1,&next)!=Err(Error::Range)
+                || disk.write_blocks(SCRATCH_LBA,2,&[0;1024])!=Err(Error::Range)
+                || disk.write_blocks(SCRATCH_LBA,1,&next[..511])!=Err(Error::Buffer)
+                || disk.write_blocks(BLOCKS,1,&next)!=Err(Error::Range){return Err(E::Io);}
+            serial::line("STORAGE_WRITE_BOUNDS_OK");
+            disk.write_blocks(SCRATCH_LBA,1,&next).map_err(|_|E::Io)?;
+            serial::line("STORAGE_WRITE_DMA_OK");
+            disk.flush().map_err(|_|E::Io)?;
+            serial::line("STORAGE_WRITE_FLUSH_OK");
+            Ok(next)
+        })?;
+        // First session has already disabled bus mastering and unmapped MMIO.
+        self.with_device(|disk|{
+            if !crate::gpt::scratch_allowed(disk){return Err(E::Format);}
+            let mut actual=[0;512];disk.read_blocks(SCRATCH_LBA,1,&mut actual).map_err(|_|E::Io)?;
+            if actual!=expected{return Err(E::Io);}
+            serial::line("STORAGE_WRITE_REOPEN_OK");
+            scratch_guards(disk)?;
+            serial::line("STORAGE_WRITE_GUARDS_OK");
+            let mut checksum=2166136261u32;
+            for v in actual{checksum=(checksum^u32::from(v)).wrapping_mul(16777619);}
+            Ok(checksum)
+        })
+    }
+}
+
+impl Runtime {
+    /// Overwrite a single preallocated FAT16 file, fixed at 64 bytes.
+    /// Never updates directory metadata or FAT allocation tables.
+    pub fn save_note(&mut self,text:&[u8])->Result<u32,crate::vfs::Error>{
+        use crate::vfs::Error as E;
+        if text.is_empty() || text.len()>64 || !text.iter().all(|b|(32..=126).contains(b)){return Err(E::Buffer);}
+        let mut expected=[0u8;512];expected[..64].fill(b' ');expected[..text.len()].copy_from_slice(text);
+        let result=self.save_note_inner(&expected);
+        if result.is_err(){self.failed=true;} result
+    }
+    fn save_note_inner(&mut self,expected:&[u8;512])->Result<u32,crate::vfs::Error>{
+        use crate::vfs::Error as E;
+        self.with_device_mode(NOTE_LBA,|disk|{
+            if !crate::gpt::scratch_allowed(disk) || crate::fat16::note_target(disk)?!=NOTE_LBA {return Err(E::Format);}
+            let mut old=[0u8;512];disk.read_blocks(NOTE_LBA,1,&mut old).map_err(|_|E::Io)?;
+            if old[64..].iter().any(|&v|v!=0) || !old[..64].iter().all(|v|(32..=126).contains(v)){return Err(E::Format);}
+            serial::line("FILE_SAVE_TARGET_OK");
+            if disk.write_blocks(NOTE_LBA-1,1,expected)!=Err(Error::Range) || disk.write_blocks(NOTE_LBA+1,1,expected)!=Err(Error::Range) || disk.write_blocks(SCRATCH_LBA,1,expected)!=Err(Error::Range){return Err(E::Io);}
+            serial::line("FILE_SAVE_BOUNDS_OK");
+            disk.write_blocks(NOTE_LBA,1,expected).map_err(|_|E::Io)?;
+            disk.flush().map_err(|_|E::Io)?;
+            serial::line("FILE_SAVE_FLUSH_OK");Ok(())
+        })?;
+        // Independent, read-only session: compare all 512 bytes and ordinary VFS file read.
+        self.with_device(|disk|{
+            let part=crate::gpt::runtime_partition(disk,0).ok_or(E::Format)?;
+            let mut actual=[0u8;512];disk.read_blocks(NOTE_LBA,1,&mut actual).map_err(|_|E::Io)?;
+            if &actual!=expected{return Err(E::Io);}
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;let mut v=crate::vfs::Vfs::new();v.mount("nvme",&mut fs)?;
+            let mut out=[0u8;64];if v.read("/nvme/SAVE.TXT",&mut out)!=Ok(64) || out[..]!=expected[..64]{return Err(E::Io);}
+            serial::line("FILE_SAVE_REOPEN_OK");
+            Ok(out.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619)))
+        })
+    }
+    pub fn save_settings(&mut self, value:crate::settings::Settings)->Result<(),crate::vfs::Error>{
+        use crate::vfs::Error as E;
+        let expected=value.sector();
+        let result:Result<(),E>=(|| {
+            self.with_device_mode(SETTINGS_LBA,|disk|{
+                if !crate::gpt::scratch_allowed(disk) || crate::fat16::settings_target(disk)?!=SETTINGS_LBA {return Err(E::Format);}
+                let mut old=[0u8;512];disk.read_blocks(SETTINGS_LBA,1,&mut old).map_err(|_|E::Io)?;
+                if old[64..].iter().any(|&v|v!=0) || crate::settings::Settings::decode(&old[..64]).is_none(){return Err(E::Format);}
+                if disk.write_blocks(NOTE_LBA,1,&expected)!=Err(Error::Range) || disk.write_blocks(SETTINGS_LBA+1,1,&expected)!=Err(Error::Range){return Err(E::Io);}
+                serial::line("SETTINGS_WRITE_BOUNDS_OK");
+                disk.write_blocks(SETTINGS_LBA,1,&expected).map_err(|_|E::Io)?;
+                disk.flush().map_err(|_|E::Io)?;
+                Ok(())
+            })?;
+            self.with_device(|disk|{
+                let part=crate::gpt::runtime_partition(disk,0).ok_or(E::Format)?;
+                let mut actual=[0u8;512];disk.read_blocks(SETTINGS_LBA,1,&mut actual).map_err(|_|E::Io)?;
+                if actual!=expected{return Err(E::Io);}
+                let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+                let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;let mut v=crate::vfs::Vfs::new();v.mount("nvme",&mut fs)?;
+                let mut out=[0u8;64];if v.read("/nvme/CONFIG.TXT",&mut out)!=Ok(64) || crate::settings::Settings::decode(&out)!=Some(value){return Err(E::Io);}
+                serial::line("SETTINGS_WRITE_REOPEN_OK");Ok(())
+            })
+        })();
+        if result.is_err(){self.failed=true;} result
+    }
+    pub fn load_settings(&mut self)->Result<crate::settings::Settings,crate::vfs::Error>{
+        let mut out=[0u8;64];
+        if self.read("/nvme/CONFIG.TXT",&mut out)?!=64{return Err(crate::vfs::Error::Format);}
+        crate::settings::Settings::decode(&out).ok_or(crate::vfs::Error::Format)
+    }
+
+}

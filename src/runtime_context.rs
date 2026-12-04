@@ -1,0 +1,80 @@
+//! CPU-local kernel entry/return lanes, exercised after terminal readiness.
+//! No user execution, migration, allocator, or shared device access here.
+use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, ptr::{addr_of_mut, read_volatile, write_volatile}, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
+use crate::{cpu, paging, smp::MAX_CPUS, thread::{self, Context, Stack}};
+
+struct Lane {
+    owner: AtomicUsize,
+    tag: AtomicU64,
+    phase: AtomicUsize,
+    dispatcher: UnsafeCell<Context>,
+    worker: UnsafeCell<Context>,
+    stack: UnsafeCell<Stack>,
+}
+// All non-atomic fields belong to the claimed CPU, with IF=0. The coordinator
+// only sees mailbox completion, never another CPU's saved context.
+unsafe impl Sync for Lane {}
+impl Lane {
+    const fn new() -> Self { Self { owner: AtomicUsize::new(0), tag: AtomicU64::new(0),
+        phase: AtomicUsize::new(0), dispatcher: UnsafeCell::new(Context::ZERO),
+        worker: UnsafeCell::new(Context::ZERO), stack: UnsafeCell::new(Stack::ZERO) } }
+}
+static LANES: [Lane; MAX_CPUS] = [const { Lane::new() }; MAX_CPUS];
+fn cpu_id() -> usize { (__cpuid(1).ebx >> 24) as usize }
+#[inline(always)]
+fn stack_pointer() -> u64 {
+    let sp: u64;
+    unsafe { asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)); }
+    sp
+}
+fn on_stack(lane: &Lane, addr: u64) -> bool {
+    let base = lane.stack.get() as u64;
+    addr >= base && addr < base + thread::STACK_BYTES as u64
+}
+fn park() -> ! { loop { unsafe { asm!("cli", "hlt", options(nostack)); } } }
+fn finish(lane: &Lane, phase: usize) -> ! {
+    lane.phase.store(phase, Ordering::Release);
+    unsafe { thread::switch(lane.worker.get(), lane.dispatcher.get()); }
+    park()
+}
+extern "efiapi" fn worker() -> ! {
+    let id = cpu_id()+1;
+    let Some(lane) = LANES.iter().find(|l| l.owner.load(Ordering::Acquire)==id) else { park(); };
+    let tag = lane.tag.load(Ordering::Relaxed);
+    let mut local = 0u64;
+    let ptr = addr_of_mut!(local);
+    unsafe { write_volatile(ptr,tag); }
+    for phase in 1..=2usize {
+        if cpu_id()+1 != id || !on_stack(lane,stack_pointer()) || !on_stack(lane,ptr as u64)
+            || unsafe { read_volatile(ptr) } != tag+phase as u64-1 { finish(lane,usize::MAX); }
+        unsafe { write_volatile(ptr,tag+phase as u64); }
+        lane.phase.store(phase,Ordering::Release);
+        if unsafe { thread::probe(lane.worker.get(),lane.dispatcher.get(),tag^phase as u64) } != 1 { finish(lane,usize::MAX); }
+    }
+    if unsafe { read_volatile(ptr) } != tag+2 || cpu_id()+1 != id { finish(lane,usize::MAX); }
+    finish(lane,3)
+}
+/// Three dispatch/return pairs per CPU, with register checks on both ends.
+/// Each invocation starts a fresh worker on the reusable CPU-owned stack.
+pub(crate) unsafe fn run(index: usize, id: u8, epoch: u64) -> bool {
+    let Some(lane) = LANES.get(index) else { return false; };
+    if cpu_id()!=id as usize || !cpu::runtime_entry_state(index)
+        || lane.owner.compare_exchange(0,id as usize+1,Ordering::AcqRel,Ordering::Acquire).is_err() { return false; }
+    let root = paging::current_cr3();
+    let before = stack_pointer();
+    let tag = 0x51ac_0000_0000_0000u64 | ((epoch & 0xffff_ffff) << 16) | ((index as u64) << 8);
+    lane.tag.store(tag,Ordering::Relaxed);
+    lane.phase.store(0,Ordering::Relaxed);
+    lane.worker.get().write(Context::ZERO);
+    thread::prepare(lane.worker.get(),lane.stack.get(),worker);
+    for phase in 1..=3usize {
+        if thread::probe(lane.dispatcher.get(),lane.worker.get(),tag+phase as u64)!=1
+            || lane.phase.load(Ordering::Acquire)!=phase || cpu_id()!=id as usize
+            || paging::current_cr3()!=root || stack_pointer()!=before { return false; }
+    }
+    // Never release ownership until the last worker is suspended forever and
+    // the dispatcher is back on its original stack and address space.
+    if !cpu::runtime_entry_state(index) { return false; }
+    lane.owner.store(0,Ordering::Release);
+    true
+}

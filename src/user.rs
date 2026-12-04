@@ -1,0 +1,1318 @@
+//! Trusted Ring-3 tasks on BSP, APs stopped; interrupts enabled only in timed user slices.
+//! Bounded syscall ABI for one trusted payload; not a general process sandbox.
+use core::{arch::{asm, naked_asm}, ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}};
+use crate::{cpu, memory::EarlyAllocator, paging, serial};
+
+const PAYLOAD: &[u8] = include_bytes!("user_payload.bin");
+const EXIT_RETURN_OFFSET: u64 = 268;
+const MAGIC: u64 = 0x5a45_4f52_494e_4733;
+static mut ACTIVE_PID: u64 = 1;
+static mut KERNEL_SP: u64 = 0;
+static mut CODE_VA: u64 = 0;
+static mut PROTECTED_VA: u64 = 0;
+static mut FAULTS: u64 = 0;
+// BSP only, IF=0, no concurrent writers. [pid, unknown, writes, bad address, bad length].
+static mut CALLS: [u64; 5] = [0; 5];
+static mut USER_PHYS: [u64; 2] = [0; 2];
+
+static mut GFX_BATCH: Option<crate::graphics::Batch> = None;
+static mut USER_EXTRA: [u64; 16] = [0; 16];
+
+fn user_read_phys(base: u64, ptr: u64, phys: &[u64; 2], extra: &[u64; 16]) -> Option<u64> {
+    let delta = ptr.checked_sub(base)?;
+    let page = delta / 4096;
+    let p = match page { 0 => phys[0], 2 => phys[1], 16..=31 => extra[(page-16) as usize], _ => return None };
+    if p == 0 { return None; }
+    p.checked_add(delta % 4096)
+}
+fn valid_user_read(base: u64, ptr: u64, len: u64, phys: &[u64; 2], extra: &[u64; 16]) -> bool {
+    let Some(end) = ptr.checked_add(len) else { return false; };
+    (ptr..end).all(|p| user_read_phys(base,p,phys,extra).is_some())
+}
+
+unsafe extern "efiapi" fn syscall_dispatch(number: u64, ptr: u64, len: u64) -> u64 {
+    let base = read_volatile(addr_of!(CODE_VA));
+    let phys = read_volatile(addr_of!(USER_PHYS));
+    let extra = read_volatile(addr_of!(USER_EXTRA));
+    if number == crate::graphics::SYSCALL {
+        // This capability is enabled only around the dedicated graphics process.
+        if let Some(mut batch) = read_volatile(addr_of!(GFX_BATCH)) {
+            let result = if len != crate::graphics::REQUEST_SIZE {batch.reject(-22)}
+                else if !valid_user_read(base,ptr,len,&phys,&extra) {batch.reject(-14)}
+                else {
+                    let mut raw=[0u8;20];
+                    for (i,b) in raw.iter_mut().enumerate(){
+                        let Some(p)=user_read_phys(base,ptr+i as u64,&phys,&extra) else {return -14i64 as u64;};
+                        *b=read_volatile(p as *const u8);
+                    }
+                    batch.push(raw)
+                };
+            write_volatile(addr_of_mut!(GFX_BATCH),Some(batch));
+            return result;
+        }
+        // Fall through to the existing ENOSYS accounting for other processes.
+    }
+    let (result, bucket) = match number {
+        39 => (read_volatile(addr_of!(ACTIVE_PID)), 0),
+        1 if len == 0 => (0, 2),
+        1 if len > 128 => (-22i64 as u64, 4),
+        1 if !valid_user_read(base, ptr, len, &phys, &extra) => (-14i64 as u64, 3),
+        1 => {
+            // Copy from the supervisor-only identity alias of the validated page.
+            // No direct user dereference (including when SMAP is enabled).
+            for i in 0..len {
+                let Some(source) = user_read_phys(base,ptr+i,&phys,&extra) else { return -14i64 as u64; };
+                serial::write_byte(read_volatile(source as *const u8));
+            }
+            (len, 2)
+        }
+        _ => (-38i64 as u64, 1),
+    };
+    let count = addr_of_mut!(CALLS).cast::<u64>().add(bucket);
+    write_volatile(count, read_volatile(count) + 1);
+    result
+}
+// Exit status, RIP, CS, RSP, SS, handler RSP
+static mut RETURN_FRAME: [u64; 6] = [0; 6];
+
+// EFI ABI: RCX=user RIP, RDX=user RSP, R8=supervisor probe VA.
+// Save caller nonvolatile registers and FPU/SSE before entering the fixed test payload.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn enter(_entry: u64, _stack: u64, _probe: u64) {
+    naked_asm!(
+        "pushfq", "push rbx", "push rbp", "push rdi", "push rsi",
+        "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 512", "fxsave64 [rsp]", "mov [rip + {saved}], rsp", "mov r9, rcx",
+        "push 0x2b", "push rdx", "push 2", "push 0x33", "push rcx",
+        "mov ax, 0x2b", "mov ds, ax", "mov es, ax",
+        "xor eax, eax", "xor ebx, ebx", "xor ecx, ecx", "xor edx, edx", "xor ebp, ebp",
+        "xor edi, edi", "xor esi, esi", "xor r10d, r10d", "xor r11d, r11d",
+        "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d", "iretq",
+        saved = sym KERNEL_SP,
+    );
+}
+
+// Exact expected user fault instructions only. Do not recover kernel faults or
+// arbitrary user faults. Hardware error frame: error, RIP, CS, RFLAGS, RSP, SS.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn user_pf() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 16], 0x33", "jne 9f",
+        "mov rax, cr2", "mov rcx, [rip + {code}]",
+        "cmp [rsp + 8], rcx", "jne 3f",
+        "cmp qword ptr [rsp], 5", "jne 9f",
+        "cmp rax, [rip + {probe}]", "jne 9f",
+        "cmp qword ptr [rip + {faults}], 0", "jne 9f",
+        "mov qword ptr [rip + {faults}], 1", "add qword ptr [rsp + 8], 3", "jmp 5f",
+        "3:", "add rcx, 3", "cmp [rsp + 8], rcx", "jne 9f",
+        "cmp qword ptr [rsp], 7", "jne 9f", "cmp rax, [rip + {code}]", "jne 9f",
+        "cmp qword ptr [rip + {faults}], 1", "jne 9f",
+        "mov qword ptr [rip + {faults}], 3", "add qword ptr [rsp + 8], 4",
+        "5:", "add rsp, 8", "iretq",
+        "9:", "jmp {fatal}",
+        code = sym CODE_VA, probe = sym PROTECTED_VA, faults = sym FAULTS, fatal = sym cpu::page_fault,
+    );
+}
+
+// P1 resumable context: trusted BSP-only slices; IF=1 only for timed user tasks.
+// Hardware return frame follows the 15 saved GPRs. The FX image is aligned.
+// No suspended kernel frames: a slice returns to the caller before another runs.
+#[repr(C, align(16))]
+struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool }
+static mut ACTIVE_CONTEXT: u64 = 0;
+static mut CONTEXT_YIELDED: u64 = 0;
+static mut CONTEXT_ENTRY_SP: u64 = 0;
+impl ResumeContext {
+    fn new(entry: u64, stack: u64) -> Self {
+        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false };
+        c.frame[15..].copy_from_slice(&[entry, 0x33, 2, stack, 0x2b]);
+        c.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        c.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        c
+    }
+    fn timed(entry: u64, stack: u64) -> Self {
+        let mut c = Self::new(entry, stack);
+        c.timed = true;
+        c.frame[17] |= 0x200;
+        c
+    }
+    fn valid(&self, p: &Process) -> bool {
+        self.frame[16] == 0x33 && self.frame[19] == 0x2b
+            && self.frame[17] & 0x202 == (if self.timed { 0x202 } else { 2 })
+            && self.frame[15] >= p.space.code && self.frame[15] < p.space.code + 4096
+            && self.frame[18] >= p.space.stack_top - 4096 && self.frame[18] <= p.space.stack_top
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "efiapi" fn resume_enter(_context: *mut ResumeContext) {
+    naked_asm!(
+        "pushfq", "push rbx", "push rbp", "push rdi", "push rsi",
+        "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 512", "fxsave64 [rsp]", "mov [rip + {saved}], rsp",
+        "mov rsi, rcx", "fxrstor64 [rsi + 160]", "sub rsp, 160",
+        "mov rdi, rsp", "mov ecx, 20", "cld", "rep movsq",
+        "mov ax, 0x2b", "mov ds, ax", "mov es, ax",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
+        saved = sym KERNEL_SP,
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "efiapi" fn yield_finish() {
+    naked_asm!(
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
+        "mov qword ptr [rip + {yielded}], 1",
+        "cmp qword ptr [rsp + 112], 35", "jne 4f", "mov qword ptr [rip + {yielded}], 3", "jmp 5f",
+        "4:", "cmp qword ptr [rsp + 112], 61", "jne 5f", "mov qword ptr [rip + {yielded}], 4", "5:",
+        "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
+        "mov rdi, [rip + {active}]", "fxsave64 [rdi + 160]",
+        "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
+        "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        active = sym ACTIVE_CONTEXT, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
+        entry_sp = sym CONTEXT_ENTRY_SP,
+    );
+}
+
+// LAPIC one-shot IRQ: only Ring 3 may be interrupted. All GPRs are saved
+// before acknowledging the timer. Return to the suspended kernel caller, not
+// directly to another task. The caller restores CR3/TSS and masks the timer.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn user_timer_irq() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "cmp qword ptr [rip + {active}], 0", "je 9f",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
+        "mov rdi, [rip + {active}]", "fxsave64 [rdi + 160]",
+        "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
+        "mov rax, qword ptr [rip + {base}]", "test rax, rax", "jz 2f",
+        "mov dword ptr [rax + 0xb0], 0", "jmp 3f",
+        "2:", "mov ecx, 0x80b", "xor eax, eax", "xor edx, edx", "wrmsr",
+        "3:", "mov qword ptr [rip + {yielded}], 2",
+        "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        "9:", "ud2",
+        active = sym ACTIVE_CONTEXT, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
+        entry_sp = sym CONTEXT_ENTRY_SP, base = sym crate::timer::MMIO_BASE,
+    );
+}
+
+// INT 0x80 enters via TSS.RSP0. RAX=number, RDX/R8=arguments.
+// Returning calls preserve every GPR except RAX and FPU/SSE; exit restores caller.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn user_exit() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "cmp rax, 60", "je 2f",
+        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "jne 1f",
+        "3:", "cmp qword ptr [rip + {active}], 0", "jne {yield_gate}", "1:",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        // TSS stack top is 16-byte aligned; hardware frame 40 + 15*8 = 160.
+        // 32-byte EFI shadow space followed by an aligned 512-byte FX image.
+        "sub rsp, 544", "fxsave64 [rsp + 32]", "cld", "mov rcx, rax", "call {dispatch}",
+        "mov [rsp + 656], rax", "fxrstor64 [rsp + 32]", "add rsp, 544",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
+        "2:", "mov [rip + {frame}], rdx", "mov rax, [rsp]", "mov [rip + {frame} + 8], rax",
+        "mov rax, [rsp + 8]", "mov [rip + {frame} + 16], rax",
+        "mov rax, [rsp + 24]", "mov [rip + {frame} + 24], rax",
+        "mov rax, [rsp + 32]", "mov [rip + {frame} + 32], rax",
+        "mov [rip + {frame} + 40], rsp",
+        "cld", "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        "9:", "ud2",
+        frame = sym RETURN_FRAME, saved = sym KERNEL_SP, dispatch = sym syscall_dispatch,
+        active = sym ACTIVE_CONTEXT, yield_gate = sym yield_finish,
+    );
+}
+
+pub unsafe fn self_test(a: &mut EarlyAllocator<'_>) -> bool {
+    let flags: u64;
+    asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
+    if flags & 0x200 != 0 { return false; }
+    let old = paging::current_cr3();
+    let Some(space) = paging::user_space(a, PAYLOAD) else { return false; };
+    let probe = cpu::boot_stack_top() as u64 - 8;
+    // The address is present in the inherited supervisor mappings.
+    if !paging::identity_writable(probe) { return false; }
+    write_volatile(addr_of_mut!(ACTIVE_PID), 1);
+    write_volatile(addr_of_mut!(CODE_VA), space.code);
+    write_volatile(addr_of_mut!(PROTECTED_VA), probe);
+    write_volatile(addr_of_mut!(FAULTS), 0);
+    write_volatile(addr_of_mut!(CALLS), [0; 5]);
+    write_volatile(addr_of_mut!(USER_PHYS), [space.code_phys, space.stack_phys]);
+    write_volatile(addr_of_mut!(RETURN_FRAME), [0; 6]);
+    paging::switch_test_root(space.root);
+    if paging::current_cr3() != space.root { paging::switch_test_root(old); return false; }
+    serial::line("USER_ROOT_SELF_TEST_OK");
+    cpu::install_user_test_gates(user_pf, user_exit);
+    enter(space.code, space.stack_top, probe);
+    cpu::restore_user_test_gates();
+    paging::switch_test_root(old);
+    let frame = read_volatile(addr_of!(RETURN_FRAME));
+    let faults = read_volatile(addr_of!(FAULTS));
+    let cs: u16;
+    asm!("mov {cs:x}, cs", cs = out(reg) cs, options(nostack, preserves_flags));
+    if frame[2] != 0x33 || frame[4] != 0x2b || frame[1] != space.code + EXIT_RETURN_OFFSET || cs != 8 { return false; }
+    serial::line("USER_CPL_SELF_TEST_OK");
+    if faults != 3 { return false; }
+    serial::line("USER_SUPERVISOR_READ_FAULT_SELF_TEST_OK");
+    serial::line("USER_CODE_WRITE_FAULT_SELF_TEST_OK");
+    if frame[0] != MAGIC || frame[3] != space.stack_top || !cpu::on_ring0_entry_stack(frame[5])
+        || read_volatile((space.stack_phys + 4088) as *const u64) != MAGIC { return false; }
+    serial::line("USER_GATE_STACK_SELF_TEST_OK");
+    if paging::current_cr3() != old || !cpu::on_boot_stack() { return false; }
+    serial::line("USER_RETURN_SELF_TEST_OK");
+    let calls = read_volatile(addr_of!(CALLS));
+    if calls != [1, 1, 2, 3, 1] { return false; }
+    // Successful exit token is reached only after checking all return values and GPR/XMM probes.
+    serial::line("USER_SYSCALL_RETURN_SELF_TEST_OK");
+    serial::line("USER_SYSCALL_WRITE_SELF_TEST_OK");
+    serial::line("USER_SYSCALL_BAD_POINTER_SELF_TEST_OK");
+    serial::line("USER_SYSCALL_UNKNOWN_SELF_TEST_OK");
+    serial::line("USER_SYSCALL_CONTEXT_SELF_TEST_OK");
+    serial::line("USER_SYSCALL_EXIT_SELF_TEST_OK");
+    serial::write("USER RETURNING SYSCALLS: "); serial::number(calls.iter().sum()); serial::line("");
+    serial::write("USER STACK NX: "); serial::number(space.nx as u64); serial::line("");
+    true
+}
+
+// Only installed for a running BSP process. Normalize to vector,error,RIP,CS,
+// RFLAGS,RSP,SS; a kernel-mode fault always goes to the existing fatal handler.
+// Faults do not resume user execution. No Rust call on the exception stack.
+static mut PROCESS_FAULT: [u64; 8] = [255, 0, 0, 0, 0, 0, 0, 0];
+#[unsafe(naked)]
+unsafe extern "efiapi" fn process_de() {
+    naked_asm!("cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "push 0", "push 0", "jmp {finish}", "9:", "jmp {fatal}",
+        finish = sym process_fault_finish, fatal = sym cpu::divide,
+    );
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn process_ud() {
+    naked_asm!("cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "push 0", "push 6", "jmp {finish}", "9:", "jmp {fatal}",
+        finish = sym process_fault_finish, fatal = sym cpu::invalid_opcode,
+    );
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn process_gp() {
+    naked_asm!("cmp qword ptr [rsp + 16], 0x33", "jne 9f",
+        "push 13", "jmp {finish}", "9:", "jmp {fatal}",
+        finish = sym process_fault_finish, fatal = sym cpu::general_protection,
+    );
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn process_pf() {
+    naked_asm!("cmp qword ptr [rsp + 16], 0x33", "jne 9f",
+        "push 14", "jmp {finish}", "9:", "jmp {fatal}",
+        finish = sym process_fault_finish, fatal = sym cpu::page_fault,
+    );
+}
+// Synchronous faults/traps with the same normalized frame as DE/UD/GP/PF.
+// Never unwind a kernel-origin fault as if it were a user task.
+macro_rules! process_extra_fault {
+    ($name:ident, $vector:expr, no_error) => {
+        #[unsafe(naked)]
+        unsafe extern "efiapi" fn $name() {
+            naked_asm!("cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+                "push 0", "push {vector}", "jmp {finish}", "9:", "jmp {fatal}",
+                vector = const $vector, finish = sym process_fault_finish, fatal = sym cpu::unexpected);
+        }
+    };
+    ($name:ident, $vector:expr, error) => {
+        #[unsafe(naked)]
+        unsafe extern "efiapi" fn $name() {
+            naked_asm!("cmp qword ptr [rsp + 16], 0x33", "jne 9f",
+                "push {vector}", "jmp {finish}", "9:", "jmp {fatal}",
+                vector = const $vector, finish = sym process_fault_finish, fatal = sym cpu::unexpected);
+        }
+    };
+}
+process_extra_fault!(process_db, 1, no_error);
+process_extra_fault!(process_bp, 3, no_error);
+process_extra_fault!(process_of, 4, no_error);
+process_extra_fault!(process_br, 5, no_error);
+process_extra_fault!(process_nm, 7, no_error);
+process_extra_fault!(process_ts, 10, error);
+process_extra_fault!(process_np, 11, error);
+process_extra_fault!(process_ss, 12, error);
+process_extra_fault!(process_mf, 16, no_error);
+process_extra_fault!(process_ac, 17, error);
+process_extra_fault!(process_xm, 19, no_error);
+#[unsafe(naked)]
+unsafe extern "efiapi" fn process_fault_finish() {
+    naked_asm!(
+        "mov rax, [rsp]", "mov [rip + {record}], rax",
+        "mov rax, [rsp + 8]", "mov [rip + {record} + 8], rax",
+        "mov rax, [rsp + 16]", "mov [rip + {record} + 16], rax",
+        "mov rax, [rsp + 24]", "mov [rip + {record} + 24], rax",
+        "mov rax, [rsp + 40]", "mov [rip + {record} + 32], rax",
+        "mov rax, [rsp + 48]", "mov [rip + {record} + 40], rax",
+        "mov [rip + {record} + 48], rsp", "mov rax, cr2", "mov [rip + {record} + 56], rax",
+        "cld", "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        record = sym PROCESS_FAULT, saved = sym KERNEL_SP,
+    );
+}
+
+// Sequential, BSP-only lifecycle test. No timer preemption or arbitrary ELF input.
+const PROCESS_PAYLOAD: &[u8] = include_bytes!("process_payload.bin");
+const PROCESS_EXIT_RETURN: u64 = 40;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessState { Ready, Running, Blocked, Exited, Faulted, Cancelled }
+struct Process { pid: u64, space: paging::UserSpace, entry: u64, state: ProcessState }
+impl Process {
+    unsafe fn create(frames: &mut crate::allocator::Frames, pid: u64) -> Option<Self> {
+        Self::create_payload(frames, pid, PROCESS_PAYLOAD)
+    }
+    unsafe fn create_payload(frames: &mut crate::allocator::Frames, pid: u64, payload: &[u8]) -> Option<Self> {
+        let space = paging::process_space(frames, payload)?;
+        // Seed the expected PID only; the payload must observe a zeroed data word.
+        write_volatile((space.stack_phys + 4088) as *mut u64, pid);
+        Some(Self { pid, entry: space.code, space, state: ProcessState::Ready })
+    }
+    unsafe fn data(&self) -> u64 { read_volatile((self.space.stack_phys + 4080) as *const u64) }
+    unsafe fn execute(&mut self) -> bool { self.execute_inner(None) }
+    unsafe fn execute_inner(&mut self, context: Option<&mut ResumeContext>) -> bool {
+        if self.state != ProcessState::Ready || read_volatile(addr_of!(ACTIVE_CONTEXT)) != 0 { return false; }
+        if context.as_ref().is_some_and(|c| !c.valid(self)) { return false; }
+        let old = paging::current_cr3();
+        let flags: u64;
+        asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
+        if flags & 0x200 != 0 || old == self.space.root { return false; }
+        self.state = ProcessState::Running;
+        write_volatile(addr_of_mut!(ACTIVE_PID), self.pid);
+        write_volatile(addr_of_mut!(CODE_VA), self.space.code);
+        write_volatile(addr_of_mut!(USER_PHYS), [self.space.code_phys, self.space.stack_phys]);
+        write_volatile(addr_of_mut!(USER_EXTRA), self.space.extra);
+        write_volatile(addr_of_mut!(CALLS), [0; 5]);
+        write_volatile(addr_of_mut!(RETURN_FRAME), [0; 6]);
+        paging::switch_test_root(self.space.root);
+        if paging::current_cr3() != self.space.root { paging::switch_test_root(old); return false; }
+        write_volatile(addr_of_mut!(PROCESS_FAULT), [255, 0, 0, 0, 0, 0, 0, 0]);
+        cpu::install_process_gates(process_de, process_ud, process_gp, process_pf, user_exit);
+        cpu::install_extra_process_gates([process_db, process_bp, process_of, process_br, process_nm,
+            process_ts, process_np, process_ss, process_mf, process_ac, process_xm]);
+        write_volatile(addr_of_mut!(CONTEXT_YIELDED), 0);
+        write_volatile(addr_of_mut!(CONTEXT_ENTRY_SP), 0);
+        if let Some(c) = context {
+            let timed = c.timed;
+            let ptr = c as *mut ResumeContext;
+            write_volatile(addr_of_mut!(ACTIVE_CONTEXT), ptr as u64);
+            if timed && !crate::timer::start_user_slice(user_timer_irq) {
+                serial::line("TASK_TIMER_ARM_FAILED"); crate::halt();
+            }
+            resume_enter(ptr);
+            if timed { crate::timer::stop_preempt(); }
+            write_volatile(addr_of_mut!(ACTIVE_CONTEXT), 0);
+        } else { enter(self.entry, self.space.stack_top, 0); }
+        cpu::restore_user_test_gates();
+        paging::switch_test_root(old);
+        write_volatile(addr_of_mut!(ACTIVE_PID), 0);
+        write_volatile(addr_of_mut!(CODE_VA), 0);
+        write_volatile(addr_of_mut!(USER_PHYS), [0; 2]);
+        write_volatile(addr_of_mut!(USER_EXTRA), [0; 16]);
+        self.state = if read_volatile(addr_of!(PROCESS_FAULT))[0] != 255 { ProcessState::Faulted }
+            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4) { ProcessState::Blocked }
+            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2) { ProcessState::Ready }
+            else { ProcessState::Exited };
+        paging::current_cr3() == old && cpu::on_boot_stack()
+    }
+    unsafe fn run(&mut self) -> bool {
+        if !self.execute() || self.state != ProcessState::Exited { return false; }
+        let frame = read_volatile(addr_of!(RETURN_FRAME));
+        let calls = read_volatile(addr_of!(CALLS));
+        frame[0] == self.pid && frame[1] == self.space.code + PROCESS_EXIT_RETURN
+            && frame[2] == 0x33 && frame[3] == self.space.stack_top && frame[4] == 0x2b
+            && cpu::on_ring0_entry_stack(frame[5]) && calls == [1, 0, 0, 0, 0]
+            && self.data() == self.pid
+    }
+    unsafe fn destroy(self, frames: &mut crate::allocator::Frames) -> bool {
+        if !matches!(self.state, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) || paging::current_cr3() == self.space.root { return false; }
+        // APs have stopped and the BSP has flushed this address space, including global TLB entries.
+        // Only private frames are freed, never inherited supervisor page tables.
+        for p in self.space.extra.into_iter().chain(self.space.pages).rev().filter(|&p|p!=0) {
+            if !frames.release(p) { return false; }
+        }
+        true
+    }
+}
+
+pub unsafe fn process_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    let Some(mut a) = Process::create(frames, 2) else { return false; };
+    let Some(mut b) = Process::create(frames, 3) else { return false; };
+    if frames.remaining() != before - 12 || a.space.root == b.space.root
+        || a.space.code != b.space.code || a.space.stack_top != b.space.stack_top
+        || a.space.pages.iter().any(|p| b.space.pages.contains(p))
+        || a.data() != 0 || b.data() != 0 { return false; }
+    serial::line("PROCESS_ADDRESS_SPACE_SELF_TEST_OK");
+    if !a.run() || a.data() != 2 || b.data() != 0 || a.run() { return false; }
+    if !b.run() || a.data() != 2 || b.data() != 3 || b.run() { return false; }
+    serial::line("PROCESS_PID_SELF_TEST_OK");
+    serial::line("PROCESS_ISOLATION_SELF_TEST_OK");
+    let old_pages = a.space.pages;
+    if !a.destroy(frames) || frames.remaining() != before - 6 { return false; }
+    let Some(mut c) = Process::create(frames, 4) else { return false; };
+    if !c.space.pages.iter().any(|p| old_pages.contains(p))
+        || c.space.pages.iter().any(|p| b.space.pages.contains(p))
+        || c.data() != 0 || b.data() != 3 || !c.run() || b.data() != 3 { return false; }
+    serial::line("PROCESS_REUSE_SELF_TEST_OK");
+    if !c.destroy(frames) || !b.destroy(frames) || frames.remaining() != before
+        || paging::current_cr3() != kernel { return false; }
+    serial::line("PROCESS_RECLAIM_SELF_TEST_OK");
+    serial::line("PROCESS COMPLETED: 3");
+    true
+}
+
+// Fixed relocation-free payloads; checked against assembly in tests/check_process_faults.py.
+const UD_PAYLOAD: &[u8] = &[0x0f, 0x0b];
+const DE_PAYLOAD: &[u8] = &[0x31, 0xd2, 0xb8, 1, 0, 0, 0, 0x31, 0xc9, 0xf7, 0xf1, 0x0f, 0x0b];
+const GP_PAYLOAD: &[u8] = &[0xfa, 0x0f, 0x0b];
+const PF_PAYLOAD: &[u8] = &[0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, 0x48, 0x8b, 0x00, 0x0f, 0x0b];
+
+pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    let Some(mut survivor) = Process::create(frames, 10) else { return false; };
+    for (i, (payload, vector, error, offset, marker)) in [
+        (UD_PAYLOAD, 6u64, 0u64, 0u64, "PROCESS_FAULT_UD_SELF_TEST_OK"),
+        (DE_PAYLOAD, 0, 0, 9, "PROCESS_FAULT_DE_SELF_TEST_OK"),
+        (GP_PAYLOAD, 13, 0, 0, "PROCESS_FAULT_GP_SELF_TEST_OK"),
+        (PF_PAYLOAD, 14, 4, 7, "PROCESS_FAULT_PF_SELF_TEST_OK"),
+    ].into_iter().enumerate() {
+        let Some(mut bad) = Process::create_payload(frames, 11 + i as u64, payload) else { return false; };
+        if frames.remaining() != before - 12 || bad.space.pages.iter().any(|p| survivor.space.pages.contains(p))
+            || !bad.execute() || bad.state != ProcessState::Faulted { return false; }
+        let f = read_volatile(addr_of!(PROCESS_FAULT));
+        if f[0] != vector || f[1] != error || f[2] != bad.space.code + offset
+            || f[3] != 0x33 || f[4] != bad.space.stack_top || f[5] != 0x2b
+            || !cpu::on_ring0_entry_stack(f[6].wrapping_add(16))
+            || (vector == 14 && f[7] != bad.space.code + 4096)
+            || read_volatile(addr_of!(RETURN_FRAME)) != [0; 6]
+            || survivor.data() != 0 || bad.execute() { return false; }
+        if !bad.destroy(frames) || frames.remaining() != before - 6
+            || paging::current_cr3() != kernel { return false; }
+        serial::line(marker);
+    }
+    if !survivor.run() || survivor.data() != 10 { return false; }
+    serial::line("PROCESS_FAULT_SURVIVOR_SELF_TEST_OK");
+    if !survivor.destroy(frames) || frames.remaining() != before || paging::current_cr3() != kernel { return false; }
+    serial::line("PROCESS_FAULT_RECLAIM_SELF_TEST_OK");
+    serial::line("PROCESS FAULTS: 4");
+    true
+}
+
+// Resident BSP process table. Trusted finite, cooperative or timed CPU-bound payloads.
+// A task owns its private address space until explicit reap. PIDs never wrap/reuse.
+const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block { Until(u64), WaitPid(u64) }
+struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64> }
+fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
+const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
+pub struct TaskTable {
+    slots: [Option<Task>; TASK_CAPACITY],
+    next_pid: u64,
+    last_pid: u64,
+    kernel_root: u64,
+}
+impl ProcessState {
+    fn name(self) -> &'static str {
+        match self { Self::Ready => "READY", Self::Running => "RUNNING", Self::Exited => "EXITED",
+            Self::Faulted => "FAULTED", Self::Cancelled => "CANCELLED", Self::Blocked => "BLOCKED" }
+    }
+}
+impl TaskTable {
+    pub fn new() -> Self {
+        Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
+            kernel_root: unsafe { paging::current_cr3() } }
+    }
+    fn guard(&self) {
+        let flags: u64;
+        unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)); }
+        if flags & 0x200 != 0 || unsafe { paging::current_cr3() } != self.kernel_root
+            || !cpu::default_entry_stack_selected() || unsafe { read_volatile(addr_of!(ACTIVE_CONTEXT)) } != 0 {
+            serial::line("TASK_TABLE_CONTEXT_FAILED"); crate::halt();
+        }
+    }
+    pub fn spawn(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
+        self.spawn_inner(frames, false)
+    }
+    pub fn spawn_resume(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
+        self.spawn_kind(frames, false, true, false, None)
+    }
+    pub fn spawn_timed(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
+        self.spawn_kind(frames, false, true, true, None)
+    }
+    fn spawn_inner(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool) -> Option<u64> {
+        self.spawn_kind(frames, fault_probe, false, false, None)
+    }
+    // target=0 sleeps; otherwise wait for an older resident PID (acyclic).
+    pub fn spawn_blocking(&mut self, frames: &mut crate::allocator::Frames, target: u64) -> Option<u64> {
+        self.spawn_kind(frames, false, true, true, Some(target))
+    }
+    fn spawn_kind(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool, resumable: bool, timed: bool, block_target: Option<u64>) -> Option<u64> {
+        self.guard();
+        let index = self.slots.iter().position(Option::is_none)?;
+        let pid = self.next_pid;
+        let next = pid.checked_add(1)?;
+        let process = unsafe { if fault_probe { Process::create_payload(frames, pid, UD_PAYLOAD) }
+            else if block_target.is_some() { Process::create_payload(frames, pid, BLOCK_PAYLOAD) }
+            else if timed { Process::create_payload(frames, pid, TIMER_PAYLOAD) }
+            else if resumable { Process::create_payload(frames, pid, RESUME_PAYLOAD) }
+            else { Process::create(frames, pid) } }?;
+        let mut context = if resumable {
+            unsafe { cpu::reset_task_entry_stack(index); }
+            Some(if timed { ResumeContext::timed(process.entry, process.space.stack_top) }
+                else { ResumeContext::new(process.entry, process.space.stack_top) })
+        } else { None };
+        if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
+        self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None });
+        self.next_pid = next;
+        Some(pid)
+    }
+    // Native static ELF, bounded existing one/three-segment ABI. No host files.
+    // Only the BSP owns the scheduler; no graphics capability granted.
+    pub fn spawn_elf(&mut self, frames: &mut crate::allocator::Frames, raw: &[u8]) -> Option<u64> {
+        self.guard();
+        let index = self.slots.iter().position(Option::is_none)?;
+        let pid = self.next_pid;
+        let next = pid.checked_add(1)?;
+        let (entry, space) = unsafe {
+            if let Some(image) = crate::elf::parse(raw) {
+                (image.entry, paging::process_space_at(frames, image.bytes, Some((crate::elf::BASE >> 39) as usize))?)
+            } else {
+                let image = crate::elf::parse_multi(raw)?;
+                (image.entry, paging::multi_space(frames, &image)?)
+            }
+        };
+        let mut process = Process { pid, entry, space, state: ProcessState::Ready };
+        if !process.space.nx {
+            process.state = ProcessState::Cancelled;
+            if !unsafe { process.destroy(frames) } { crate::halt(); }
+            return None;
+        }
+        unsafe { cpu::reset_task_entry_stack(index); }
+        let context = ResumeContext::timed(entry, process.space.stack_top);
+        self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None });
+        self.next_pid = next;
+        Some(pid)
+    }
+    pub fn list(&self) -> impl Iterator<Item=(u64, &'static str)> + '_ {
+        self.slots.iter().filter_map(|s| s.as_ref().map(|t| (t.process.pid, t.process.state.name())))
+    }
+    fn wake_blocked(&mut self) {
+        self.guard();
+        if !self.slots.iter().flatten().any(|t| t.process.state == ProcessState::Blocked) { return; }
+        let now = unsafe { crate::timer::tsc() };
+        let done: [Option<u64>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref()
+            .filter(|t| finished(t.process.state)).map(|t| t.process.pid));
+        for t in self.slots.iter_mut().flatten() {
+            if t.process.state != ProcessState::Blocked { continue; }
+            let ready = match t.blocked {
+                Some(Block::Until(deadline)) => now >= deadline,
+                Some(Block::WaitPid(pid)) => done.contains(&Some(pid)),
+                None => false,
+            };
+            if ready {
+                t.blocked = None;
+                t.process.state = ProcessState::Ready;
+                serial::write("TASK WAKE: "); serial::number(t.process.pid); serial::line("");
+            }
+        }
+    }
+    pub fn dispatch(&mut self) -> Option<(u64, &'static str)> { self.dispatch_inner(false) }
+    // Run one user quantum, then return to the console event loop. Never run
+    // cooperative/legacy tasks automatically; their command contract stays intact.
+    pub fn auto_slice(&mut self) -> bool {
+        self.wake_blocked();
+        if !self.slots.iter().flatten().any(|t| t.process.state == ProcessState::Ready
+            && t.context.as_ref().is_some_and(|c| c.timed)) { return false; }
+        self.dispatch_inner(true).is_some()
+    }
+    fn dispatch_inner(&mut self, timed_only: bool) -> Option<(u64, &'static str)> {
+        self.wake_blocked();
+        // Snapshot before borrowing the selected slot. No other CPU mutates tasks.
+        let states: [Option<(u64, ProcessState)>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref().map(|t| (t.process.pid, t.process.state)));
+        // Round-robin in monotonic PID order, independent of slot reuse.
+        let last = self.last_pid;
+        let (index, t) = self.slots.iter_mut().enumerate().filter_map(|(i,s)| s.as_mut().map(|t|(i,t)))
+            .filter(|(_,t)| t.process.state == ProcessState::Ready
+                && (!timed_only || t.context.as_ref().is_some_and(|c| c.timed)))
+            .min_by_key(|(_,t)| (t.process.pid <= last, t.process.pid))?;
+        let timed = t.context.as_ref().is_some_and(|c| c.timed);
+        let before = if timed && !t.elf_task { unsafe { t.process.data() } } else { 0 };
+        let ok = unsafe { if let Some(c) = t.context.as_mut() {
+            let expected = cpu::task_entry_stack_top(index) - 40;
+            cpu::select_task_entry_stack(index);
+            let executed = t.process.execute_inner(Some(c));
+            cpu::restore_entry_stack();
+            if t.elf_task && executed && matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) && !c.valid(&t.process) {
+                // A saved frame outside the bounded code/stack ABI cannot be resumed.
+                t.process.state = ProcessState::Faulted;
+                true
+            } else if t.elf_task {
+                executed && match t.process.state {
+                    ProcessState::Ready => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2)
+                        && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
+                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4)
+                        && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
+                    ProcessState::Exited => {
+                        let f = read_volatile(addr_of!(RETURN_FRAME));
+                        t.exit_status = Some(f[0]);
+                        f[2] == 0x33 && f[4] == 0x2b && f[5] == expected
+                    },
+                    ProcessState::Faulted => {
+                        let f = read_volatile(addr_of!(PROCESS_FAULT));
+                        matches!(f[0], 0 | 1 | 3 | 4 | 5 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 19) && f[3] == 0x33 && f[5] == 0x2b
+                            && f[6].wrapping_add(16) == expected
+                    },
+                    _ => false,
+                }
+            } else { executed && match t.process.state {
+                ProcessState::Ready if timed => c.valid(&t.process)
+                    && read_volatile(addr_of!(CONTEXT_YIELDED)) == 2
+                    && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected
+                    && t.process.data() >= before,
+                ProcessState::Ready => check_yield(&t.process, c)
+                    && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
+                ProcessState::Blocked if t.blocking_probe => c.valid(&t.process)
+                    && matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4)
+                    && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
+                ProcessState::Exited if t.blocking_probe => {
+                    let f = read_volatile(addr_of!(RETURN_FRAME));
+                    f[2] == 0x33 && f[4] == 0x2b && f[5] == expected
+                        && f[1] >= t.process.space.code && f[1] < t.process.space.code + 4096
+                        && f[3] == t.process.space.stack_top && f[0] == t.process.data()
+                },
+                ProcessState::Exited if !timed => check_resume_exit_at(&t.process, expected),
+                // Only trusted probe code today: an unexpected fault is a regression.
+                _ => false,
+            } }
+        } else if t.fault_probe {
+            t.process.execute() && t.process.state == ProcessState::Faulted
+                && read_volatile(addr_of!(PROCESS_FAULT))[0] == 6
+                && read_volatile(addr_of!(RETURN_FRAME)) == [0; 6]
+        } else { t.process.run() } };
+        if !ok { serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt(); }
+        if t.process.state == ProcessState::Blocked {
+            let c = t.context.as_mut().unwrap();
+            let arg = c.frame[12];
+            let reason = unsafe { read_volatile(addr_of!(CONTEXT_YIELDED)) };
+            t.blocked = match reason {
+                3 if (1..=1000).contains(&arg) => {
+                    let rate = unsafe { crate::timer::calibrated_tsc_rate() };
+                    let now = unsafe { crate::timer::tsc() };
+                    Some(Block::Until(now.saturating_add((rate / 1000).saturating_mul(arg))))
+                },
+                4 if arg < t.process.pid => match states.iter().flatten().find(|(pid,_)| *pid == arg) {
+                    Some((_, state)) if finished(*state) => None,
+                    Some(_) => Some(Block::WaitPid(arg)),
+                    None => { c.frame[14] = -3i64 as u64; None },
+                },
+                _ => { c.frame[14] = -22i64 as u64; None },
+            };
+            if t.blocked.is_some() {
+                serial::write("TASK BLOCK: "); serial::number(t.process.pid); serial::line("");
+            } else { t.process.state = ProcessState::Ready; }
+        }
+        if t.blocking_probe && t.process.state == ProcessState::Exited {
+            serial::write("TASK BLOCK EXIT: "); serial::number(t.process.pid); serial::write(" STATUS: ");
+            serial::number(unsafe { t.process.data() }); serial::line("");
+        }
+        if t.elf_task {
+            if t.process.state == ProcessState::Ready && unsafe { read_volatile(addr_of!(CONTEXT_YIELDED)) } == 2 {
+                t.progress_slices = t.progress_slices.saturating_add(1);
+                if t.progress_slices == 2 { serial::write("TASK ELF PREEMPT: "); serial::number(t.process.pid); serial::line(""); }
+            }
+            if let Some(status) = t.exit_status {
+                serial::write("TASK ELF EXIT: "); serial::number(t.process.pid); serial::write(" STATUS: "); serial::number(status); serial::line("");
+            }
+        }
+        if timed && !t.elf_task && !t.blocking_probe && unsafe { t.process.data() } > before {
+            t.progress_slices = t.progress_slices.saturating_add(1);
+            if t.progress_slices == 2 {
+                serial::write("TASK TIMER PROGRESS: "); serial::number(t.process.pid); serial::line("");
+            }
+        }
+        self.last_pid = t.process.pid;
+        Some((t.process.pid, if t.process.state == ProcessState::Ready {
+            if timed { "PREEMPTED" } else { "YIELDED" }
+        } else { t.process.state.name() }))
+    }
+    pub fn cancel(&mut self, pid: u64) -> bool {
+        self.guard();
+        let Some(t) = self.slots.iter_mut().filter_map(Option::as_mut).find(|t| t.process.pid == pid) else { return false; };
+        if !matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) { return false; }
+        t.blocked = None;
+        t.process.state = ProcessState::Cancelled;
+        true
+    }
+    pub fn reap(&mut self, frames: &mut crate::allocator::Frames) -> usize {
+        self.wake_blocked();
+        let mut count = 0;
+        for slot in &mut self.slots {
+            if !slot.as_ref().is_some_and(|t| matches!(t.process.state,
+                ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled)) { continue; }
+            let before = frames.remaining();
+            let t = slot.take().unwrap();
+            let owned = 6 + t.process.space.extra.iter().filter(|&&p| p != 0).count() as u64;
+            if !unsafe { t.process.destroy(frames) } || frames.remaining() != before + owned {
+                serial::line("TASK_TABLE_REAP_FAILED"); crate::halt();
+            }
+            count += 1;
+        }
+        count
+    }
+}
+
+pub fn task_table_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let mut table = TaskTable::new();
+    if table.spawn(frames) != Some(1000) || table.spawn_inner(frames, true) != Some(1001)
+        || table.spawn(frames) != Some(1002) || table.spawn(frames) != Some(1003)
+        || table.spawn(frames).is_some() || frames.remaining() != before - 24
+        || table.reap(frames) != 0 || table.cancel(999) { return false; }
+    for (i, a) in table.slots.iter().enumerate() {
+        let Some(a) = a else { return false; };
+        if a.process.state != ProcessState::Ready || unsafe { a.process.data() } != 0 { return false; }
+        for b in table.slots.iter().skip(i+1).flatten() {
+            if a.process.space.root == b.process.space.root || a.process.space.pages.iter().any(|p| b.process.space.pages.contains(p)) { return false; }
+        }
+    }
+    serial::line("TASK_TABLE_CAPACITY_OK");
+    if table.dispatch() != Some((1000, "EXITED")) || table.cancel(1000)
+        || table.dispatch() != Some((1001, "FAULTED")) || !table.cancel(1002) || table.cancel(1002)
+        || table.reap(frames) != 3 || frames.remaining() != before - 6
+        || table.spawn(frames) != Some(1004) || table.cancel(1000)
+        || table.dispatch() != Some((1003, "EXITED")) || table.dispatch() != Some((1004, "EXITED"))
+        || table.dispatch().is_some() { return false; }
+    serial::line("TASK_TABLE_DISPATCH_OK");
+    if table.reap(frames) != 2 || table.reap(frames) != 0 || table.list().count() != 0
+        || frames.remaining() != before || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
+    serial::line("TASK_TABLE_RECLAIM_OK");
+    true
+}
+
+// Shared trusted context payload for boot diagnostics and runtime cooperative dispatch.
+const RESUME_PAYLOAD: &[u8] = include_bytes!("resume_payload.bin");
+const RESUME_YIELD_RETURN: u64 = 84;
+const RESUME_EXIT_RETURN: u64 = 296;
+unsafe fn check_yield(p: &Process, c: &ResumeContext) -> bool {
+    p.state == ProcessState::Ready && c.valid(p)
+        && c.frame[..14].iter().enumerate().all(|(i, &v)| v == p.pid + i as u64 + 1)
+        && c.frame[14] == 0 && c.frame[15] == p.space.code + RESUME_YIELD_RETURN
+        && c.frame[17] & 0x41 == 0x41 && c.frame[18] == p.space.stack_top - 8
+        && read_volatile((p.space.stack_phys + 4088) as *const u64) == p.pid
+        && c.fx[160..168] == p.pid.to_le_bytes() && c.fx[400..408] == (p.pid+1).to_le_bytes()
+        && read_volatile(addr_of!(RETURN_FRAME)) == [0; 6] && read_volatile(addr_of!(PROCESS_FAULT))[0] == 255
+}
+unsafe fn check_resume_exit(p: &Process) -> bool {
+    let sp = read_volatile(addr_of!(RETURN_FRAME))[5];
+    cpu::on_ring0_entry_stack(sp) && check_resume_exit_at(p, sp)
+}
+unsafe fn check_resume_exit_at(p: &Process, expected_sp: u64) -> bool {
+    let f = read_volatile(addr_of!(RETURN_FRAME));
+    p.state == ProcessState::Exited && p.data() == p.pid && f[0] == p.pid
+        && f[1] == p.space.code + RESUME_EXIT_RETURN && f[2] == 0x33
+        && f[3] == p.space.stack_top && f[4] == 0x2b && f[5] == expected_sp
+}
+pub unsafe fn resume_context_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining(); let kernel = paging::current_cr3();
+    let Some(mut a) = Process::create_payload(frames, 70, RESUME_PAYLOAD) else { return false; };
+    let Some(mut b) = Process::create_payload(frames, 90, RESUME_PAYLOAD) else { return false; };
+    if frames.remaining() != before - 12 || a.space.root == b.space.root
+        || a.space.pages.iter().any(|p| b.space.pages.contains(p)) { return false; }
+    let mut ca = ResumeContext::new(a.entry, a.space.stack_top);
+    let mut cb = ResumeContext::new(b.entry, b.space.stack_top);
+    if !a.execute_inner(Some(&mut ca)) || !check_yield(&a, &ca) || b.data() != 0 { return false; }
+    if !b.execute_inner(Some(&mut cb)) || !check_yield(&b, &cb) || a.data() != 0 { return false; }
+    serial::line("USER_CONTEXT_SAVE_OK");
+    if !a.execute_inner(Some(&mut ca)) || !check_resume_exit(&a) || b.data() != 0 { return false; }
+    if !b.execute_inner(Some(&mut cb)) || !check_resume_exit(&b) || a.data() != a.pid { return false; }
+    serial::line("USER_CONTEXT_RESUME_OK");
+    if !a.destroy(frames) || !b.destroy(frames) || frames.remaining() != before
+        || paging::current_cr3() != kernel || read_volatile(addr_of!(ACTIVE_CONTEXT)) != 0 { return false; }
+    serial::line("USER_CONTEXT_RECLAIM_OK");
+    true
+}
+
+// The same TaskTable used by the terminal: exercise yield, fairness, exit and
+// cancellation after suspension, with distinct actual TSS entry stack addresses.
+pub fn task_resume_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let mut table = TaskTable::new();
+    if table.spawn_resume(frames) != Some(1000) || table.spawn_resume(frames) != Some(1001)
+        || frames.remaining() != before - 12 { return false; }
+    let (a,b) = (cpu::task_entry_stack_top(0),cpu::task_entry_stack_top(1));
+    if a == b || a.abs_diff(b) < 32*1024 || a % 16 != 0 || b % 16 != 0 { return false; }
+    if table.dispatch() != Some((1000,"YIELDED")) || !cpu::default_entry_stack_selected()
+        || table.dispatch() != Some((1001,"YIELDED")) || !cpu::default_entry_stack_selected()
+        || table.reap(frames) != 0 || frames.remaining() != before - 12
+        || table.dispatch() != Some((1000,"EXITED")) || table.dispatch() != Some((1001,"EXITED"))
+        || table.dispatch().is_some() { return false; }
+    serial::line("TASK_RESUME_ROUND_ROBIN_OK");
+    // dispatch validates the actual hardware entry frame against the selected slot.
+    if !cpu::default_entry_stack_selected() { return false; }
+    serial::line("TASK_RESUME_STACKS_OK");
+    if table.reap(frames) != 2 || frames.remaining() != before
+        || table.spawn_resume(frames) != Some(1002)
+        || table.dispatch() != Some((1002,"YIELDED")) || !table.cancel(1002)
+        || table.dispatch().is_some() || table.reap(frames) != 1 || table.reap(frames) != 0
+        || table.list().count() != 0 || frames.remaining() != before
+        || !cpu::default_entry_stack_selected() { return false; }
+    serial::line("TASK_RESUME_RECLAIM_OK");
+    true
+}
+
+// CPU-bound Ring-3 worker: no syscall, no voluntary yield, only timer IRQ
+// can return execution to the scheduler. Payload continuously verifies its
+// PID-derived GPR/SIMD/x87 values and increments its own private stack word.
+const TIMER_PAYLOAD: &[u8] = include_bytes!("timer_payload.bin");
+pub fn task_timer_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let mut table = TaskTable::new();
+    if table.spawn_timed(frames) != Some(1000) || table.spawn_timed(frames) != Some(1001)
+        || frames.remaining() != before - 12 { return false; }
+    let (a,b) = (table.slots[0].as_ref().unwrap(), table.slots[1].as_ref().unwrap());
+    if a.process.space.root == b.process.space.root
+        || a.process.space.pages.iter().any(|p| b.process.space.pages.contains(p)) { return false; }
+    for i in 0..8 {
+        if table.dispatch_inner(true) != Some((1000 + i % 2, "PREEMPTED"))
+            || !cpu::default_entry_stack_selected() { return false; }
+    }
+    serial::line("TASK_TIMER_PREEMPT_OK");
+    if table.slots.iter().flatten().any(|t| t.progress_slices < 2 || unsafe { t.process.data() } == 0) { return false; }
+    serial::line("TASK_TIMER_PROGRESS_OK");
+    if !table.cancel(1000) || !table.cancel(1001) || table.auto_slice()
+        || table.reap(frames) != 2 || frames.remaining() != before
+        || table.list().count() != 0 || unsafe { paging::current_cr3() } != table.kernel_root
+        || !cpu::default_entry_stack_selected() { return false; }
+    serial::line("TASK_TIMER_RECLAIM_OK");
+    true
+}
+
+// Real user traps and TSC deadlines; idle timer, not a spin loop, when no task is ready.
+pub fn task_block_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    let before = frames.remaining();
+    let mut table = TaskTable::new();
+    if table.spawn_blocking(frames, 0) != Some(1000) { return false; }
+    // A very early timer IRQ may occur before the syscall. Bound retries.
+    for _ in 0..8 { if table.dispatch() == Some((1000,"BLOCKED")) { break; } }
+    let Some(Block::Until(deadline)) = table.slots[0].as_ref().unwrap().blocked else { return false; };
+    if frames.remaining() != before - 6 || table.reap(frames) != 0 { return false; }
+    // No dispatch while the only task is sleeping, unless its deadline has elapsed.
+    if unsafe { crate::timer::tsc() } < deadline && table.auto_slice()
+        && unsafe { crate::timer::tsc() } < deadline { return false; }
+    if table.spawn_timed(frames) != Some(1001)
+        || table.spawn_blocking(frames, 1001) != Some(1002) { return false; }
+    for _ in 0..12 {
+        table.auto_slice();
+        if table.slots[2].as_ref().unwrap().process.state == ProcessState::Blocked { break; }
+    }
+    let a = table.slots[0].as_ref().unwrap();
+    let b = table.slots[1].as_ref().unwrap();
+    let w = table.slots[2].as_ref().unwrap();
+    if unsafe { crate::timer::tsc() } < deadline && a.process.state != ProcessState::Blocked { return false; }
+    if w.blocked != Some(Block::WaitPid(1001)) || unsafe { b.process.data() } == 0 { return false; }
+    serial::line("TASK_BLOCK_PROGRESS_OK");
+    if !table.cancel(1001) || table.reap(frames) != 1 { return false; }
+    let mut idle = crate::timer::Idle::new();
+    let end = unsafe { crate::timer::tsc().saturating_add(crate::timer::calibrated_tsc_rate() * 2) };
+    while table.slots.iter().flatten().any(|t| !finished(t.process.state)) {
+        if unsafe { crate::timer::tsc() } >= end { return false; }
+        if !table.auto_slice() { idle.wait(); }
+    }
+    if unsafe { crate::timer::tsc() } < deadline || table.slots.iter().flatten().any(|t| t.process.state != ProcessState::Exited || unsafe { t.process.data() } != 0) { return false; }
+    serial::line("TASK_BLOCK_WAKE_OK");
+    if table.reap(frames) != 2 || frames.remaining() != before || table.spawn_blocking(frames, 0) != Some(1003) { return false; }
+    for _ in 0..8 { if table.dispatch() == Some((1003,"BLOCKED")) { break; } }
+    if table.slots[0].as_ref().unwrap().process.state != ProcessState::Blocked || !table.cancel(1003)
+        || table.reap(frames) != 1 || table.auto_slice() || frames.remaining() != before { return false; }
+    // A missing older PID is rejected instead of leaving an un-wakeable task.
+    if table.spawn_blocking(frames, 999) != Some(1004) { return false; }
+    for _ in 0..8 { if table.dispatch() == Some((1004,"EXITED")) { break; } }
+    let t = table.slots[0].as_ref().unwrap();
+    if t.process.state != ProcessState::Exited || unsafe { t.process.data() } != -3i64 as u64
+        || table.reap(frames) != 1 || frames.remaining() != before { return false; }
+    serial::line("TASK_BLOCK_RECLAIM_OK");
+    true
+}
+
+// Actual separately linked ELF files, read through the VFS into the runtime table.
+pub fn task_elf_self_test(frames: &mut crate::allocator::Frames, disk: &[u8]) -> bool {
+    let before = frames.remaining();
+    let mut table = TaskTable::new();
+    let mut raw = [0u8; 8192];
+    if table.spawn_elf(frames, b"not ELF").is_some() || frames.remaining() != before { return false; }
+    let Ok(n) = crate::vfs::read_boot_app("/apps/a.elf", &mut raw) else { return false; };
+    if table.spawn_elf(frames, &raw[..n]) != Some(1000) { return false; }
+    let Ok(n) = crate::vfs::read_boot_app("/apps/b.elf", &mut raw) else { return false; };
+    if table.spawn_elf(frames, &raw[..n]) != Some(1001) || frames.remaining() != before - 12 { return false; }
+    let a = &table.slots[0].as_ref().unwrap().process;
+    let b = &table.slots[1].as_ref().unwrap().process;
+    if a.space.root == b.space.root || a.space.pages.iter().any(|p| b.space.pages.contains(p))
+        || unsafe { a.data() } != 0 || unsafe { b.data() } != 0 { return false; }
+    for _ in 0..8 {
+        table.auto_slice();
+        if table.slots[1].as_ref().unwrap().process.state == ProcessState::Blocked { break; }
+    }
+    let Some(Block::Until(deadline)) = table.slots[1].as_ref().unwrap().blocked else { return false; };
+    let initial = unsafe { table.slots[0].as_ref().unwrap().process.data() };
+    let mut progressed_while_blocked = false;
+    let mut b_after_first = None;
+    let mut b_resumed = false;
+    let end = unsafe { crate::timer::tsc().saturating_add(crate::timer::calibrated_tsc_rate() * 3) };
+    loop {
+        if unsafe { crate::timer::tsc() } >= end { return false; }
+        table.auto_slice();
+        let a = table.slots[0].as_ref().unwrap(); let b = table.slots[1].as_ref().unwrap();
+        if b.process.state == ProcessState::Blocked && unsafe { crate::timer::tsc() } < deadline
+            && unsafe { a.process.data() } > initial { progressed_while_blocked = true; }
+        if b.progress_slices >= 1 {
+            let counter = unsafe { b.process.data() };
+            if let Some(first) = b_after_first {
+                if b.progress_slices >= 2 && counter > first { b_resumed = true; }
+            } else { b_after_first = Some(counter); }
+        }
+        if a.progress_slices >= 2 && b.progress_slices >= 2 && b_resumed { break; }
+        if finished(a.process.state) || finished(b.process.state) { return false; }
+    }
+    let a = table.slots[0].as_ref().unwrap(); let b = table.slots[1].as_ref().unwrap();
+    if !progressed_while_blocked || unsafe { a.process.data() } == 0 || unsafe { b.process.data() } == 0
+        || unsafe { crate::timer::tsc() } < deadline { return false; }
+    serial::line("TASK_ELF_VFS_PREEMPT_OK");
+    serial::line("TASK_ELF_VFS_BLOCK_OK");
+    if !table.cancel(1000) || !table.cancel(1001) || table.reap(frames) != 2 || frames.remaining() != before { return false; }
+    // The old disk fixture intentionally requires PID 47 and exits 1 with any other PID.
+    if table.spawn_elf(frames, disk) != Some(1002) { return false; }
+    for _ in 0..8 { if table.dispatch() == Some((1002, "EXITED")) { break; } }
+    if table.slots[0].as_ref().unwrap().exit_status != Some(1) || table.reap(frames) != 1 || frames.remaining() != before { return false; }
+    // Valid ELF with its entry redirected to the existing UD2 prefix.
+    if disk.len() > raw.len() { return false; }
+    raw[..disk.len()].copy_from_slice(disk);
+    raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+    if table.spawn_elf(frames, &raw[..disk.len()]) != Some(1003) { return false; }
+    for _ in 0..8 { if table.dispatch() == Some((1003, "FAULTED")) { break; } }
+    if table.slots[0].as_ref().unwrap().process.state != ProcessState::Faulted || table.reap(frames) != 1
+        || frames.remaining() != before || table.list().count() != 0 { return false; }
+    // Three-segment ELF follows the same scheduler path and must free extra pages.
+    if table.spawn_elf(frames, crate::elf::MULTI) != Some(1004) || frames.remaining() != before - 10 { return false; }
+    for _ in 0..8 { if table.dispatch() == Some((1004, "EXITED")) { break; } }
+    if table.slots[0].as_ref().unwrap().exit_status != Some(1) || table.reap(frames) != 1 || frames.remaining() != before { return false; }
+    serial::line("TASK_ELF_VFS_RECLAIM_OK"); true
+}
+
+// P1 gate: real scheduled ELF fault containment, syscall validation, and
+// recovery by running a subsequent independent ELF. No normal-boot workload.
+pub fn task_qualification_self_test(frames: &mut crate::allocator::Frames, disk: &[u8]) -> bool {
+    let before = frames.remaining();
+    let Some(allocated) = frames.audit_allocated() else { return false; };
+    if !unsafe { cpu::user_abi_bounded() } { return false; }
+    let mut table = TaskTable::new();
+    table.next_pid = 20000;
+    let mut raw = [0u8; 8192];
+    if disk.len() > raw.len() || disk.len() < 4096 + 16 { return false; }
+    // Existing fixture layout is verified by the narrow ELF parser. Replace
+    // only its first instructions and entry; keep the RX segment metadata.
+    let probes: [(u64, &[u8]); 8] = [
+        (0, DE_PAYLOAD), (6, UD_PAYLOAD), (13, GP_PAYLOAD), (14, PF_PAYLOAD),
+        (3, &[0xcc, 0x0f, 0x0b]), // INT3 trap
+        (1, &[0x9c, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9d, 0x90, 0xcc]), // TF, NOP
+        (6, &[0xc5, 0xf8, 0x77, 0xcc]), // AVX disabled: VZEROUPPER
+        (6, &[0x0f, 0x05, 0xcc]), // SYSCALL disabled
+    ];
+    for (vector, payload) in probes {
+        raw[..disk.len()].copy_from_slice(disk);
+        raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+        raw[4096..4096 + payload.len()].copy_from_slice(payload);
+        let Some(pid) = table.spawn_elf(frames, &raw[..disk.len()]) else { return false; };
+        let mut faulted = false;
+        for _ in 0..8 {
+            if table.dispatch() == Some((pid, "FAULTED")) { faulted = true; break; }
+        }
+        if !faulted || unsafe { read_volatile(addr_of!(PROCESS_FAULT))[0] } != vector
+            || table.reap(frames) != 1 || frames.remaining() != before || table.list().count() != 0
+            || !cpu::default_entry_stack_selected() || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
+    }
+    serial::line("TASK_QUAL_FAULT_CONTAINMENT_OK");
+    // This independently linked program verifies negative syscall return values
+    // and exits 77 only if all checks pass. No serial output from the payload.
+    let Some(pid) = table.spawn_elf(frames, include_bytes!("../apps/abi_probe.elf")) else { return false; };
+    for _ in 0..8 { if table.dispatch() == Some((pid, "EXITED")) { break; } }
+    if table.slots[0].as_ref().unwrap().exit_status != Some(77) { return false; }
+    serial::line("TASK_QUAL_SYSCALL_BOUNDS_OK");
+    if table.reap(frames) != 1 || frames.remaining() != before || table.list().count() != 0
+        || frames.audit_allocated() != Some(allocated) || !cpu::default_entry_stack_selected()
+        || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
+    serial::line("TASK_QUAL_RECLAIM_OK"); true
+}
+
+// Diagnostic-only stress: 250 batches of four live ELF processes. Exercise real
+// runtime dispatch, normal exit, #UD containment, timed execution and cancellation.
+// High PIDs keep the boot stress trace distinct from terminal runtime probes.
+pub fn task_lifecycle_self_test(frames: &mut crate::allocator::Frames, disk: &[u8]) -> bool {
+    let before = frames.remaining();
+    let Some(allocated) = frames.audit_allocated() else { return false; };
+    let mut table = TaskTable::new();
+    table.next_pid = 10000;
+    let mut fault = [0u8; 8192];
+    let mut worker = [0u8; 8192];
+    if disk.len() < 32 || disk.len() > fault.len() { return false; }
+    fault[..disk.len()].copy_from_slice(disk);
+    fault[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+    let Ok(n) = crate::vfs::read_boot_app("/apps/a.elf", &mut worker) else { return false; };
+    let mut cycles = 0u64;
+    let mut exits = 0u64;
+    let mut faults = 0u64;
+    let mut cancels = 0u64;
+    for batch in 0..250u64 {
+        let first = 10000 + batch * 4;
+        if table.spawn_elf(frames, disk) != Some(first)
+            || table.spawn_elf(frames, crate::elf::MULTI) != Some(first + 1)
+            || table.spawn_elf(frames, &fault[..disk.len()]) != Some(first + 2)
+            || table.spawn_elf(frames, &worker[..n]) != Some(first + 3)
+            || frames.remaining() != before - 28 || table.list().count() != 4
+            || table.spawn_elf(frames, disk).is_some() || table.reap(frames) != 0 { return false; }
+        // Every private page must be disjoint from all other resident processes.
+        for i in 0..4 {
+            let a = &table.slots[i].as_ref().unwrap().process.space;
+            for j in i+1..4 {
+                let b = &table.slots[j].as_ref().unwrap().process.space;
+                if a.root == b.root || a.pages.iter().chain(a.extra.iter()).filter(|&&p| p != 0)
+                    .any(|p| b.pages.contains(p) || b.extra.contains(p)) { return false; }
+            }
+        }
+        // Bound retries even if an early interrupt precedes a short ELF's exit.
+        for _ in 0..32 {
+            let Some((pid, state)) = table.dispatch() else { break; };
+            match (pid - first, state) {
+                (0 | 1, "EXITED") => {
+                    if table.slots[(pid-first) as usize].as_ref().unwrap().exit_status != Some(1) { return false; }
+                    exits += 1;
+                },
+                (2, "FAULTED") => {
+                    if unsafe { read_volatile(addr_of!(PROCESS_FAULT))[0] } != 6 { return false; }
+                    faults += 1;
+                },
+                (3, "PREEMPTED") => {
+                    if unsafe { table.slots[3].as_ref().unwrap().process.data() } != 0 {
+                        if !table.cancel(pid) { return false; }
+                        cancels += 1;
+                    }
+                },
+                (0..=2, "PREEMPTED") => {},
+                _ => return false,
+            }
+            if table.slots.iter().flatten().all(|t| finished(t.process.state)) { break; }
+        }
+        for (i, state) in [ProcessState::Exited, ProcessState::Exited, ProcessState::Faulted, ProcessState::Cancelled].into_iter().enumerate() {
+            if table.slots[i].as_ref().unwrap().process.state != state { return false; }
+        }
+        if table.reap(frames) != 4 || frames.remaining() != before || table.list().count() != 0
+            || table.dispatch().is_some() || table.next_pid != first + 4
+            || unsafe { paging::current_cr3() } != table.kernel_root || !cpu::default_entry_stack_selected() { return false; }
+        cycles += 4;
+    }
+    if (cycles, exits, faults, cancels) != (1000, 500, 250, 250)
+        || frames.audit_allocated() != Some(allocated) { return false; }
+    serial::write("TASK LIFECYCLE CYCLES: "); serial::number(cycles); serial::line("");
+    serial::write("TASK LIFECYCLE RESULTS: EXIT "); serial::number(exits);
+    serial::write(" FAULT "); serial::number(faults); serial::write(" CANCEL "); serial::number(cancels); serial::line("");
+    serial::line("TASK_LIFECYCLE_RECLAIM_OK");
+    true
+}
+
+// First independently linked static ELF, still a trusted BSP-only application.
+pub unsafe fn elf_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    use crate::elf;
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    if !elf::rejection_self_test() || frames.remaining() != before { return false; }
+    serial::line("ELF_REJECTION_SELF_TEST_OK");
+    let Some(image) = elf::parse(elf::HELLO) else { return false; };
+    if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
+    serial::line("ELF_HEADER_SELF_TEST_OK");
+    let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
+    let mut process = Process { pid: 42, entry: image.entry, space, state: ProcessState::Ready };
+    if frames.remaining() != before - 6 || process.space.code != elf::BASE { return false; }
+    for (i, &b) in image.bytes.iter().enumerate() {
+        if read_volatile((process.space.code_phys + i as u64) as *const u8) != b { return false; }
+    }
+    for i in image.bytes.len()..image.mem_size {
+        if read_volatile((process.space.code_phys + i as u64) as *const u8) != 0 { return false; }
+    }
+    serial::line("ELF_SEGMENT_SELF_TEST_OK");
+    if !process.execute() || process.state != ProcessState::Exited { return false; }
+    let frame = read_volatile(addr_of!(RETURN_FRAME));
+    if frame[0] != 42 || frame[1] != elf::EXIT_RETURN || frame[2] != 0x33
+        || frame[3] != process.space.stack_top || frame[4] != 0x2b
+        || !cpu::on_ring0_entry_stack(frame[5]) || process.data() != 42
+        || read_volatile(addr_of!(CALLS)) != [1, 0, 1, 0, 0] { return false; }
+    serial::line("ELF_ENTRY_SELF_TEST_OK");
+    serial::line("ELF_EXECUTION_SELF_TEST_OK");
+    if !process.destroy(frames) || frames.remaining() != before || paging::current_cr3() != kernel { return false; }
+    serial::line("ELF_RECLAIM_SELF_TEST_OK");
+    true
+}
+
+// Run three independent instances of the same linked ELF. Verify file bytes,
+// zero-filled pages, writes from Ring 3, hardware permissions and reclamation.
+pub unsafe fn elf_multi_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    use crate::elf;
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    if !elf::multi_rejection_self_test() || frames.remaining() != before { return false; }
+    serial::line("ELF_MULTI_REJECTION_SELF_TEST_OK");
+    let Some(image) = elf::parse_multi(elf::MULTI) else { return false; };
+    if image.entry != elf::BASE+16 || image.segments[2].mem_size != 0x2008 { return false; }
+    for pid in [43u64,44,45] {
+        let Some(space) = paging::multi_space(frames,&image) else { return false; };
+        let mut p = Process { pid, entry: image.entry, space, state: ProcessState::Ready };
+        if frames.remaining() != before-10 || p.space.extra[..4].contains(&0)
+            || p.space.extra[4..].iter().any(|&v|v!=0) { return false; }
+        // Validate every byte, including page padding in the memory-only portion.
+        for (i,&pa) in p.space.extra[..4].iter().enumerate() {
+            let (seg,off) = if i==0 { (&image.segments[1],0) } else { (&image.segments[2],(i-1)*4096) };
+            for j in 0..4096 {
+                let expected = seg.bytes.get(off+j).copied().unwrap_or(0);
+                if read_volatile((pa+j as u64) as *const u8) != expected { return false; }
+            }
+        }
+        if pid==43 { serial::line("ELF_MULTI_MAP_SELF_TEST_OK"); serial::line("ELF_MULTI_BSS_SELF_TEST_OK"); }
+        if pid==45 && !p.space.nx {
+            // No executable-data test can pass without hardware NX. Keep this release strict.
+            return false;
+        }
+        if !p.execute() { return false; }
+        if pid==43 {
+            let f=read_volatile(addr_of!(RETURN_FRAME));
+            if p.state!=ProcessState::Exited || f[0]!=43 || f[1]!=elf::MULTI_EXIT
+                || f[2]!=0x33 || f[3]!=p.space.stack_top || f[4]!=0x2b || !cpu::on_ring0_entry_stack(f[5])
+                || read_volatile(addr_of!(CALLS)) != [1,0,1,0,0] { return false; }
+            for (i,v) in [0x11223344u64,0x55667788,0x13572468].into_iter().enumerate() {
+                if read_volatile(p.space.extra[i+1] as *const u64)!=v { return false; }
+            }
+            serial::line("ELF_MULTI_DATA_SELF_TEST_OK");
+        } else {
+            let f=read_volatile(addr_of!(PROCESS_FAULT));
+            let (error,rip,cr2)=if pid==44 {(7,elf::MULTI_RO_FAULT,elf::BASE+0x10000)} else {(21,elf::MULTI_NX_TARGET,elf::MULTI_NX_TARGET)};
+            if p.state!=ProcessState::Faulted || f[0]!=14 || f[1]!=error || f[2]!=rip || f[3]!=0x33
+                || f[4]!=p.space.stack_top || f[5]!=0x2b || !cpu::on_ring0_entry_stack(f[6].wrapping_add(16))
+                || f[7]!=cr2 || read_volatile(addr_of!(CALLS)) != [1,0,0,0,0] { return false; }
+            serial::line(if pid==44 {"ELF_MULTI_RO_SELF_TEST_OK"} else {"ELF_MULTI_NX_SELF_TEST_OK"});
+        }
+        if !p.destroy(frames) || frames.remaining()!=before || paging::current_cr3()!=kernel { return false; }
+    }
+    serial::line("ELF_MULTI_RECLAIM_SELF_TEST_OK");
+    true
+}
+
+// Independently compiled native Rust ELF, using the existing bounded loader/ABI.
+pub unsafe fn elf_native_self_test(frames: &mut crate::allocator::Frames) -> bool {
+    use crate::elf;
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    let Some(image) = elf::parse_multi(elf::NATIVE) else {
+        serial::line("NATIVE DETAIL: ELF parser rejected image");
+        serial::write("NATIVE OSABI: "); serial::number(elf::NATIVE.get(7).copied().unwrap_or(255) as u64); serial::line("");
+        return false;
+    };
+    serial::write("NATIVE ENTRY: "); serial::number(image.entry); serial::line("");
+    for seg in &image.segments {
+        serial::write("NATIVE SEGMENT VA: "); serial::number(seg.va);
+        serial::write(" FILE: "); serial::number(seg.bytes.len() as u64);
+        serial::write(" MEM: "); serial::number(seg.mem_size as u64); serial::line("");
+    }
+    if image.entry != elf::BASE || image.segments[1].va != elf::BASE + 0x10000
+        || image.segments[2].va != elf::BASE + 0x11000
+        || image.segments[2].mem_size < 0x1008 || image.segments[2].mem_size > 0x2000 { serial::line("NATIVE DETAIL: unexpected segment layout"); return false; }
+    let Some(space) = paging::multi_space(frames, &image) else { serial::line("NATIVE DETAIL: mapping failed"); return false; };
+    let mut p = Process { pid: 46, entry: image.entry, space, state: ProcessState::Ready };
+    if frames.remaining() != before - 9 || p.space.extra[..3].contains(&0)
+        || p.space.extra[3..].iter().any(|&v| v != 0) || !p.space.nx { serial::line("NATIVE DETAIL: page count or NX mismatch"); return false; }
+    if read_volatile(p.space.extra[1] as *const u64) != 0x1234
+        || read_volatile(p.space.extra[2] as *const u64) != 0 { serial::line("NATIVE DETAIL: initial DATA/BSS mismatch"); return false; }
+    serial::line("ELF_NATIVE_MAP_SELF_TEST_OK");
+    if !p.execute() || p.state != ProcessState::Exited {
+        serial::line("NATIVE DETAIL: process did not exit normally");
+        let fault = read_volatile(addr_of!(PROCESS_FAULT));
+        serial::write("NATIVE FAULT VECTOR: "); serial::number(fault[0]); serial::line("");
+        serial::write("NATIVE FAULT RIP: "); serial::number(fault[2]); serial::line("");
+        return false;
+    }
+    let f = read_volatile(addr_of!(RETURN_FRAME));
+    if f[0] != 46 || f[1] < elf::BASE || f[1] >= elf::BASE + image.segments[0].bytes.len() as u64
+        || f[2] != 0x33 || f[3] != p.space.stack_top || f[4] != 0x2b
+        || !cpu::on_ring0_entry_stack(f[5]) || read_volatile(addr_of!(CALLS)) != [1,1,1,0,0] { serial::write("NATIVE DETAIL: exit/context mismatch, status: "); serial::number(f[0]); serial::line(""); return false; }
+    serial::line("ELF_NATIVE_EXECUTION_SELF_TEST_OK");
+    if read_volatile(p.space.extra[1] as *const u64) != 0x1234 + 1496
+        || read_volatile(p.space.extra[2] as *const u64) != 1496 { serial::line("NATIVE DETAIL: final DATA/BSS mismatch"); return false; }
+    serial::line("ELF_NATIVE_DATA_SELF_TEST_OK");
+    if !p.destroy(frames) || frames.remaining() != before || paging::current_cr3() != kernel { serial::line("NATIVE DETAIL: reclamation mismatch"); return false; }
+    serial::line("ELF_NATIVE_RECLAIM_SELF_TEST_OK");
+    true
+}
+
+// Execute bytes read from the separate FAT volume, after NVMe is stopped.
+pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u8]) -> bool {
+    use crate::elf;
+    let before = frames.remaining();
+    let kernel = paging::current_cr3();
+    let Some(image) = elf::parse(raw) else { return false; };
+    if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
+    serial::line("DISK_APP_ELF_SELF_TEST_OK");
+    let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
+    let mut p = Process { pid: 47, entry: image.entry, space, state: ProcessState::Ready };
+    if frames.remaining() != before - 6 || p.space.code != elf::BASE { return false; }
+    for (i,&b) in image.bytes.iter().enumerate() {
+        if read_volatile((p.space.code_phys+i as u64) as *const u8) != b { return false; }
+    }
+    if !p.execute() || p.state != ProcessState::Exited { return false; }
+    let f = read_volatile(addr_of!(RETURN_FRAME));
+    if f[0] != 73 || f[1] < elf::BASE || f[1] >= elf::BASE + image.bytes.len() as u64
+        || f[2] != 0x33 || f[3] != p.space.stack_top || f[4] != 0x2b
+        || !cpu::on_ring0_entry_stack(f[5]) || read_volatile(addr_of!(CALLS)) != [1,0,1,0,0] { return false; }
+    serial::line("DISK_APP_EXECUTION_SELF_TEST_OK");
+    if !p.destroy(frames) || frames.remaining() != before || paging::current_cr3() != kernel { return false; }
+    serial::line("DISK_APP_RECLAIM_SELF_TEST_OK");
+    true
+}
+
+// Only the separately linked trusted demo can receive the drawing capability.
+pub unsafe fn graphics_demo(frames:&mut crate::allocator::Frames)->Option<crate::graphics::Batch> {
+    let before=frames.remaining();let kernel=paging::current_cr3();
+    let image=crate::elf::parse(include_bytes!("../apps/graphics.elf"))?;
+    let space=paging::process_space_at(frames,image.bytes,Some((crate::elf::BASE>>39) as usize))?;
+    let mut p=Process{pid:48,entry:image.entry,space,state:ProcessState::Ready};
+    write_volatile(addr_of_mut!(GFX_BATCH),Some(crate::graphics::Batch::new()));
+    let executed=p.execute();
+    let batch=read_volatile(addr_of!(GFX_BATCH));
+    write_volatile(addr_of_mut!(GFX_BATCH),None);
+    let f=read_volatile(addr_of!(RETURN_FRAME));
+    let valid=executed&&p.state==ProcessState::Exited&&f[0]==74&&f[1]>=crate::elf::BASE
+        &&f[1]<crate::elf::BASE+image.bytes.len() as u64&&f[2]==0x33&&f[3]==p.space.stack_top&&f[4]==0x2b
+        &&cpu::on_ring0_entry_stack(f[5])&&read_volatile(addr_of!(CALLS))==[1,0,0,0,0];
+    if !p.destroy(frames)||frames.remaining()!=before||paging::current_cr3()!=kernel{return None;}
+    if !valid{return None;}
+    let batch=batch?;if !batch.demo_verified(){return None;}
+    serial::line("GFX_RING3_EXECUTION_OK");serial::line("GFX_REQUEST_REJECTION_OK");serial::line("GFX_PROCESS_RECLAIM_OK");
+    Some(batch)
+}

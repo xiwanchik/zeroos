@@ -1,0 +1,402 @@
+# QEMU monitor is loopback-only, used solely for simulated guest input.
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx) {
+    # Real PS/2 input remains mandatory. Use the original pacing for troubleshooting.
+    $keyHold = 30; $keyGap = 60
+    if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
+    Write-Host "QMP INPUT PACING hold=${keyHold}ms interval=${keyGap}ms"
+    $pollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 100 } else { 20 }
+    $waitStats = @{Calls=0;Polls=0;Milliseconds=0.0}
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try {
+        $client.Connect('127.0.0.1', $Port)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 5000; $stream.WriteTimeout = 5000
+        $reader = [System.IO.StreamReader]::new($stream)
+        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
+        $writer.AutoFlush = $true
+        $greeting = $reader.ReadLine() | ConvertFrom-Json
+        if (-not $greeting.QMP) { throw 'Invalid QMP greeting' }
+        function Send-Qmp($request) {
+            $writer.WriteLine(($request | ConvertTo-Json -Depth 10 -Compress))
+            while ($true) {
+                $line = $reader.ReadLine()
+                if ($null -eq $line) { throw 'QMP disconnected' }
+                $reply = $line | ConvertFrom-Json
+                if ($reply.PSObject.Properties['error']) { throw ('QMP error: ' + $line) }
+                if ($reply.PSObject.Properties['return']) {
+                    if ($request.execute -eq 'query-accelerators') { return $reply.return }
+                    return
+                }
+            }
+        }
+        function Wait-Guest([string]$Marker, [int]$Occurrences = 1) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $waitStats.Calls++
+            try {
+                while ($timer.Elapsed.TotalSeconds -lt 10) {
+                    $data = ''
+                    $waitStats.Polls++
+                    try { $data = Get-Content -LiteralPath $Log -Raw -ErrorAction Stop } catch {}
+                    if ($data -and $data.Contains($Marker)) {
+                        if ($Occurrences -eq 1 -or [regex]::Matches($data, '(?m)^' + [regex]::Escape($Marker) + '\r?$').Count -ge $Occurrences) { return }
+                    }
+                    Start-Sleep -Milliseconds $pollMs
+                }
+                throw ('Guest marker timeout: ' + $Marker)
+            } finally { $waitStats.Milliseconds += $timer.Elapsed.TotalMilliseconds }
+        }
+        function Send-Keys($keys) {
+            foreach ($key in $keys) {
+                Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
+                Start-Sleep -Milliseconds $keyGap
+            }
+        }
+        $stageTimer = [Diagnostics.Stopwatch]::StartNew()
+        function End-Stage([string]$Name) {
+            $line = ('{0} {1}={2:F2}s' -f ([IO.Path]::GetFileName($Log)),$Name,$stageTimer.Elapsed.TotalSeconds)
+            Write-Host "QMP TIMING $line"
+            $line | Add-Content 'logs/test-timing.txt'
+            $stageTimer.Restart()
+        }
+        function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
+            Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"
+            Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $Second"
+            Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest "TASK $First YIELDED"
+            Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest "TASK $Second YIELDED"
+            Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest "TASK $First EXITED"
+            Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest "TASK $Second EXITED"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2' $ReapOccurrences
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' 2
+        }
+        function Test-TimedTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
+            Send-Keys @('s','p','a','w','n','p','ret'); Wait-Guest "TASK TIMER SPAWN: $First"
+            Send-Keys @('s','p','a','w','n','p','ret'); Wait-Guest "TASK TIMER SPAWN: $Second"
+            Wait-Guest "TASK TIMER PROGRESS: $First"; Wait-Guest "TASK TIMER PROGRESS: $Second"
+            Send-Keys @('p','s','ret'); Wait-Guest "TASK $First READY"; Wait-Guest "TASK $Second READY"
+            foreach ($pidToKill in @($First,$Second)) {
+                $keys = @('k','i','l','l','spc') + @(([string]$pidToKill).ToCharArray() | ForEach-Object { [string]$_ }) + @('ret')
+                Send-Keys $keys; Wait-Guest "TASK $pidToKill CANCELLED"
+            }
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2' $ReapOccurrences
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' 3
+        }
+        function Test-BlockingTask([int]$Id, [int]$EmptyOccurrences, [int]$OneReapOccurrences, [int]$TwoReapOccurrences) {
+            Send-Keys @('s','p','a','w','n','s','ret'); Wait-Guest "TASK BLOCK SPAWN: $Id"
+            Wait-Guest "TASK BLOCK: $Id"; Wait-Guest "TASK WAKE: $Id"; Wait-Guest "TASK BLOCK EXIT: $Id STATUS: 0"
+            Send-Keys @('p','s','ret'); Wait-Guest "TASK $Id EXITED"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' $OneReapOccurrences
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' $EmptyOccurrences
+            $worker = $Id + 1; $waiter = $Id + 2
+            Send-Keys @('s','p','a','w','n','p','ret'); Wait-Guest "TASK TIMER SPAWN: $worker"
+            $digits = @(([string]$worker).ToCharArray() | ForEach-Object { [string]$_ })
+            Send-Keys (@('s','p','a','w','n','w','spc') + $digits + @('ret')); Wait-Guest "TASK BLOCK SPAWN: $waiter"
+            Wait-Guest "TASK BLOCK: $waiter"
+            Send-Keys @('p','s','ret'); Wait-Guest "TASK $waiter BLOCKED"
+            Wait-Guest "TASK TIMER PROGRESS: $worker"
+            Send-Keys (@('k','i','l','l','spc') + $digits + @('ret')); Wait-Guest "TASK $worker CANCELLED"
+            Wait-Guest "TASK WAKE: $waiter"; Wait-Guest "TASK BLOCK EXIT: $waiter STATUS: 0"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2' $TwoReapOccurrences
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($EmptyOccurrences + 1)
+        }
+        function Test-ElfTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
+            foreach ($pair in @(@{Name='a';Id=$First},@{Name='b';Id=$Second})) {
+                Send-Keys @('e','x','e','c','spc','slash','a','p','p','s','slash',$pair.Name,'dot','e','l','f','ret')
+                Wait-Guest "TASK ELF SPAWN: $($pair.Id)"
+            }
+            Wait-Guest "TASK ELF PREEMPT: $First"; Wait-Guest "TASK ELF PREEMPT: $Second"
+            Wait-Guest "TASK BLOCK: $Second"; Wait-Guest "TASK WAKE: $Second"
+            foreach ($id in @($First,$Second)) {
+                Send-Keys (@('k','i','l','l','spc') + @(([string]$id).ToCharArray() | ForEach-Object { [string]$_ }) + @('ret'))
+                Wait-Guest "TASK $id CANCELLED"
+            }
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2' $ReapOccurrences
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' 6
+        }
+        function Test-3D {
+            Send-Keys @('g','p','u','3','d','ret'); Wait-Guest 'GPU3D_SCANOUT_OK'
+            $dump3d = [IO.Path]::GetFullPath($Log + '.3d.ppm')
+            Remove-Item -LiteralPath $dump3d -ErrorAction SilentlyContinue
+            try {
+                Send-Qmp @{execute='screendump';arguments=@{filename=$dump3d;device='zero_gpu';head=0;format='ppm'}}
+                $bytes = [IO.File]::ReadAllBytes($dump3d)
+                $prefix = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(80,$bytes.Length))
+                $header = [regex]::Match($prefix,'\AP6\s+64\s+64\s+255\r?\n')
+                if (-not $header.Success -or $bytes.Length -ne ($header.Length + 12288)) { throw '3D PPM dimensions/size mismatch' }
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $actual = ([BitConverter]::ToString($sha.ComputeHash($bytes,$header.Length,12288))).Replace('-','') } finally { $sha.Dispose() }
+                if ($actual -ne 'D33F146BB4D55737AF3A59783C6083CE0E65F408F10A83CE60F3537CA460DEFC') { throw "3D pixel mismatch: $actual" }
+                Write-Host "GPU3D_QMP_PIXELS_OK 4096 SHA256 $actual"
+            } finally { Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'GPU3D_STOP_OK' }
+            End-Stage 'software_3d'
+            Send-Keys @('g','p','u','3','d','s','p','i','n','ret'); Wait-Guest 'GPU3D_SPIN_SCANOUT_OK'
+            $spinDump = [IO.Path]::GetFullPath($Log + '.3d-spin.ppm')
+            Remove-Item -LiteralPath $spinDump -ErrorAction SilentlyContinue
+            try {
+                Send-Qmp @{execute='screendump';arguments=@{filename=$spinDump;device='zero_gpu';head=0;format='ppm'}}
+                $bytes = [IO.File]::ReadAllBytes($spinDump)
+                $prefix = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(80,$bytes.Length))
+                $header = [regex]::Match($prefix,'\AP6\s+64\s+64\s+255\r?\n')
+                if (-not $header.Success -or $bytes.Length -ne ($header.Length + 12288)) { throw 'Spin PPM dimensions/size mismatch' }
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $actual = ([BitConverter]::ToString($sha.ComputeHash($bytes,$header.Length,12288))).Replace('-','') } finally { $sha.Dispose() }
+                if ($actual -ne '8EAF2F3CBB05DA564F94977212521560465FEAA1EFDCC78A79CFFB184A9DB978') { throw "3D spin pixel mismatch: $actual" }
+                Write-Host "GPU3D_SPIN_QMP_PIXELS_OK 4096 SHA256 $actual"
+            } finally { Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'GPU3D_SPIN_STOP_OK' }
+            End-Stage 'software_3d_spin'
+            Send-Keys @('g','p','u','3','d','l','i','v','e','ret'); Wait-Guest 'GPU3D_LIVE_START_OK'
+            try {
+                Wait-Guest 'GPU3D_LIVE_CYCLE_OK'
+                foreach ($phase in @('reset','step','material','flat','asset','asset-return')) {
+                    if ($phase -eq 'reset') { Send-Keys @('r'); Wait-Guest 'GPU3D_LIVE_RESET_OK'; $expected='4E25984E0AD38A98A4485950E566A086E0E5EDCB9D5D80A69750EEB758BCBEFD' }
+                    elseif ($phase -eq 'step') { Send-Keys @('n'); Wait-Guest 'GPU3D_LIVE_STEP_OK'; $expected='E099CEEFEE6165E52E6BC6C5DC24DB98413CBF4798087A1FAAA35393E0310BF3' }
+                    elseif ($phase -eq 'material') { Send-Keys @('m'); Wait-Guest 'GPU3D_MATERIAL_ON_OK'; $expected='E85C1451BA9FADC1EE8C4C8F08EBBE4B9DA118060C02F143B9BB74C40243AA37' }
+                    elseif ($phase -eq 'flat') { Send-Keys @('m'); Wait-Guest 'GPU3D_MATERIAL_OFF_OK'; $expected='E099CEEFEE6165E52E6BC6C5DC24DB98413CBF4798087A1FAAA35393E0310BF3' }
+                    elseif ($phase -eq 'asset') { Send-Keys @('o'); Wait-Guest 'GPU3D_ASSET_LOAD_OK'; $expected='88A5343EB7C25F44ABD4927BBDE66D12DEC8E542155CD9035B18AA6A9D3B2CC4' }
+                    else { Send-Keys @('o'); Wait-Guest 'GPU3D_ASSET_RETURN_OK'; $expected='E099CEEFEE6165E52E6BC6C5DC24DB98413CBF4798087A1FAAA35393E0310BF3' }
+                    $path=[IO.Path]::GetFullPath($Log + '.3d-live-' + $phase + '.ppm')
+                    Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+                    Send-Qmp @{execute='screendump';arguments=@{filename=$path;device='zero_gpu';head=0;format='ppm'}}
+                    $bytes=[IO.File]::ReadAllBytes($path)
+                    $header=[regex]::Match([Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(80,$bytes.Length)),'\AP6\s+256\s+256\s+255\r?\n')
+                    if (-not $header.Success -or $bytes.Length -ne ($header.Length+196608)) { throw 'Live 3D PPM dimensions/size mismatch' }
+                    $sha=[Security.Cryptography.SHA256]::Create()
+                    try { $actual=([BitConverter]::ToString($sha.ComputeHash($bytes,$header.Length,196608))).Replace('-','') } finally { $sha.Dispose() }
+                    if ($actual -ne $expected) { throw "Live 3D pixel mismatch: $actual" }
+                    Write-Host "GPU3D_LIVE_QMP_PIXELS_OK $phase 65536 SHA256 $actual"
+                }
+                Send-Keys @('spc'); Wait-Guest 'GPU3D_LIVE_RESUME_OK'
+            } finally { Send-Keys @('esc'); Wait-Guest 'GPU3D_LIVE_STOP_OK'; Wait-Guest 'GPU3D_LIVE_RETURN_OK' }
+            End-Stage 'software_3d_live' 
+        }
+        Send-Qmp @{execute='qmp_capabilities'}
+        if ($VerifyWhpx) {
+            $accel = Send-Qmp @{execute='query-accelerators'}
+            $accel | ConvertTo-Json -Depth 5 | Set-Content ($Log + '.accelerator.json')
+            if ($accel.enabled -cne 'whpx') { throw 'WHPX was not the active accelerator' }
+            Write-Host 'WHPX_ACTIVE_CONFIRMED'
+        }
+        Wait-Guest 'IDLE_TIMER_WAKE_OK'
+        Send-Keys @('i','d','l','e','ret'); Wait-Guest 'IDLE_STATS_OK'
+        End-Stage 'idle'
+        Send-Keys @('s','m','p','ret'); Wait-Guest 'SMP_RUNTIME_PROBE_OK'
+        End-Stage 'smp_runtime'
+        if ($NormalOnly) {
+            Send-Keys @('h','e','l','p','ret'); Wait-Guest 'TERMINAL_LIVE_HELP_OK'
+            Send-Keys @('r','u','n','ret'); Wait-Guest 'APPS_LIVE_TERMINAL_OK'; Wait-Guest 'APPS_LIVE_RECLAIM_OK'
+            Send-Keys @('s','p','a','w','n','ret'); Wait-Guest 'TASK SPAWN: 1000'
+            Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest 'TASK 1000 EXITED'
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1'
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY'
+            Test-ResumeTasks 1001 1002 1
+            Test-TimedTasks 1003 1004 2
+            Test-BlockingTask 1005 4 2 3
+            Test-ElfTasks 1008 1009 4
+            # Real disk/VFS path, not cached app or RAM volume. Legacy fixture expects PID 47 and returns 1 for runtime PID.
+            Send-Keys @('e','x','e','c','spc','slash','n','v','m','e','slash','d','i','s','k','a','p','p','dot','e','l','f','ret')
+            Wait-Guest 'TASK ELF SPAWN: 1010'; Wait-Guest 'TASK ELF EXIT: 1010 STATUS: 1'
+            Wait-Guest 'STORAGE_LIVE_STOP_OK'
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' 3
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' 7
+            Send-Keys @('c','a','t','spc','slash','n','v','m','e','slash','h','e','l','l','o','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /nvme/hello.txt BYTES: 700 FNV32: 3835500681'
+            Send-Keys @('c','a','t','spc','slash','f','a','t','3','2','slash','h','e','l','l','o','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /fat32/hello.txt BYTES: 900 FNV32: 451357409'
+            Send-Keys @('c','a','t','spc','slash','n','t','f','s','slash','s','m','a','l','l','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /ntfs/small.txt BYTES: 18 FNV32: 1363038642'
+            Send-Keys @('c','a','t','spc','slash','e','x','f','a','t','slash','c','o','n','t','i','g','u','o','u','s','spc','f','i','l','e','dot','b','i','n','ret'); Wait-Guest 'STORAGE LIVE READ: /exfat/contiguous file.bin BYTES: 4200 FNV32: 1533960653'
+            Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=25}},@{type='rel';data=@{axis='y';value=15}})}}
+            Wait-Guest 'MOUSE_LIVE_MOVE_OK'
+            Send-Keys @('w','i','n','d','o','w','s','ret'); Wait-Guest 'WM_LIVE_OPEN_OK'; Wait-Guest 'VIRTIO_GPU_COMPOSITOR_READY_OK'
+            Send-Keys @('esc'); Wait-Guest 'WM_LIVE_RETURN_OK'; Wait-Guest 'VIRTIO_GPU_COMPOSITOR_STOP_OK'
+            Send-Keys @('f','i','l','e','s','ret'); Wait-Guest 'FILES_LIVE_OPEN_OK'
+            Send-Keys @('esc'); Wait-Guest 'FILES_LIVE_RETURN_OK'
+            Send-Keys @('g','p','u','ret'); Wait-Guest 'VIRTIO_GPU_2D_READY_OK'
+            Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'VIRTIO_GPU_2D_STOP_OK'
+            End-Stage 'normal_runtime'
+            return
+        }
+        if ($BenchmarkOnly) {
+            Send-Keys @('g','p','u','b','e','n','c','h','ret'); Wait-Guest 'VIRTIO_GPU_BENCHMARK_OK'
+            End-Stage 'benchmark'
+            Test-3D
+            return
+        }
+        foreach ($key in @('h','e','l','x','backspace','p','ret')) {
+            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
+            Start-Sleep -Milliseconds $keyGap
+        }
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=25}},@{type='rel';data=@{axis='y';value=15}})}}
+        Wait-Guest 'MOUSE_LIVE_MOVE_OK'
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$true}})}}
+        Wait-Guest 'MOUSE_LIVE_PRESS_OK'
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$false}})}}
+        Wait-Guest 'MOUSE_LIVE_RELEASE_OK'
+        foreach ($key in @('d','e','s','k','t','o','p','ret')) {
+            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
+            Start-Sleep -Milliseconds $keyGap
+        }
+        Wait-Guest 'DESKTOP_LIVE_OPEN_OK'
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$true}})}}
+        Wait-Guest 'DESKTOP_LIVE_INFO_OK'
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$false}})}}
+        Start-Sleep -Milliseconds 150
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='y';value=90}})}}
+        Start-Sleep -Milliseconds 150
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$true}})}}
+        Wait-Guest 'DESKTOP_LIVE_TERMINAL_OK'
+        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$false}})}}
+        Start-Sleep -Milliseconds 150
+        foreach ($key in @('h','e','l','p','ret')) {
+            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
+            Start-Sleep -Milliseconds $keyGap
+        }
+        Wait-Guest 'DESKTOP_LIVE_RESUME_OK'
+        End-Stage 'terminal_desktop'
+        function Send-Button([bool]$down) {
+            Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$down}})}}
+            Start-Sleep -Milliseconds 200
+        }
+        function Move-Pointer([int]$dx,[int]$dy) {
+            while ($dx -ne 0 -or $dy -ne 0) {
+                $x=[Math]::Max(-90,[Math]::Min(90,$dx)); $y=[Math]::Max(-90,[Math]::Min(90,$dy)); $dx-=$x; $dy-=$y
+                $events=@()
+                if ($x -ne 0) {$events+=@{type='rel';data=@{axis='x';value=$x}}}
+                if ($y -ne 0) {$events+=@{type='rel';data=@{axis='y';value=$y}}}
+                Send-Qmp @{execute='input-send-event';arguments=@{events=$events}}
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        function Click-Wm([string]$marker) { Send-Button $true; Wait-Guest $marker; Send-Button $false }
+        function Capture-Compositor([string]$stage) {
+            $w=1280; $h=800
+            $coords=[regex]::Matches((Get-Content -LiteralPath $Log -Raw),'(?m)^VIRTIO GPU COMPOSITOR CURSOR: (\d+) (\d+)\r?$')
+            if ($coords.Count -eq 0) {throw 'Missing compositor cursor coordinates'}
+            $cx=[int]$coords[$coords.Count-1].Groups[1].Value; $cy=[int]$coords[$coords.Count-1].Groups[2].Value
+            if ($cx -lt 0 -or $cx -ge $w -or $cy -lt 0 -or $cy -ge $h) {throw 'Cursor outside compositor'}
+            Start-Sleep -Milliseconds 150
+            $gpuPath=[IO.Path]::GetFullPath($Log + '.wm-' + $stage + '.gpu.ppm')
+            $gopPath=[IO.Path]::GetFullPath($Log + '.wm-' + $stage + '.gop.ppm')
+            Remove-Item -LiteralPath $gpuPath,$gopPath -ErrorAction SilentlyContinue
+            Send-Qmp @{execute='screendump';arguments=@{filename=$gpuPath;device='zero_gpu';head=0;format='ppm'}}
+            Send-Qmp @{execute='screendump';arguments=@{filename=$gopPath;format='ppm'}}
+            function Read-Pixels([string]$path) {
+                $bytes=[IO.File]::ReadAllBytes($path)
+                $prefix=[Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(80,$bytes.Length))
+                $header=[regex]::Match($prefix,'\AP6\s+1280\s+800\s+255\r?\n')
+                if (-not $header.Success -or $bytes.Length -ne ($header.Length+3*$w*$h)) {throw 'Compositor PPM dimensions/size mismatch'}
+                $pixels=New-Object byte[] (3*$w*$h)
+                [Array]::Copy($bytes,$header.Length,$pixels,0,$pixels.Length)
+                return ,$pixels
+            }
+            $a=Read-Pixels $gpuPath; $b=Read-Pixels $gopPath
+            function Check-Pixel([int]$x,[int]$y,[int]$rgb) {
+                $i=3*($y*$w+$x)
+                $actual=([int]$a[$i] -shl 16) -bor ([int]$a[$i+1] -shl 8) -bor [int]$a[$i+2]
+                if ($actual -ne $rgb) {throw "Compositor $stage pixel mismatch at $x,$y"}
+            }
+            Check-Pixel 0 48 0x101c2c
+            if ($stage -eq 'initial') {Check-Pixel 502 382 0x30465a; Check-Pixel 582 312 0x32766c}
+            else {Check-Pixel 502 382 0x101c2c; Check-Pixel 532 402 0x32766c; Check-Pixel 582 312 0x30465a}
+            $digest=(Get-FileHash -LiteralPath $gpuPath -Algorithm SHA256).Hash
+            for ($yy=$cy; $yy -lt [Math]::Min($cy+16,$h); $yy++) {
+                $start=3*($yy*$w+$cx); $length=3*([Math]::Min($cx+10,$w)-$cx)
+                [Array]::Clear($a,$start,$length); [Array]::Clear($b,$start,$length)
+            }
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try {
+                $ah=[Convert]::ToBase64String($sha.ComputeHash($a)); $bh=[Convert]::ToBase64String($sha.ComputeHash($b))
+                if ($ah -cne $bh) {throw 'VirtIO compositor differs from GOP outside cursor'}
+            } finally {$sha.Dispose()}
+            Write-Host ('VIRTIO_GPU_QMP_COMPOSITOR_OK ' + $stage + ' ' + $digest)
+            return $digest
+        }
+        Send-Keys @('w','i','n','d','o','w','s','ret'); Wait-Guest 'WM_LIVE_OPEN_OK'
+        Wait-Guest 'VIRTIO_GPU_COMPOSITOR_READY_OK'
+        $initialGpu=Capture-Compositor 'initial' 
+        Click-Wm 'WM_LIVE_FOCUS_OK'
+        Move-Pointer -125 -110; Send-Button $true; Move-Pointer 30 20; Send-Button $false; Wait-Guest 'WM_LIVE_DRAG_OK'
+        Wait-Guest 'VIRTIO_GPU_COMPOSITOR_UPDATE_OK'
+        if ((Capture-Compositor 'drag') -ceq $initialGpu) {throw 'Compositor did not change'}
+        Move-Pointer 172 0; Click-Wm 'WM_LIVE_MINIMIZE_OK'
+        Move-Pointer -222 155; Click-Wm 'WM_LIVE_RESTORE_OK'
+        Move-Pointer 254 -155; Click-Wm 'WM_LIVE_CLOSE_OK'
+        Send-Keys @('esc'); Wait-Guest 'WM_LIVE_RETURN_OK'; Wait-Guest 'VIRTIO_GPU_COMPOSITOR_STOP_OK'
+        $gpuLog=Get-Content -LiteralPath $Log -Raw
+        if ([regex]::Matches($gpuLog,'(?m)^VIRTIO_GPU_COMPOSITOR_UPDATE_OK\r?$').Count -lt 5 -or $gpuLog -match 'VIRTIO GPU COMPOSITOR UPDATE FAILED|VIRTIO GPU DMA DISABLE FAILED|VIRTIO GPU RESET FAILED') {throw 'GPU compositor lifecycle regression'}
+        Send-Keys @('h','e','l','p','ret'); Wait-Guest 'WM_LIVE_RESUME_OK'
+        End-Stage 'windows'
+        Send-Keys @('r','u','n','ret'); Wait-Guest 'APPS_LIVE_TERMINAL_OK'
+        Send-Keys @('a','p','p','s','ret'); Wait-Guest 'APPS_LIVE_OPEN_OK'
+        Move-Pointer -100 0; Click-Wm 'APPS_LIVE_GUI_OK'
+        Send-Keys @('esc'); Wait-Guest 'APPS_LIVE_RETURN_OK'
+        Send-Keys @('h','e','l','p','ret'); Wait-Guest 'APPS_LIVE_RESUME_OK'
+        Send-Keys @('f','i','l','e','s','ret'); Wait-Guest 'FILES_LIVE_OPEN_OK'
+        Move-Pointer 0 -173; Click-Wm 'FILES_LIVE_PREVIEW_OK'
+        Move-Pointer 0 24; Click-Wm 'FILES_LIVE_EMPTY_OK'
+        Move-Pointer 0 24; Click-Wm 'FILES_LIVE_CORRUPT_OK'
+        Send-Keys @('esc'); Wait-Guest 'FILES_LIVE_RETURN_OK'
+        Send-Keys @('h','e','l','p','ret'); Wait-Guest 'FILES_LIVE_RESUME_OK' 
+        End-Stage 'apps_files'
+        Send-Keys @('w','r','i','t','e','c','h','e','c','k','ret'); Wait-Guest 'STORAGE_WRITE_SELF_TEST_OK'
+        Send-Keys @('c','a','t','spc','slash','n','v','m','e','slash','h','e','l','l','o','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /nvme/hello.txt BYTES: 700 FNV32: 3835500681'
+        Send-Keys @('c','a','t','spc','slash','f','a','t','3','2','slash','h','e','l','l','o','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /fat32/hello.txt BYTES: 900 FNV32: 451357409'
+        Send-Keys @('c','a','t','spc','slash','n','t','f','s','slash','s','m','a','l','l','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /ntfs/small.txt BYTES: 18 FNV32: 1363038642'
+        Send-Keys @('c','a','t','spc','slash','e','x','f','a','t','slash','c','o','n','t','i','g','u','o','u','s','spc','f','i','l','e','dot','b','i','n','ret'); Wait-Guest 'STORAGE LIVE READ: /exfat/contiguous file.bin BYTES: 4200 FNV32: 1533960653'
+        Send-Keys @('c','a','t','spc','slash','n','v','m','e','slash','m','i','s','s','i','n','g','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE ERROR: MISSING'
+        Send-Keys @('s','a','v','e','spc','h','e','l','l','o','spc','z','e','r','o','o','s','ret'); Wait-Guest 'FILE_SAVE_SELF_TEST_OK'
+        Send-Keys @('c','a','t','spc','slash','n','v','m','e','slash','s','a','v','e','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /nvme/save.txt BYTES: 64 FNV32: 1510907785'
+        Send-Keys @('r','e','f','r','e','s','h','ret'); Wait-Guest 'STORAGE_LIVE_REFRESH_OK'
+        End-Stage 'storage'
+        Send-Keys @('s','e','t','t','i','n','g','s','ret'); Wait-Guest 'SETTINGS_OPEN_OK'
+        Click-Wm 'SETTINGS_THEME_LIGHT_OK'
+        Send-Keys @('2'); Wait-Guest 'SETTINGS_SPEED_2X_OK'
+        Send-Keys @('s'); Wait-Guest 'SETTINGS_SAVE_OK'
+        Send-Keys @('r'); Wait-Guest 'SETTINGS_RESET_OK'
+        Send-Keys @('l'); Wait-Guest 'SETTINGS_LOAD_LIGHT_2X_OK'
+        Send-Keys @('esc'); Wait-Guest 'SETTINGS_RETURN_OK'
+        End-Stage 'settings'
+        Send-Keys @('g','f','x','ret'); Wait-Guest 'GFX_LIVE_OPEN_OK'
+        Send-Keys @('esc'); Wait-Guest 'GFX_RETURN_OK'
+        End-Stage 'ring3_graphics'
+        Send-Keys @('g','p','u','ret'); Wait-Guest 'VIRTIO_GPU_2D_READY_OK'
+        $dump = [IO.Path]::GetFullPath($Log + '.gpu.ppm')
+        Remove-Item -LiteralPath $dump -ErrorAction SilentlyContinue
+        try {
+            Send-Qmp @{execute='screendump';arguments=@{filename=$dump;device='zero_gpu';head=0;format='ppm'}}
+            $bytes = [IO.File]::ReadAllBytes($dump)
+            $prefix = [Text.Encoding]::ASCII.GetString($bytes,0,[Math]::Min(80,$bytes.Length))
+            $header = [regex]::Match($prefix,'\AP6\s+64\s+64\s+255\r?\n')
+            if (-not $header.Success -or $bytes.Length -ne ($header.Length + 12288)) { throw 'VirtIO GPU PPM dimensions/size mismatch' }
+            for ($y=0; $y -lt 64; $y++) {
+                for ($x=0; $x -lt 64; $x++) {
+                    $i=$header.Length+3*($y*64+$x)
+                    $r=0; $g=0; $b=0
+                    if (($x -lt 32 -and $y -lt 32) -or ($x -ge 32 -and $y -ge 32)) {$r=255}
+                    if ($x -ge 32) {$g=255}
+                    if ($y -ge 32) {$b=255}
+                    if ($bytes[$i] -ne $r -or $bytes[$i+1] -ne $g -or $bytes[$i+2] -ne $b) { throw "VirtIO GPU pixel mismatch: $x,$y" }
+                }
+            }
+            Write-Host ('VIRTIO_GPU_QMP_PIXELS_OK 4096 SHA256 ' + (Get-FileHash -LiteralPath $dump -Algorithm SHA256).Hash)
+        } finally {
+            Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'VIRTIO_GPU_2D_STOP_OK'
+        }
+        End-Stage 'gpu_scanout'
+        Send-Keys @('g','p','u','b','e','n','c','h','ret'); Wait-Guest 'VIRTIO_GPU_BENCHMARK_OK'
+        End-Stage 'benchmark'
+        Test-3D
+        Send-Keys @('s','p','a','w','n','ret'); Wait-Guest 'TASK SPAWN: 1000'
+        Send-Keys @('s','p','a','w','n','ret'); Wait-Guest 'TASK SPAWN: 1001'
+        Send-Keys @('p','s','ret'); Wait-Guest 'TASK 1000 READY'; Wait-Guest 'TASK 1001 READY'
+        Send-Keys @('d','i','s','p','a','t','c','h','ret'); Wait-Guest 'TASK 1000 EXITED'
+        Send-Keys @('k','i','l','l','spc','1','0','0','1','ret'); Wait-Guest 'TASK 1001 CANCELLED'
+        Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2'
+        Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY'
+        Test-ResumeTasks 1002 1003 2
+        Test-TimedTasks 1004 1005 3
+        Test-BlockingTask 1006 4 1 4
+        Test-ElfTasks 1009 1010 5
+        End-Stage 'process_table'
+    } finally {
+        $client.Dispose()
+        $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs)
+        $line | Add-Content 'logs/test-timing.txt'
+    }
+}

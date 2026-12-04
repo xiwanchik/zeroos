@@ -1,0 +1,14 @@
+# ZeroOS — AGENTS
+
+Read `STATUS.md` (or `docs/STATUS.md` inside source ZIP) first. Use `ZeroOS_MASTER_ROADMAP.md` (or `docs/MASTER_ROADMAP.md`) as the controlling plan; read its rules and relevant phase on a fresh context, not its entire history every turn. Historical AGENTS/README/ROADMAP entries are evidence, not current priorities.
+
+- Work on exactly one active phase and its first incomplete task. Fix failures before extending features. PASS is not phase completion. Close phases only after documented gates and FULL; scope/order changes require explicit owner approval.
+- Freeze new 3D demos and unrelated features. Keep existing regressions, isolation, memory/DMA bounds, timeouts and disk integrity. QEMU/disposable disks only until separately authorized qualification.
+- Search relevant source symbols and tests; read only affected files and dependencies. Summarize logs programmatically, open errors and required evidence, not entire successful histories. Never assume a cached result applies to changed code.
+- FAST/SMART for supported development scenarios; critical changes and phase gates require FULL. Compare to last FULL-accepted baseline. Never fabricate results or treat models/static checks as VM execution.
+- Measure actual OS performance separately from build/test time; compare like-for-like. Prefer simple changes and vetted open components.
+- Update compact STATUS after each iteration. Record evidence, blockers, next permitted task, and deviations. Deliver complete importable source ZIP; preserve exact master plan unless owner approves revision. Keep user report short: phase/task, evidence, changes, limitations, next step.
+
+Historical details: `docs/AGENTS_HISTORY.md`, `docs/TEST_RESULTS.md`, `docs/ROADMAP.md`. Read only needed sections. No mandatory external coding agent.
+
+Desktop Alpha product target: `docs/DESKTOP_ALPHA_PLAN.md`, `docs/DESKTOP_UI_SPEC.md`, `docs/DESKTOP_REFERENCE.webp`. Read only for desktop work or route changes. MASTER_ROADMAP phase order remains binding pending explicit approval.
