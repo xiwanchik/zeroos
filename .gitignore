@@ -1,8 +1,18 @@
-# Real build output trees (cargo + UEFI staging)
+# Real build output trees (cargo+UEFI staging)
 /target/
 /esp/
-/apps/*.elf
-/src/*.bin
+
+# The ONLY per-build compiled outputs (not the 13 mandatory baseline assets):
+# apps/native.elf is produced by build.ps1:17 rustc and must not be re-imported as source;
+# apps/*.elf (hello/diskapp/multi/worker_a/worker_b/graphics/abi_probe) are include_bytes!
+# assets the kernel embeds at compile time (same for src/*.bin payloads). They are tracked.
+/apps/native.elf
+src/ap_trampoline.bin
+src/block_payload.bin
+src/process_payload.bin
+src/resume_payload.bin
+src/timer_payload.bin
+src/user_payload.bin
 
 # Runtime / per-VM state (never source)
 /serial.log

@@ -43,13 +43,14 @@ impl Registry {
     pub fn new()->Self {Self{completed:0}}
     pub fn completed(&self)->u64 {self.completed}
     pub fn contains(name:&[u8])->bool {name.eq_ignore_ascii_case(NAME.as_bytes())}
-    pub fn launch(&mut self,frames:&mut Frames,app:&[u8])->bool {
+    pub fn launch(&mut self,frames:&mut Frames,app:&[u8],diagnostic:bool)->bool {
         let Some(next)=self.completed.checked_add(1) else {return false;};
         let before=frames.remaining();
-        if !unsafe {user::disk_app_self_test(frames, app)} || frames.remaining()!=before {return false;}
+        if !unsafe {user::disk_app_self_test(frames, app, diagnostic)} || frames.remaining()!=before {return false;}
         self.completed=next;
-        serial::write("APPS LIVE LAUNCHES: ");serial::number(next);serial::line("");
-        serial::line("APPS_LIVE_RECLAIM_OK");true
+        if diagnostic { serial::write("APPS LIVE LAUNCHES: ");serial::number(next);serial::line(""); }
+        if diagnostic { serial::line("APPS_LIVE_RECLAIM_OK"); }
+        true
     }
 }
 pub fn self_test()->bool {
