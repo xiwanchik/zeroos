@@ -1,0 +1,727 @@
+# ZeroOS 0.30.7 — shared QEMU setup resolver (2026-12-05)
+
+User setup transcript: Rust GNU 1.100.1, Cargo 1.100.1; setup.ps1 line 79 `QEMU check failed`. No kernel build or QEMU guest test occurred. Previous setup selected first PATH executable independently of the pin-first launcher. This mismatch is confirmed by source, not proven to be the cause on the current host. Setup and firmware now share Find-ZeroQemu, preserve explicit launch override, and prefer the existing qualified executable. If the selected executable fails the version check, report path/hash/exit code and stop; do not silently substitute or reinstall. Missing pin is logged; existing PATH discovery/installer policy retained. Kernel, disk fixtures, desktop reference, master plan and all regression markers unchanged. Developer 0.2.2 unchanged. FULL pending; no Windows/PowerShell execution locally.
+
+---
+
+# ZeroOS 0.30.7 — P2.4e asynchronous BSP controller (2026-12-04)
+
+Accepted 0.30.6: `ZeroOS-logs-20261204-221558.zip`, SMART -> FULL, 6/6 TCG, 419 markers per diagnostic VM (1257 total), 16 exact per-AP dispatch traces 1212123, 64 suspensions, 48 CPL3 exits, 16 live enqueues across both profiles, 57 storage stops, six identical NVMe backing hashes, no VM stderr or FAILED marker. Rust build 14.27 s, smoke 261.38 s. Actual native ELF and all 39 screenshots independently checked. P2.4 remains active.
+
+Candidate: replace synchronous BSP runtime_probe with terminal-owned RuntimeProbe state machine. Prepare, await arrival, release, drain and reclaim are separated into terminal loop steps; live publication at most one per iteration. BSP task scheduling, input polling and idle path remain enabled. No spin waiting for AP arrival/publication/completion on BSP; IPI delivery and bounded allocation/reclaim/context checks still synchronous. Preserve old two-round trace and accounting. Check frame deltas during each allocation/reclaim rather than across the whole round, because other BSP operations may allocate between polls. Reclaim only after all APs acknowledge returning to kernel root. Retain roots on timeout/failure and halt BSP fail-closed. Reject second start while active. New COM1 marker SMP_RUNTIME_AP_ASYNC_OK and two per-round BSP drain-poll counts; host requires >=1 first round and >=live enqueues+1 second. 420 FULL / 320 FAST markers. SMART rebased to 0.30.6; FULL required. No extra boot workload outside explicit SMP command.
+
+73/73 local checks passed, including COFF/ELF assembly, existing source contracts, new controller interleaving model and exact marker policy. Python/Bash syntax checks passed (existing Python invalid-escape warning in check_whpx_profile.py). Rust, PowerShell and QEMU unavailable locally: candidate runtime unverified. Only bounded trusted AP jobs; no general task-table ownership, arbitrary ELF or AP fault containment yet. AP publication still uses bounded spin; slow BSP commands can exceed existing AP timeout. Poll counts establish separate controller passes, not measured UI latency or arbitrary user-program overlap. Results are reported on COM1. Master plan, fixtures and Developer unchanged.
+
+---
+
+# ZeroOS 0.30.6 — P2.4d build fix (2026-12-04)
+
+`ZeroOS-logs-20261204-215048.zip`: native ELF built; Cargo failed with two E0133 errors in safe `wait_published` at ap_ring3.rs:176 and 178. No VM tests ran. Last verified version remains 0.30.5. Fixed only the two privileged TSC calls with explicit narrow unsafe blocks and added a source-level guard in check_ap_live_queue.py. No scheduling behavior, timeouts, markers, fixtures or roadmap changes. 72/72 local checks rerun PASS; actual native ELF from failed build passed layout check. Python and Bash syntax checks passed. Rust/PowerShell/QEMU unavailable locally; FULL still required.
+
+---
+
+# ZeroOS 0.30.6 — P2.4d AP retained round-robin contexts (2026-12-04)
+
+Accepted 0.30.5: `ZeroOS-logs-20261204-204246.zip`, SMART -> FULL, 6/6 TCG, 418 markers per diagnostic VM (1254 total), exact AP exit, live enqueue and timer counts in all six logs (48 exits, 16 publications, 32 suspensions), 57 storage stops, six identical NVMe backing hashes, no VM stderr or FAILED marker. Rust build 12.22 s, smoke 260.38 s. Native ELF independently checked. P2.4 remains active.
+
+Candidate: two trusted timed jobs per AP alternate two timer suspensions each and final resumes (dispatch trace 1212123 including finite third job). Copy each validated 672-byte IRQ/FXSAVE frame into an independent 16-byte-aligned supervisor dispatcher-stack buffer before another job can use RSP0. Check distinct address spaces, progress of each private counter, final register/SSE probe and correct kernel CR3/stack restoration for every step. Live round requests job B while A is suspended, C after both jobs exit. Retain all roots until AP acknowledgement; exact per-lane traces, four suspensions per AP per round and unchanged exit/live publication totals enforced by host checks. 419 FULL/319 FAST markers. SMART rebased to verified 0.30.5, FULL required. No extra boot workload outside explicit SMP probe.
+
+72/72 local checks passed (71 in initial sweep, one static assertion updated to match inverted failure condition and passed on rerun); COFF/ELF assembly, Python/Bash syntax checked. Rust, PowerShell and QEMU unavailable locally: candidate runtime unverified. Only bounded trusted jobs, not general runtime task table or arbitrary ELF; BSP waits for batch, no general AP fault containment. Next: integrate asynchronous runtime ownership. Master plan, fixtures and Developer unchanged.
+
+---
+
+# ZeroOS 0.30.5 — P2.4c AP timer suspension/resume (2026-12-04)
+
+Accepted 0.30.4: `ZeroOS-logs-20261204-083845.zip`, SMART -> FULL, 6/6 TCG, 417/417 markers per diagnostic VM (1251 total), exact lane/exit/live enqueue counts in both profiles (48 AP exits, 16 live publications), 57 storage stops, six unchanged NVMe backing hashes, no VM stderr. Rust build 13.20 s, smoke 263.94 s. P2.4 remains active.
+
+Candidate: first job of each AP batch uses the trusted timed payload, remaining jobs preserve the original finite path. Owner AP enables its calibrated one-shot timer and enters CPL3 with IF=1. IRQ saves 15 GPRs and IRET frame and FXSAVE state on the local RSP0 stack, acknowledges LAPIC and restores kernel continuation. AP validates the suspended frame and advancing private counter, resumes on the same stack without intervening IST probe, and after the second timer return sets the private exit flag. The final finite resume exits through the original AP syscall gate. Validate final seed/SSE probe, CR3, stack and entry gate; BSP verifies memory and exact per-lane counts before reclamation. Failure paths stop timer and restore root/gate where possible; no reclaim of unacknowledged jobs. Both Windows profiles and Python diagnostic route require exact per-round preemption counts and new marker (418 FULL/318 FAST). SMART rebased to 0.30.4; FULL required. No extra boot workload outside explicit SMP probe.
+
+71/71 local static/model/assembly/host checks passed, including COFF and ELF assembly and payload byte comparison. Python/Bash syntax checked. Rust/PowerShell/QEMU unavailable locally: candidate runtime unverified. Only trusted fixed jobs, no unrelated user task enters same TSS stack while context suspended; not yet multi-job preemption, runtime task-table integration, fault containment on AP or proof of simultaneous CPL3 execution. Next: per-job retained contexts and actual scheduler ownership. Master plan, fixtures and Developer unchanged.
+
+---
+
+# ZeroOS 0.30.4 — P2.4b live AP FIFO publication (2026-12-04)
+
+Accepted 0.30.3: `ZeroOS-logs-20261204-082003.zip`, SMART -> FULL, six successful TCG VMs, 416/416 markers in each diagnostic VM, exact ordered queue lane records and 48 AP user exits across both boot modes, 57 storage stops, six unchanged NVMe hashes, no VM stderr. Build 16.47 s, smoke 264.19 s. P2.4 remains active.
+
+Candidate: preserve full batch coverage in the first round; in the second, publish only one private root before the IPI. Each AP retires its previous job, returns to its kernel root and publishes the exact waiting slot. BSP checks head/tail/waiting, allocates a new private root and release-publishes the tail; AP acquires tail before reading the job. Two live enqueues per AP, in FIFO order. Bounded TSC timeout (2 s), failure halts the enclosing probe, no live-root reclamation on timeout. All roots remain owned until all mailbox acknowledgements. Existing depth, exit, context, memory, integrity and regression checks retained. Both Windows profiles and Python route require exact per-round live enqueue counts and new marker (417 FULL / 317 FAST). No new boot diagnostic work outside explicit SMP command. SMART baseline rebased to accepted 0.30.3.
+
+70/70 local static/model/assembly/host checks passed. Candidate Rust compilation, PowerShell and VM execution unavailable here. This is a staged live producer/consumer probe, not a fully asynchronous user scheduler; bounded spin only in probe, no AP timer preemption or arbitrary ELF, no proof of concurrent user execution. Next: AP resumable/preemptible jobs. Master plan, fixtures, Developer unchanged.
+
+---
+
+# ZeroOS 0.30.3 — P2.4a bounded AP runtime FIFO (2026-12-03)
+
+Accepted P2.3: `ZeroOS-logs-20261203-235315.zip`, SMART -> FULL, 6/6 TCG, 415/415 diagnostic markers in each diagnostic VM (1245 total), exact AP exit counts 0/1/3 per round in both boot profiles (16 AP exits across six VMs), 57 storage stops, six unchanged NVMe SHA-256 reports, no VM stderr, 39 PPMs independently checked, actual native ELF passed. Rust build 12.56 s, smoke 263.70 s. P2.3 closed for bounded trusted CPL3.
+
+Candidate P2.4a: one fixed-capacity FIFO (depth 3) per AP, BSP single producer, AP single consumer, atomic release/acquire publication of immutable private roots and seed arguments. BSP rejects overflow and premature drain without allocating; owning AP advances head only after verified CPL3 return, CR3/stack/gate restoration. Two batches under existing runtime mailbox IPI and arrival barrier, with distinct seed/private address space for each job. BSP waits for every mailbox acknowledgement before reclaiming, verifies stack results and exact frame accounting, resets each empty queue, and reports actual per-lane drained counts. Host requires ordered lane records (three jobs per lane per round), exact total AP exits (0/3/9 per round for 1/2/4 CPU), one new marker (416 FULL / 316 FAST). Legacy checks and runtime kernel context counts retained. At most 18 private pages per AP per batch (72 KiB; +48 KiB per AP vs previous), returned after batch. No allocation or driver access on AP. SMART rebased to accepted 0.30.2; FULL required.
+
+69/69 local checks passed (static/model/assembly and existing host-native context tests). Rust/PowerShell/QEMU unavailable locally: candidate compilation/runtime unverified. Trusted finite payload, IF=0, batch producer only; BSP waits synchronously; no general AP ELF dispatch, dynamic enqueue, AP timer preemption, migration, or demonstrated overlapping user execution. P2.4 remains active until a runtime user scheduler is qualified. Next after FULL: extend owner-local execution to preemptible resumable user jobs and integrate with runtime task ownership without sharing BSP globals. No new graphics, fixtures, Developer or master-plan changes.
+
+---
+
+# ZeroOS 0.30.2 — P2.3 bounded AP Ring 3 (2026-12-03)
+
+Accepted P2.2: `ZeroOS-logs-20261203-233839.zip`, SMART -> FULL, 6/6 TCG, 414/414 markers on each diagnostic VM (1242 total), exact two-round context CPU/switch counts (168 total), 57 storage stops, six identical NVMe backing hashes, no VM stderr. Build 11.99 s, smoke 263.80 s. P2.2 closed.
+
+Candidate P2.3: retain the existing kernel-context probe and add bounded CPL3 work on each AP. BSP constructs private six-frame roots, publishes immutable jobs before IPI, waits for all acknowledgements before reclaiming. AP switches its own CR3, saves kernel nonvolatile registers and FXSAVE state, enters CPL3 via IRETQ, runs a finite payload using its private user stack, returns via temporary AP-local INT 0x80 DPL3 gate. APIC-ID-specific records avoid BSP user globals. Validate actual CS/SS/RIP/RSP/RFLAGS and RSP0 frame address, result, root/stack restoration, and BSP-observed stack write. Restore the fail-closed gate; no allocation or driver access on AP. Two rounds with exact AP exit counts, 0 on single CPU, 1 per round on 2 CPUs and 3 per round on 4 CPUs. Windows both boot profiles and Python diagnostic route enforce the added marker and counts. All previous markers/checks retained, 415 FULL / 315 FAST. No new boot diagnostic work outside explicit SMP command. SMART baseline rebased to accepted 0.30.1.
+
+68/68 local static/model/assembly checks passed; actual entry/exit assemble for COFF and ELF, fixed payload byte-for-byte verified; Python/Bash syntax checks passed. No Rust/PowerShell/QEMU available locally. Trusted finite payload, interrupts disabled during CPL3; unexpected fault parks AP and BSP fails closed on timeout. No general AP process scheduler, AP syscall ABI, fault recovery, timer preemption or guaranteed concurrent user execution. Master roadmap and disk fixtures unchanged. Developer 0.2.2 frozen. Next after FULL: runtime scheduler queues; P2 remains open.
+
+---
+
+# ZeroOS 0.30.1 — P2.2 CPU-local runtime contexts (2026-12-03)
+
+Accepted P2.1: `ZeroOS-logs-20261203-232442.zip`, SMART -> FULL, 6/6 TCG, 413 diagnostic markers per diagnostic VM (1239 total), normal required/forbidden markers, matching two-round independent SMP checksums on 1/2/4 CPUs in both boot profiles, 57 storage stops, six unchanged NVMe SHA-256 reports, no VM stderr, 39 PPMs independently checked, actual native ELF passed. Build 10.60 s, smoke 269.76 s. P2.1 closed.
+
+P2.2 candidate: reserve separate 32 KiB RSP0 stacks for APs, expose the existing user descriptors through the AP GDTR limit, adopt the same bounded FXSAVE-only CPU ABI on APs, and check loaded GDT/IDT/TSS and RSP0 on the owning CPU. A DPL0 IST3 probe uses the reserved entry stack and verifies real entry/return, before and after each context round. A CPU-local lane holds a dispatcher context, a worker context and its own 32 KiB stack; owner-only access with IF=0, no shared allocator or drivers. Reuse the existing kernel context-switch assembly and register probe, verify local stack data, CPU identity, kernel CR3 and dispatcher RSP across two resumptions and final return. Each CPU performs three dispatch/return pairs per round, two rounds under the existing runtime mailbox barrier. BSP and APs use the same path. Failure poisons the lane and fails the enclosing runtime test. Both Windows profiles and Python diagnostic route require exact per-round CPU and switch counts, one new marker (414 FULL/314 FAST). No new boot diagnostic workload until SMP is invoked. SMART baseline rebased to accepted 0.30.0; critical source changes force FULL.
+
+67/67 local static/model/assembly checks passed; Python and Bash syntax checks passed. Master roadmap and fixtures unchanged, Developer 0.2.2 frozen. Rust/PowerShell/QEMU unavailable locally: candidate compilation and runtime not yet qualified. Additional static stack reserve 992 KiB (AP entry stacks and CPU-local worker stacks), plus about 19 KiB context state. Kernel-only bounded cooperative contexts, not parallel Ring 3, not general runtime queues or XSAVE. Next after FULL: isolate per-CPU user entry/return state and exercise bounded Ring 3 on APs. P2 gates remain open.
+
+---
+
+# ZeroOS 0.30.0 — P2.1 runtime AP mailbox (2026-12-03)
+
+Accepted P1.7: `ZeroOS-logs-20261203-231304.zip`, SMART -> FULL, 6/6 TCG, 411 diagnostic markers per diagnostic VM (1233 total), exact normal boot required/forbidden markers, 3000 lifecycles, 57 storage stops, six unchanged NVMe backing SHA-256 reports, no QEMU stderr, 39 PPMs and actual native ELF independently checked. Rust build 11.06 s, smoke 259.55 s. All three qualification markers present (fault containment, syscall bounds, reclaim). P1 CLOSED 7/7 for the bounded native static ELF ABI; not a general hostile-code sandbox. Four BSP tasks, limited ELF segment sizes and FXSAVE-only policy; no AVX/XSAVE, dynamic loader or generic handles. P2 active.
+
+P2.1 candidate: preserve every legacy SMP test and STOP acknowledgement, but STOP now ends boot workloads and transfers AP ownership to a separate restricted runtime mailbox with interruptible HLT. APs never access dynamic MMIO mappings, allocator, user contexts, or devices (except the pre-existing APIC IRQ handler). Only BSP submits bounded integer work, with monotonic command epochs, one IPI per request, acquire/release publication, arrival barrier, closed-form checksum and bounded timeout; failures halt rather than reuse an uncertain mailbox. `smp` command runs two rounds after terminal readiness; all participating APs arrive before BSP releases work, return verified checksums and re-enter interruptible idle. No artificial runtime probe on ordinary boot until explicitly invoked. Both normal and diagnostic Windows QMP paths exercise it, including FAST; Python diagnostic path exercises it too. Host checks CPU count and both independently calculated checksums. Previous 411 markers preserved plus 2 (413 FULL/313 FAST), same storage tests. SMART rebased to accepted 0.29.6; FULL required. No Developer changes, no master-plan change, fixtures unchanged.
+
+66/66 local static/model/assembly checks passed after updating the boot-profile assertion for the added predicate/input loop. Python and Bash syntax checks passed (existing invalid-escape SyntaxWarning). Rust/PowerShell/QEMU authoring tools unavailable; compilation and runtime not qualified. This is a bounded synchronous kernel probe, not general parallel Ring 3, not proof of speedup or sustained load. Next: per-CPU runtime state and entry/return contexts; then user work ownership, affinity/migration, TLB, expanded registers and input IRQ, 30-minute mixed load and FULL per master P2 gates.
+
+---
+
+# ZeroOS 0.29.6 — P1.7 qualification (2026-12-03)
+
+Accepted P1.6: `ZeroOS-logs-20261203-230133.zip`, SMART -> FULL, 6/6 TCG, 408 markers in each diagnostic VM (1224), exact normal boot required/forbidden markers, 3000 actual process lifecycles (1500 exit, 750 fault, 750 cancel), per-batch reclaim and allocator audit markers, 57 storage stops (5 each normal + 14 each diagnostic), six unchanged NVMe backing SHA-256 reports, no QEMU stderr, 39 PPMs independently matched, actual native ELF passed the layout checker. Rust release build 10.78 s, smoke 260.46 s. P1.6 closed; P1 6/7.
+
+P1.7 candidate: the gate review identified missing synchronous exception handling and an implicit FXSAVE-only CPU ABI. Add CPL3 exception gates for vectors 1,3,4,5,7,10,11,12,16,17,19, with error/no-error frame normalization and fatal kernel-origin fallback; restore prior BSP gates after each slice. Only INT3 and INT 0x80 have user-callable DPL. On BSP CPU init after ExitBootServices, clear CR4.FSGSBASE/OSXSAVE and EFER.SCE, clear SYSENTER_CS if SEP advertised, verify readback. This confines the supported ABI to legacy x87/SSE and INT 0x80; no XSAVE or alternate syscall paths. Diagnostic exercises actual scheduled ELF DE/UD/GP/PF/BP/DB, disabled AVX/SYSCALL (eight fault cases with checked vectors), then a separately linked native ELF validates pointer overflow, supervisor/null address, guard-page crossing, length bound, zero-length write, ENOSYS, invalid sleep, missing PID and getpid, exiting 77 only on success. Reap checks frame audit, CR3, empty slots, default TSS stack. Existing 1000-cycle stress and full regressions retained, three new diagnostic-only markers (411 FULL/311 FAST). SMART rebased to accepted 0.29.5; critical changes force FULL.
+
+65/65 local static/model/assembly checks passed, including COFF/ELF assembly and byte-for-byte ELF probe rebuild. Python and Bash syntax checks passed (existing invalid-escape SyntaxWarning in check_whpx_profile.py). No Rust, PowerShell, QEMU locally: new boot and exception handling not guest-qualified. Not all newly installed exception vectors are directly exercised; NMI/DF/MC and unsupported CPU extensions remain outside P1 process recovery. Four bounded static native ELF slots on BSP, restricted one/three-segment ABI and no general hostile-code sandbox, AVX, dynamic loader or kernel preemption. P1 gate remains open until actual FULL and review of these limits. Master roadmap, disk fixtures and Developer 0.2.2 unchanged. Import ZIP -> SMART -> Prepare/check; send logs.
+
+---
+
+# ZeroOS 0.29.5 — P1.6 process lifecycle stress (2026-12-03)
+
+Accepted P1.5: `ZeroOS-logs-20261203-225038.zip` SMART -> FULL, six TCG profiles PASS, all 405 diagnostic markers in each of three diagnostic VMs (1215 total), all normal required markers and no forbidden ones, live independent ELF preemption/blocking and disk ELF exit in ordinary mode, 54 storage stops, six unchanged NVMe backing SHA reports, no VM stderr, 39 PPMs and actual native ELF independently checked. Cargo release build 12.57 s; smoke 251.12 s. P1.5 closed for bounded trusted static ELF, not arbitrary binaries. P1 5/7.
+
+P1.6 candidate: diagnostic-only stress of 250 batches of four live, independently mapped ELF tasks through the real TaskTable. Each batch exercises one single-RX ELF and one multi-segment ELF exit (existing fixtures deliberately return status 1 for runtime PID), one #UD fault, and one CPU-bound ELF cancelled after real timer preemption and nonzero counter. All resident private pages disjoint; reject fifth task; no premature reap. Each batch checks 28 private frames allocated and returned, four slots reclaimed, empty scheduler, monotonic PID, kernel CR3 and default entry stack. Allocator audit counts occupied bitmap bits before/after and reconciles free count. Actual counters must equal 1000 creations/reaps, 500 exits, 250 faults, 250 cancels. Dedicated stress PID range 10000–10999 isolates live QMP marker checks. Bounded dispatch retries. All prior checks retained; new three diagnostic markers, 408 FULL / 308 FAST, forbidden in normal boot. SMART rebased to accepted 0.29.4 and escalates FULL. No new runtime API or Developer changes; fixtures and master plan unchanged.
+
+64/64 local static/model/assembly checks passed; Python and Bash syntax checks passed (existing Python invalid-escape SyntaxWarning in check_whpx_profile.py, no failure). Rust/PowerShell/QEMU authoring tools unavailable; guest stress not executed yet. Four trusted BSP tasks, fixed preallocated entry stacks, no generic fd/handle subsystem yet (P4); descriptor reclamation here means TaskTable slots, not future file handles. Supported #DE/#UD/#GP/#PF only; no general hostile-code sandbox, AVX/XSAVE or kernel preemption. Next after actual FULL: P1.7 gate review; resolve or explicitly record remaining limitations before P2. Import ZIP -> SMART -> Prepare/check; send logs.
+
+---
+
+# ZeroOS 0.29.4 — P1.5 bounded scheduled ELF (2026-12-03)
+
+Accepted P1.4 evidence: `ZeroOS-logs-20261203-223138.zip`, SMART escalated FULL. Six TCG cases passed, 402 diagnostic markers per diagnostic VM (1206 total), live sleep and older-PID wait completed in both profiles; 54 storage stops, six unchanged NVMe backing hashes, no VM stderr, 39 PPMs and actual native ELF independently checked. Build 10.57 s, smoke 218.76 s. P1.4 closed; P1 4/7.
+
+P1.5 candidate: `exec /apps/a.elf`, `exec /apps/b.elf` load independently linked ELF files through a read-only boot application VFS mount; `exec` also accepts an explicit local VFS file path (24 KiB input bound). The existing narrow static single-RX and three-segment RX/R/RW parsers map separate CR3 roots, NX stack/data, per-task entry stack and a timed resumable context. The same scheduler accepts exit codes, yield/sleep/wait, and the currently supported #DE/#UD/#GP/#PF faults without trusted payload signature checks. Variable-size frame ownership is verified at reap. Diagnostic requires both independent counters to advance under timer preemption, A to progress while B is blocked, B to resume and advance, cancellation/reap, invalid ELF rejection without allocation, runtime-PID exit and #UD fault of disk fixture bytes, and extra-page reclamation of a three-segment ELF. Ordinary and diagnostic QMP tests launch both workers, observe timer preemptions and B block/wake, cancel/reap. Ordinary Windows QMP additionally reads the legacy disk app directly via NVMe and checks exit status 1 (the old probe deliberately requires PID 47), and now requires five storage sessions instead of four; diagnostic still requires fourteen. Three new diagnostic markers, 405 FULL / 305 FAST; previous marker set and normal-mode exclusions preserved. SMART rebased to accepted 0.29.3. Disk fixtures unchanged.
+
+63 local static/model/assembly checks passed after updating stale fixed-frame and CAT-buffer assertions. Python/Bash syntax verified. Two new assembly ELF binaries independently rebuilt byte-for-byte; no Rust/PowerShell/QEMU authoring runtime. Bounded static ZeroOS ABI only, four BSP tasks, one 4 KiB executable page, one 4 KiB stack, optional limited R/RW segments, no dynamic loader, Linux ABI, AVX/XSAVE or general hostile-code sandbox. Other user exception vectors are not yet isolated; run trusted local native files only. Do not mark the entire P1.5 gate complete until real guest results and remaining fault/ABI limitations are assessed. No Developer changes, no master plan changes. Next after acceptance: complete P1.5 fault/loader qualification as needed, then P1.6 1000 lifecycle cycles, final P1 FULL.
+
+---
+
+# ZeroOS 0.29.3 — P1.4 blocking and wakeup (2026-12-03)
+
+Accepted P1.3 evidence: `ZeroOS-logs-20261203-220540.zip`, SMART escalated FULL. Six TCG profiles passed, 399 diagnostic markers each (1197 total), normal exact required/forbidden checks, live timed worker progress and control in all six VMs, 54 storage stops, six unchanged backing hashes, no VM stderr, 39 PPMs and actual native ELF independently verified. Rust build 11.78 s; smoke 197.70 s. P1.3 closed.
+
+P1.4 candidate: add bounded Blocked state, deadline and older-PID dependencies. Existing Ring-3 context gate captures private INT 0x80 sleep (35, 1..1000 ms in RDX) and wait (61, target PID in RDX); zero return on completion, -3 missing older PID, -22 invalid request. Trusted `spawns` sleeps 200 ms; `spawnw PID` waits for older resident task, preventing dependency cycles. Completion includes exit/fault/cancel; this is a completion notification, not POSIX waitpid or exit status. Scheduler excludes blocked tasks, wakes using calibrated TSC or terminal target state, scans before reap to avoid missed completion, permits cancellation while blocked. If no timed runnable work, existing LAPIC HLT idle remains. Diagnostic covers no early dispatch, concurrent worker progress, sleeping wake, wait/cancel/reap, invalid PID, and page reclaim. Live QMP exercises both sleep and wait in normal and diagnostic modes. Three diagnostic markers added (402 FULL / 302 FAST); previous marker set and normal-mode exclusions retained. 62/62 local static/model/assembly tests passed, including COFF/ELF gate assembly and actual payload bytes. No Rust/PowerShell/QEMU available for authoring runtime. BSP only, four trusted slots, deadline polling on scheduler/idle ticks, no general wait queues, arbitrary ELF, AVX/XSAVE or kernel preemption. No measured latency/CPU improvement claimed. Master plan and Developer unchanged. Next after FULL: independently loaded static ELF, then lifecycle stress and P1 qualification.
+
+---
+
+# ZeroOS 0.29.2 — P1.3 user timer preemption (2026-12-03)
+
+Accepted P1.2 evidence: `ZeroOS-logs-20261203-215046.zip`, SMART escalated FULL. Six TCG profiles passed, 390/390 markers in each diagnostic VM (1170 total), normal exact required/forbidden checks, live cooperative A/B/A/B and exit/reap in both modes, separate TSS entry stack and frame reclamation checks, 54 storage stops, six unchanged NVMe backing hashes, no VM stderr, 39 PPMs and actual native ELF independently checked. Build 10.26 s, smoke 177.78 s. P1.2 closed, P1 remains active.
+
+P1.3 candidate: `spawnp` creates a trusted CPU-bound Ring-3 worker with an IF=1 resumable context. It has no syscall or voluntary yield, checks PID-derived GPR/XMM/x87 signatures and increments a private memory word. BSP one-shot LAPIC quantum uses existing 100 Hz calibration (nominal 10 ms). Dedicated IRQ entry saves all 15 GPRs + hardware frame and FXSAVE state before EOI (xAPIC/x2APIC); preserves RAX rather than using syscall return semantics. Returns to suspended kernel caller with IF=0, masks timer/restores normal IRQ gate, restores kernel CR3 and default TSS.RSP0, then dispatches another ready timed task. `TaskTable::auto_slice` schedules one slice per terminal event-loop iteration, not legacy/cooperative tasks. Ready timed work prevents idle HLT; `spawn`, `spawnr`, `dispatch`, `ps`, `kill`, `reap` retain prior semantics, timed dispatch reports PREEMPTED. Boot test verifies eight alternating preemptions, independent page frames, at least two progressing slices per worker, cancellation, reclamation and kernel context restoration. Normal/diagnostic live QMP creates two timed tasks and waits for automatic progress, checks READY, cancels and reaps without manual dispatch. 399 FULL / 299 FAST markers; three new diagnostic and six live markers, old contracts preserved. SMART baseline rebased to accepted 0.29.1; new source and changed core trigger FULL. No new dependencies, no new graphics, no Developer changes.
+
+61/61 local static/model/assembly checks passed (including new handler in COFF and ELF, worker bytes/relocations, revised idle predicates, existing regression checks). Python/Bash syntax verified. No Rust compiler, PowerShell or QEMU available for authoring runtime. Timer-driven user slices only, not preemptible kernel threads or arbitrary ELF; BSP only, APs parked, bounded four-slot table, trusted nonterminating workers require kill/reap; unexpected probe failure fails closed. No general blocked/wait/sleep/wakeup or AVX/XSAVE. No claimed latency improvement. Next after FULL: blocking and wakeup; independent ELF and 1000 lifecycle cycles still mandatory. Master roadmap unchanged. Import ZIP -> SMART -> Prepare/check; send logs.
+
+---
+
+# ZeroOS 0.29.1 — P1.2 runtime cooperative dispatch (2026-12-03)
+
+Accepted P1.1 evidence: `ZeroOS-logs-20261203-213939.zip`, SMART escalated FULL. Six profiles passed, 381 diagnostic markers per diagnostic VM (1143 total), all context save/resume/reclaim markers, ordinary-mode requirements and live input checks, 54 storage sessions, six unchanged NVMe backing SHA-256 reports, no VM stderr, all 39 PPMs and actual native ELF independently checked. Build 10.21 s, smoke 156.20 s. P1.1 closed, P1 remains active.
+
+P1.2 candidate: `TaskTable` now stores optional `ResumeContext` with each trusted resumable process. `spawnr` creates it; `dispatch` runs exactly one slice, reports YIELDED or EXITED. Cyclic PID order avoids immediate redispatch of the lowest PID. `ps` still shows READY after yield; `kill` and `reap` retain existing cancellation and ownership rules. Fixed four-slot 32 KiB entry stacks in supervisor image data reserve 128 KiB, selected in TSS.RSP0 for resumable tasks and restored afterwards; actual hardware entry frame addresses at yield and exit are checked. Stacks are zeroed before reuse. No suspended kernel frames. Diagnostic self-test verifies A/B/A/B, no early reap, cancel after yield, page reclamation and default entry stack restoration. Real terminal QMP tests both normal and diagnostic paths, after existing finite tasks, with count-aware wait for repeated reap/empty markers. Python diagnostic input follows same scenario. Three boot and six live markers added (390 FULL / 296 FAST), old checks retained, normal forbids only new diagnostic boot markers. SMART baseline rebased to accepted 0.29.0, new cpu/user/main/terminal core diff escalates to FULL.
+
+60/60 local static/model/assembly checks passed; Python and Bash syntax checks passed. No Rust compiler, PowerShell or QEMU available for authoring runtime. Manual cooperative dispatch only; trusted bounded probe code, BSP IF=0, APs parked. Dedicated entry stacks, not general preemptible kernel-thread stacks or guarded mappings. Unexpected resumed probe fault fails closed. No general ELF, timer preemption, automatic scheduling, block/wakeup or AVX/XSAVE yet. Next after acceptance: timer-driven preemption and automatic scheduling; all remaining P1 gates still required. Developer 0.2.2 unchanged, master roadmap unchanged. Import ZIP -> SMART -> Prepare/check; send logs.
+
+---
+
+# ZeroOS 0.29.0 — P1.1 resumable user context (2026-12-03)
+
+P0 final gate accepted on existing evidence (no redundant rerun). P0.6 actual `ZeroOS-logs-20261203-212914.zip`: FULL six TCG profiles PASS, 378 markers per diagnostic VM, normal exact required/forbidden checks, all 54 storage stops, six unchanged NVMe backing hashes, zero VM stderr, 39 PPMs and actual native ELF independently verified; compile 10.28 s, smoke 155.63 s vs previous six-case sum 157.48 s (approx 1.2% difference, one run). Mean normal boot 3.21 s and diagnostic 2.96 s (host wall time includes firmware; polling cadence changed). Optional WHPX skipped as previously measured; not qualified. P0.3 ordinary SDL 30/30 and instrumented SDL 30/30 on 0.28.4, owner accepted mitigation on 2026-12-03; initial QEMU root cause remains unknown. P0.2 five pairs recorded host process CPU and separate guest counters; not absolute zero CPU or input-to-visible. P0.4 both modes of 0.28.5 passed; current FULL confirms no regression. Shared build cache considered and deferred to avoid stale artifacts. All P0 tasks complete; no plan modification.
+
+P1.1 candidate: `ResumeContext` is aligned and stores 15 GPRs + 5-qword hardware return frame (160 bytes) and 512-byte FXSAVE image. `resume_enter` saves the kernel caller, restores user FX and complete IRET frame; `yield_finish` captures current user frame and FX, sets yield return RAX=0, returns to kernel caller. Syscall 24 recognized only with active context pointer, preserving legacy syscall path. Context pointer cleared and kernel CR3 restored before returning to other kernel work. Diagnostic uses distinct PIDs 70/90 and private page frames, A yield/B yield/A resume/B resume, checks 14 preserved GPRs plus return RAX, RIP/RSP/RFLAGS, XMM0/XMM15 and x87 in payload, independent state, exits and all 12 pages reclaimed. No broad arbitrary ELF support: probe is trusted, BSP-only with IF=0, APs stopped, existing TSS entry stack (no suspended kernel frames), no AVX/XSAVE support or dedicated per-process kernel stack yet. Ordinary mode excludes this diagnostic; existing task table and old payloads unchanged. Next task after FULL: integrate resumable contexts into runtime task table and kernel stack ownership; subsequently cooperative scheduling and timer preemption. No claim of full multitasking.
+
+Three mandatory diagnostic markers added, 381 FULL / 293 FAST; old 378 retained apart from version label. Both Windows and Python diagnostic contracts updated; ordinary boot forbids new workload markers. SMART baseline remains accepted 0.28.5, changed core escalates to FULL. 59/59 local checks PASS including COFF/ELF assembly and relocation-free payload verification. No Rust compiler, PowerShell or QEMU in authoring environment; runtime acceptance pending. Developer 0.2.2 unchanged. Import ZIP -> SMART -> Prepare/check; send logs.
+
+---
+
+# ZeroOS 0.28.5 — P0.6 bounded readiness waits (2026-12-03)
+
+P0.5 evidence: `ZeroOS-logs-20261203-211723.zip`, FULL requested/effective, TCG normal 3/3 and diagnostic 3/3, 1134/1134 diagnostic markers, 54 TCG storage stops, no TCG VM stderr. WHPX QMP confirmed active and all normal runtime operations passed, four storage stops, but formal FAIL: stderr includes performance monitoring warning hr=80370300 and two unsupported SVM CPUID warnings. All seven NVMe backing SHA reports unchanged; independently checked 39 PPMs and native ELF. Build 10.20 s, smoke 171.20 s including WHPX 13.59 s; sum of six TCG case totals 157.48 s. 2-vCPU boot TCG 3.06 s vs WHPX 2.91 s; no reliable speed advantage from one sample. P0.5 complete as an optional probe, not WHPX qualification. No host changes.
+
+P0.6: no new kernel code. FULL retains both boot modes across 1/2/4 vCPU, original diagnostic markers and pixel checks. SMART retains representative normal/diagnostic pair for unchanged core. Previously measured WHPX is opt-in (`smoke.ps1 -ProbeWhpx` or environment `ZEROOS_PROBE_WHPX=1`); normal report records skipped previous warning failure, strict stderr and integrity checks unchanged for opt-in. Faster bounded readiness polling (boot 50 ms vs 250 ms, guest 20 ms vs 100 ms; `ZEROOS_SLOW_POLL=1` restores previous intervals), guest acknowledgements for first mouse motion/press/release replace three fixed 150 ms sleeps. Existing key pacing and later mouse/render waits preserved. Guest wait calls, polls and time logged. No shared build cache introduced; per-version isolated builds and Cargo cache retained; avoids stale EFI risk. Existing build time about 10 s; focus on the longer smoke workload. Compare the next FULL run to the six TCG cases, not the seven-case total. No claimed acceleration until measured. Developer 0.2.2 unchanged. Import ZIP -> FULL -> Prepare/check; send log ZIP. P0 5/7, P0.6 pending Windows evidence.
+
+---
+
+# ZeroOS 0.28.5 — P0.5 optional WHPX probe (2026-12-03)
+
+Accepted P0.4 evidence `ZeroOS-logs-20261203-210625.zip`: ZIP integrity PASS, cargo release build 12.02 s, normal 3/3 and diagnostic 3/3 FULL, 1134/1134 diagnostic markers, 54 storage stops (4 normal and 14 diagnostic each), six unchanged NVMe backing SHA reports, all six VM stderr files empty. All normal live markers and forbidden boot workload conditions independently checked, native ELF and 39 PPMs validated. Smoke 157.82 s; mean normal boot 3.157 s vs diagnostic 3.163 s, no measurable speedup. P0.4 closed, P0 4/7.
+
+P0.5 host-only change: rebase SMART core inventory to accepted 0.28.5, keep FULL six TCG cases, append one optional normal WHPX 512 MiB/2 vCPU SDL case to SMART/FULL after successful TCG. Check accelerator listing, explicit WHPX only (no fallback), QMP query-accelerators confirms active backend before same normal input test. Separate report, bounded boot wait, mandatory EFI and disk integrity even on optional failure. Do not enable Hyper-V or alter host settings. WHPX optional according to master plan; report actual outcome, not assume availability. QEMU docs: https://www.qemu.org/docs/master/system/whpx.html and https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html . Manual run remains TCG default. FAST omits probe. Kernel and Developer unchanged. No PowerShell or QEMU execution available locally.
+
+---
+
+# ZeroOS 0.28.5 — P0.4 Boot Profiles Fix (2026-12-03)
+
+Actual `ZeroOS-logs-20261203-205733.zip`: ZIP integrity PASS, release Rust compile 10.90 s; SMART -> FULL, six VMs; diagnostic 3/3 PASS with all 378 markers per VM and 14 storage stops each. Ordinary 3/3 reach ZEROOS_KERNEL_READY, but 3/3 normal smoke FAIL before live input: substring matcher interprets AHCI_IDENTIFY_DMA_FRAME_SELF_TEST_OK as forbidden FRAME_SELF_TEST_OK. Replayed all three ordinary serial logs against exact required/forbidden lists: zero missing and zero exact forbidden. All six QEMU stderr files empty, all six backing SHA reports unchanged. Smoke 126.02 s. Ordinary runtime remains untested; no boot speed comparison yet.
+
+Fix: exact case-sensitive serial-line membership for normal required and forbidden markers, both pre-input and post-input; retained lists, fatal checks, numerical checks, input workload, full diagnostic suite and disk protection. Extended check_boot_modes.py with CRLF/LF collision, actual forbidden and missing required marker cases. Kernel and fixtures unchanged, Developer 0.2.2 unchanged. SMART still forces FULL. P0 3/7, P0.4 remains active until normal runtime checks and FULL pass. 56/56 local static/model/assembly checks PASS. No Rust/QEMU/PowerShell execution of this revised harness in the authoring environment.
+
+---
+
+# ZeroOS 0.28.5 — P0.4 Boot Profiles (candidate)
+
+P0.3 closed by explicit owner approval accepting the verified SDL mitigation (60/60 prior visible boots, 30 ordinary and 30 instrumented, plus accepted 0.28.4 FULL). The initial default-display hang root cause is not established; no general QEMU fix is claimed. Master plan unchanged. Developer 0.2.2 stays frozen.
+
+One EFI, normal default; explicit QEMU `-fw_cfg name=opt/zeroos/boot-mode,string=diagnostic` selects the original diagnostic workloads. Bounded read-only PIO directory lookup, based on https://www.qemu.org/docs/master/specs/fw_cfg.html . The actual CPU, paging, timer, PCI, GPU and NVMe setup and DMA checks remain common. Both modes bring up APs, validate shared mappings/IPI/TLB and require STOP acknowledgements before running BSP-only processes. Normal skips diagnostic dispatch/scheduler/preemption, allocator and user/fault/ELF self-tests, AHCI fixture-read test, NVMe synthetic filesystem/workload tests and GUI self-tests. NVMe uses the same validated controller, GPT, FAT16, VFS and catalog/ELF loader; no writes at boot. Necessary bring-up sanity probes (including the existing AP shared-memory handshake) remain; no new graphics features. Runtime features and on-demand explicit test commands remain available. `SMP_SELF_TEST_OK` remains a compatibility readiness marker in both modes; normal additionally reports `SMP_NORMAL_STOP_OK`, not the diagnostic dispatch markers.
+
+Windows FULL validates 3 visible normal SDL boots with loopback QMP input and 3 original diagnostic regressions, all sharing the same hashed EFI and protected fixtures. Normal must not emit diagnostic workload markers before readiness, then must execute app, spawn/dispatch/reap, read four mounts with expected checksums, mouse, file browser, WM and GPU commands. FAST/SMART use representative pairs; SMART escalates to FULL on core changes (accepted 0.28.4 inventory, not this candidate). All 378 diagnostic markers and old numerical predicates remain. Ordinary manual `run.ps1` uses SDL and no mode flag; `-Diagnostic` opts in. Linux run defaults normal, `run.sh -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic` opts in; Python smoke explicitly diagnostic (Windows six-VM gate is primary). Legacy 30-run P0.3 diagnostic suite is now opt-in via `smoke.ps1 -RepeatP03 -TestMode FULL`, not a repeated automatic gate. New normal tests use QMP; they are not a fresh no-QMP 30-boot qualification. No host configuration changes, no physical disks.
+
+56/56 local host static/model/assembly checks PASS, not Rust or VM execution. Actual Windows compile, PowerShell and both boot profiles await verification. No claimed boot speedup yet. Import source ZIP -> SMART -> Prepare/check; send log ZIP. P0 3/7, P0.4 pending runtime evidence, P0.5 blocked until acceptance.
+
+---
+
+# ZeroOS 0.28.4 — ordinary SDL qualification evidence (2026-12-03)
+
+Actual log `ZeroOS-logs-20261203-203848.zip`: ZIP integrity PASS; 30/30 ordinary visible SDL TCG launches (10 each 1/2/4 vCPU), no QMP or CPU-reset trace in arguments, 930/930 SMP markers, zero QEMU stderr. Mean qualification boot 3162.658 ms; qualification 100.40 s. SMART escalated to FULL: 3/3 PASS, 1134/1134 markers, 42 storage stops, unchanged NVMe backing SHA-256, FULL smoke 115.11 s. Cargo release build 8.94 s. Native ELF and 39 PPMs independently verified. Together with instrumented SDL run: 60/60 visible boots. Original failure root cause remains unknown; SDL is a qualified mitigation, not proof of a root-cause fix. Owner exception approval pending per master plan. Documentation-only baseline, no new test run required.
+
+---
+
+# ZeroOS 0.28.4 — P0.3 SDL ordinary qualification
+
+Actual SDL Isolation log `ZeroOS-logs-20261203-202848.zip`: 30/30 visible instrumented SDL TCG boots, 10 each 1/2/4 vCPU, 930/930 SMP markers, FULL 3/3 (1134/1134 markers), 42 storage stops, no QEMU stderr, unchanged NVMe backing SHA. Qualification 101.37 s; FULL smoke 115.55 s. QMP present but not connected on successful qualification boots; CPU reset tracing enabled. The original host hang is not proven fixed, and SDL is a tested mitigation rather than a proven root-cause fix.
+
+New package preserves kernel, fixtures, ordinary SDL arguments and FULL gates. Qualification defaults to no QMP and no reset trace; optional -Trace retains prior diagnostic mode. Failure records serial, args, stderr and process counters; stops without retry. Local static/model/assembly checks: 55/55 PASS. Actual Windows run pending. No Developer changes. Next action after results: document ordinary stability and seek explicit exception if original cause remains unresolved.
+
+---
+
+# ZeroOS 0.28.4 — P0.3 SDL Isolation
+
+Boot Trace: actual build 9.89 s; eight visible 1-vCPU BOOT_PASS, ninth timeout 30.056 s with no serial/stdout/stderr, QEMU alive with window, CPU counter delta zero over 267 ms, QMP greeting but no capabilities response. Reset log identical to successful boots; no live registers or PPM recovered. FULL not reached. QEMU host/display hang is a hypothesis, not proven.
+
+This package explicitly selects SDL with OpenGL disabled for visible qualification and ordinary Windows run. Pinned executable and firmware, kernel, virtual hardware, fixtures, diagnostic QMP and reset logs, 30-second timeout and existing 378-marker FULL regression unchanged. SDL support is checked before qualification; unavailable backend fails explicitly rather than falling back. No retry or weakening. Headless regression unchanged. Instrumented success would not by itself qualify original no-QMP manual launches. Developer 0.2.2 stays unchanged. Import ZIP, SMART, Prepare/check. No standalone scripts to run manually.
+
+Local checks: 55/55 static/model/assembly PASS. No Windows execution.
+
+---
+
+# ZeroOS 0.28.4 — P0.3 Boot Trace (diagnostic package)
+
+Actual 0.28.4 build succeeded (9.42 s). `ZeroOS-logs-20261203-200859.zip`: two BOOT_PASS at 256 MiB/1 vCPU, then TIMEOUT 30.023 s with empty serial, stdout and stderr. SMART escalated to FULL but stopped before regression. Same pinned QEMU/UEFI hashes. This does not locate a failure in GPU or SMP. Previous late GPU trace and current empty serial may have different causes.
+
+This package changes only the host qualification harness and documentation/tests. No kernel version bump; no new dependencies. Add CPU-reset log and an unconnected loopback QMP monitor to visible launches; on failure, sample process counters and attempt bounded QMP capture before terminating. Diagnostic connection failures are recorded without overriding boot result. A successful instrumented matrix alone is not proof of the original no-QMP symptom's resolution. All existing gates, timeout, snapshots and FULL regression are retained. Developer 0.2.2 is unchanged. Use usual SMART import and Prepare/check.
+
+Local checks: 55/55 PASS; actual native ELF from 0.28.4 logs checked. No Windows PowerShell/QEMU runtime validation of trace harness.
+
+---
+
+# ZeroOS 0.28.4 — P0.3 GPU Reset Stabilization Candidate
+
+Use the existing ZeroOS Developer 0.2.2: import this source ZIP, select SMART (escalates to FULL), click Prepare and check, export the usual logs ZIP. No frontend update, no standalone CMD, no physical disks. The old Developer SMP/idle buttons target the old measured 0.28.3 EFI; do not use them for this candidate.
+
+The actual 0.28.3 visible qualification in `ZeroOS-logs-20261203-183650.zip` stopped at run 8 of 1 vCPU: seven complete boots (31 SMP markers each), timeout at `VIRTIO_GPU_DISPLAY_INFO_OK`, 30.056 s, no SMP markers, empty stderr. 2/4 vCPU not attempted. Pinning QEMU alone was insufficient. Failure lies before SMP, in/after GPU boot-probe teardown. Upstream QEMU reset-deadlock discussion https://www.mail-archive.com/qemu-devel%40nongnu.org/msg1224055.html is a plausible explanation, not a confirmed match to this executable.
+
+0.28.4 skips redundant resets only if status already reads zero; disables PCI bus mastering before resetting the completed boot-probe queue, then verifies it again. Existing mandatory reset acknowledgement, 3-second polling deadline, fail-closed boot, DMA reservation and quarantine remain. Explicit serial checkpoints identify PCI quiesce, MMIO status read, reset write begin/return/acknowledgement. A host-side MMIO deadlock cannot be bounded by a guest polling deadline; the external 30-second watchdog still applies. These changes are a candidate mitigation, not proof of repair. Runtime resource session logic is otherwise retained.
+
+Windows FULL now runs `p03-qualify.ps1` before the existing regression: same verified QEMU/firmware, newly built EFI, private snapshots, 10 visible boots each at 1/2/4 vCPU; require all 31 SMP markers, correct CPU counts/version, successful GPU DMA teardown and terminal idle wake. Stop on first failure with full serial/args/stderr/CSV and metadata in logs. Original 378/290 marker sets retained, no skip or automatic retry; separate qualification timing. SMART rebased to accepted 0.28.3 and treats GPU source/firmware changes as core. Python smoke retains original regression without this Windows-specific qualification. Developer and master plan unchanged.
+
+Local validation: 55/55 static/model/assembly checks passed, Python/Bash syntax and source archive integrity checked. Rust, PowerShell and QEMU unavailable in this environment; actual build, Windows script behavior, qualification and regression pending. P0 progress remains 2/7; next P0.4 is blocked until P0.3 acceptance. No new graphics features or dependencies.
+
+---
+
+# 0.28.3 FULL acceptance — 2026-12-03
+
+`ZeroOS-logs-20261203-172327.zip`: 3/3 PASS, 378 markers per VM independently matched, build 9.12 s, smoke 115.29 s, empty QEMU stderr, 14 storage stops per VM, NVMe backing SHA-256 match. Timer wakes 134/178/125 (1/2/4 vCPU), positive wait TSC. Independent native ELF layout, 24 3D pixel hashes, three GPU quadrant patterns and six compositor pairs (cursor masked) verified. P0.1 complete; P0.2 idle CPU measurement pending.
+
+# ZeroOS 0.28.3 — Timer-backed Runtime Idle
+
+0.28.2 FULL accepted from `ZeroOS-logs-20261203-092030.zip`: 3/3 QEMU PASS, 376/376 markers per VM, 9.39 s build, 113.73 s smoke vs 181.69 s in 0.28.1 (37.4% shorter), empty QEMU stderr, 14 storage stops each, unchanged backing SHA-256 reported for all VMs. All 27 static/3D GPU screenshot payloads independently verified, actual native Rust ELF checked, all 5 positive boot timing counters per VM present. WHPX not tested. Boot-to-ready 2.84/3.06/3.07 s, not a normal boot benchmark.
+
+0.28.3 replaces continuous terminal busy-spin on empty input with BSP-only calibrated LAPIC one-shot waits (~2 ms nominal). PS/2 and COM1 polling retained; no input IRQ routing yet. Do not sleep after consuming any raw PS/2 byte, including partial mouse packets and releases; check serial input too. Idle applies to the interactive 3D loop, including pause. Enable IF only across `sti; hlt; cli`, restore the non-preempting timer gate and mask/stop timer before other device, DMA or user-context work. A spurious interrupt can end a wait early; count actual timer ticks only. `idle` prints accumulated wake count and elapsed TSC in counted waits, not CPU utilization or guaranteed input latency. Both QMP paths wait for a timer wake and type `idle` to verify nonzero stats. Two new mandatory markers (378 FULL/SMART, 290 FAST). Previous QMP assertions, safety checks, fixtures and 60 ms pacing retained. SMART rebased to accepted 0.28.2; terminal/timer changes require FULL.
+
+Local validation: 54/54 check scripts passed across batches; static pacing count expectation updated for added Python input sequence and rerun. Initial aggregate invocation timed out after first group; remaining scripts passed separately. Python and shell syntax, original disk bytes, archive integrity checked. Rust, PowerShell and QEMU unavailable here: actual 0.28.3 compile, wakeups, graphics/input regressions, CPU load and latency not yet verified. Manual SMP failure remains open. Timer-backed polling, not fully interrupt-driven input or preemptive runtime scheduler. Next: measure idle host CPU under equal VM conditions, safely separate initialization from diagnostics, then resumable user contexts and scheduling; retain complete regression matrix for critical changes.
+
+---
+
+# ZeroOS 0.28.2 — Performance Baseline & Test Pacing
+
+## Current release
+
+0.28.1 accepted: `ZeroOS-logs-20261203-090732.zip`, 3/3 QEMU PASS, all 376 required markers in each VM, 9.02 s release compilation, 181.69 s full smoke, boot-to-ready 2.82/3.08/3.07 s, QMP 57.31/57.19/57.36 s. Each VM had 14 storage stop acknowledgements and identical NVMe backing SHA-256 `9a21ac9496db61e4d84239925e5fec2e0a248dfa8eb96c78260406fd553ff96e`. Empty QEMU stderr; process table live commands all completed; independently checked 24 3D images, 3 static GPU images, 6 compositor screenshot pairs and actual native Rust ELF layout.
+
+0.28.2 halves the requested QMP keyboard pacing interval from 120 to 60 ms (key hold 50 to 30 ms) in both Windows and Python input drivers. Mouse pacing, marker timeouts, real keyboard input, existing numeric assertions and screenshot checks are retained. The authored FULL path sends approximately 363 keys per VM; nominal sleep budget falls by ~21.8 s per VM, or ~65.3 s across the three profiles. This is a calculation, not measured improvement. If new pacing fails, set `$env:ZEROOS_QMP_SLOW_KEYS = '1'` in the same PowerShell session that invokes the test and rerun from a fresh VM; Linux/Python accepts the same environment variable. There is no automatic conversion of failed fast input into PASS. `test-mode.txt` and stdout record pacing.
+
+The BSP kernel now emits actual post-timer-calibration TSC counters and rate for PCI_GPU, STORAGE, SMP, PROCESSES, TERMINAL. Both smoke suites require exactly one positive reading per stage and rate; Windows logs converted milliseconds in `test-timing.txt`. These are diagnostic-stage elapsed durations including subsystem serial output, not normal boot performance or CPU usage. Early firmware, early CPU/memory initialization and timer calibration are excluded. All 376 previous Windows markers (288 FAST) retained, plus six numeric checks. No initialization, isolation, SMP or storage checks removed. SMART baseline rebased to accepted 0.28.1; the new kernel and launcher changes therefore require FULL on SMART.
+
+Manual Windows launch supports explicit `-Accelerator whpx` when Windows Hypervisor Platform is already enabled. Example: `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -SkipBuild -Accelerator whpx -SerialLog logs/manual-whpx.serial.log`. Default remains TCG, no automatic fallback or host feature changes. Official QEMU documentation: https://www.qemu.org/docs/master/system/whpx.html . WHPX compatibility not tested; if unavailable or fails, return to default TCG. Full automated matrix remains TCG; physical disks are never used. The existing manual SMP issue is still open.
+
+53/53 local check scripts passed, including new static/model boot-profile and pacing contract; Python and Bash syntax checks passed. Original disk fixture bytes unchanged, no new dependencies. Rust, QEMU and PowerShell not available in local container: actual 0.28.2 compilation, faster keyboard input, profiling readings, and WHPX remain unverified. Next system-first work: separate initialization from diagnostics safely, then resumable user contexts and cooperative yield, timer preemption, runtime scheduler, event-driven idle and persistent storage queues. Do not equate shorter test times with faster OS runtime or claim Windows performance superiority without equal-condition benchmarks.
+
+---
+
+# ZeroOS 0.28.1 — Runtime Process Table
+
+0.28.0 confirmed by `ZeroOS-logs-20261203-001103.zip`: 3/3 QEMU PASS, 365/365 mandatory Windows markers per VM, 8.57 s release compilation, 165.98 s full smoke, empty QEMU stderr, 14 storage stop acknowledgements per VM, unchanged NVMe backing SHA-256. All three new asset PPM pixel payloads independently match SHA-256 `88a5343eb7c25f44abd4927bbde66d12dec8e542155cd9035b18aa6a9d3b2cc4`; native ELF layout verified.
+
+New system-first direction: stop extending graphics demos; retain their regressions. `user::TaskTable` owns up to four resident processes with six private frames each, monotonic PIDs starting at 1000, FIFO dispatch by oldest ready PID, ready/running/exited/faulted/cancelled states, cancellation before execution, and explicit reclaim. Kernel CR3 and IF=0 are required, after existing SMP STOP; only the fixed trusted finite process payload is exposed to the terminal. The boot self-test additionally runs a controlled #UD payload and checks independent address spaces, capacity, failure containment, PID monotonicity, FIFO after slot reuse, exact frame reclamation and restored kernel CR3. No arbitrary ELF launch, timer preemption, simultaneous user execution, blocking/wait syscalls, or running-process kill. The table is resident during a boot, not persistent on disk. Existing legacy launchers and graphics paths remain unchanged in behavior.
+
+Terminal: `spawn` creates a ready process; `ps` lists PIDs/states; `dispatch` runs the oldest ready process to completion; `kill <pid>` cancels a ready process; `reap` frees finished/cancelled tasks. Both QMP suites exercise spawn twice, list, execute one in Ring 3, cancel the other, reclaim and confirm empty table. 376 Windows markers (+11); FAST requires 288 including new boot checks but skips new live commands. FULL remains mandatory for core changes. SMART manifest is deliberately rebased to fully accepted 0.28.0, not this unverified version, so 0.28.1 escalates to FULL.
+
+52/52 local host scripts passed in two batches (first aggregate run exceeded container timeout); new check is an independent lifecycle model plus source contract, not execution of Rust. Python and Bash syntax passed; actual 0.28.0 native Rust ELF checked. No new dependencies; disk images and 3D rendering source unchanged. Rust, QEMU and PowerShell not available in this container, so new kernel compilation, real Ring 3 task table and QMP behavior await validation. Manual SMP failure is still unresolved. Next: resumable user contexts and cooperative yield, followed by timer preemption, a runtime scheduler and general executable lifecycle; then writable filesystem, drivers and independent applications. Never install on physical hardware before separate qualification.
+
+---
+
+## 0.25.3 — GPU compositor lifecycle fix
+0.25.2 failed all three QEMU profiles in ZeroOS-logs-20261202-223629.zip. Release compiled in 11.29 s without compiler warnings. SMP_SELF_TEST_OK and ZEROOS_KERNEL_READY were reached in each VM; initial 1280x800 GOP/GPU screenshots were independently compared successfully outside the cursor. The first compositor update failed before any 2D command completion; QMP timed out waiting for VIRTIO_GPU_COMPOSITOR_UPDATE_OK. QEMU clears DRIVER_OK when the PCI MASTER bit is cleared (https://github.com/qemu/qemu/blob/master/hw/virtio/virtio-pci.c); the previous code disabled bus mastering after initial scanout and rejected the resulting device status at the next update. This source-based diagnosis awaits VM confirmation.
+The compositor now keeps DMA enabled only during the exclusive window session; the existing static 64x64 pattern still disables bus mastering after its one flush. All commands remain synchronous, bounded and fenced; ring and backing pages remain permanently reserved, MMIO mappings are temporary, and the window path has no user-CR3 or storage operations. On Esc, reset precedes disabling bus master. Failure paths attempt reset and bus-master disable, quarantine reserved pages and poison the GPU handle; inability to disable DMA halts instead of entering another context. Additional GPU status/sequence diagnostics and SMP failure-stage diagnostics are emitted. SMP test logic, CPU counts and timeouts are unchanged; the reported interactive SMP failure was not reproduced in the supplied headless logs.
+All 346 Windows guest markers preserved except the version literal. Both QMP suites now also require at least five successful compositor updates and reject reset/DMA/update failures after focus, drag, minimize, restore and close. Existing screenshot comparison and static pattern verification remain mandatory. 41/41 local host scripts passed (static/model/assembly/fixture checks), actual native ELF from 0.25.2 verified. No new dependencies or disk fixture modifications. Rust compilation, PowerShell execution and QEMU run of 0.25.3 remain unverified locally. Next: verify this correction in all three profiles, then 0.26.0. For interactive SMP debugging: run.ps1 -SkipBuild -Cpu 1 -Ram 512 -SerialLog logs/manual.serial.log; repeat with -Cpu 2 and preserve the failing log.
+
+---
+
+## 0.25.2 — GPU Compositor
+0.25.1 confirmed by ZeroOS-logs-20261202-222836.zip: 3/3 QEMU PASS, all 343 Windows markers per VM, 9.18 s release build, no compiler warnings, empty QEMU stderr, 14 storage stop acknowledgements per VM, unchanged NVMe backing SHA-256. All three 64x64 GPU PPM screenshots independently verified (4096 pixels each, identical SHA-256), actual native Rust ELF layout verified.
+0.25.2 connects the existing Window Manager to the secondary VirtIO GPU as well as primary GOP. A permanently reserved, contiguous 1000-page (4,096,000 byte) identity-mapped DMA backing supports up to 1280x800 B8G8R8X8 pixels. The same Manager draws into both framebuffers; only damaged CPU regions are redrawn. Full-frame transfer and flush use the existing split ring with wrapped 16-bit indices and monotonic 64-bit fence IDs. DMA is disabled between synchronous operations and reset on escape; failure poisons the GPU handle and leaves the primary GOP interface available. The secondary mirror omits the GOP XOR cursor. The old 64x64 `gpu` / `gpustop` test is preserved. No new dependencies or changes to disk fixtures.
+Both QMP suites now capture two pairs of real 1280x800 GOP and VirtIO screenshots (initial window scene and after real mouse drag), independently test known scene pixels, compare all pixel bytes outside the logged 10x16 cursor rectangle, and require the second GPU image to differ from the first. 346 mandatory Windows guest markers (343 previous retained except version), plus mandatory QMP pixel comparisons and old 64x64 validation. 41/41 local checks passed, including new ring/backing/PPM model checks and rejection cases. Python/Bash syntax and actual 0.25.1 native ELF layout verified. Rust compiler, QEMU and PowerShell are unavailable locally: 0.25.2 actual compilation and VM behavior are NOT yet confirmed. This is a bounded secondary GPU output, not accelerated rendering, vsync, a general graphics server or a physical GPU driver. Next after 3/3 PASS: 0.26.0 partial transfers and measured rendering performance.
+
+---
+
+## 0.25.1 — VirtIO GPU 2D Scanout
+0.25.0 confirmed by ZeroOS-logs-20261202-222011.zip: 3/3 QEMU PASS, all 336 markers in each serial log, 11.55 s release build, no compiler warnings, empty QEMU stderr, 408-byte display-info reply, one active 1280x800 scanout, 14 storage stop acknowledgements per VM, unchanged NVMe backing SHA-256. Previous native Rust ELF verified independently.
+0.25.1 keeps std VGA/GOP primary. An exclusive BSP Runtime owns the previously reserved control-queue page and four additional contiguous identity-mapped DMA pages (16 KiB). `gpu` starts a fresh modern control queue and gets display info, then issues five fenced, synchronous commands (CREATE_2D, ATTACH_BACKING, TRANSFER_TO_HOST_2D, SET_SCANOUT, FLUSH), validating every completion index, ID, exact length, response type, fence ID and canary. The 64x64 B8G8R8X8 resource contains four red/green/blue/white quadrants. Bus mastering is disabled after completion and MMIO is unmapped; the resource remains visible on secondary head zero until `gpustop` resets the device and verifies DMA disabled. Failed sessions poison the handle; reserved pages are not released. Runtime requires original BSP CR3 and IF=0. No user-controlled DMA addresses or physical hardware.
+Both QMP input suites capture the explicitly named zero_gpu secondary device via screendump and independently verify all 4096 RGB pixels and exact PPM size; the host logs SHA-256 and requires guest reset after capture. The old GUI remains GOP-based. 343 mandatory Windows guest markers (336 prior retained except version) plus mandatory host pixel verification. 40 local check scripts passed (host assembly, static, fixtures and models); actual previous native ELF and Python/shell syntax checked. Both fixture images byte-identical; no new dependencies. Rust compilation, QEMU scanout, and PowerShell execution of 0.25.1 remain unverified in this environment. Next after 3/3 PASS: 0.25.2 compositor integration, not 3D yet.
+References: https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/gpu/description.tex and https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html.
+
+---
+
+## 0.25.0 — modern VirtIO GPU transport (QEMU secondary device)
+0.24.0 confirmed by ZeroOS-logs-20261202-220555(1).zip: 3/3 QEMU PASS, all 328 Windows markers in each serial log, 10.01 s release compilation, empty QEMU stderr, graphics execution/rejection/reclaim/framebuffer and live return confirmed. 0.25.0 explicitly keeps std VGA/GOP and attaches a secondary modern virtio-gpu-pci at 00:06.0. New src/virtio_gpu.rs validates the QEMU PCI capability chain and BAR4/5 regions, checks mapped ranges against firmware memory descriptors, reads scanout count, negotiates VERSION_1 only, builds one split control queue in one reserved WB DMA page, submits GET_DISPLAY_INFO (0x0100), verifies one completion with response type 0x1101, exactly 408 bytes, scanout bounds and trailing canary, resets device and disables PCI bus mastering on success or failure. Polling, bounded TSC timeouts; no scanout change, no GPU resource creation, no hardware acceleration, no physical hardware. DMA page permanently reserved; old GOP rendering unchanged in source. Four launch/test scripts changed only to add the GPU and explicit VGA; marker lists extended to 336 Windows mandatory criteria, prior markers preserved except version. All 39 local host assembly/fixture/model/static scripts passed; disk images unchanged. No local Rust compiler/QEMU/PowerShell; new kernel and hardware response not yet validated. Next: if all tests pass, RESOURCE_CREATE_2D, ATTACH_BACKING, TRANSFER_TO_HOST_2D, SET_SCANOUT, RESOURCE_FLUSH, and a QMP screenshot on the secondary output. References: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html and QEMU hw/virtio/virtio-pci.c.
+
+---
+
+# Confirmed baseline 0.2.3 — 2026-12-02
+Source: ZeroOS-logs-20261202-164656.zip, user PC.
+Rust 1.100.1, QEMU 11.1.0, TCG, release build 0.52 s.
+
+| RAM / vCPU | Conventional MiB | PMM pages | Result |
+|---|---:|---:|---|
+| 256 / 1 | 206 | 52626 | PASS |
+| 512 / 2 | 462 | 118138 | PASS |
+| 2048 / 4 | 1997 | 511306 | PASS |
+
+All: UEFI entry, GOP OK, ExitBootServices OK, PMM_SELF_TEST_OK, ZEROOS_KERNEL_READY.
+This does not prove SMP, interrupt handling, or visible screen output.
+
+# 0.3.0 — pending compilation and QEMU validation
+Expected extra markers: GDT_SELF_TEST_OK, IDT_SELF_TEST_OK, INT3_SELF_TEST_OK.
+INT3 must return twice and update the hit count exactly twice. Maskable IRQs remain disabled.
+No TSS/IST, separate stack, own page tables, physical frame reuse, timer or SMP yet.
+
+## 0.3.0 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-164954.zip. Rust 1.100.1, QEMU 11.1.0, TCG. Release build 0.58s. All three cases (256 MiB/1, 512 MiB/2, 2048 MiB/4 vCPU) PASS: PMM, GDT, IDT, INT3, kernel ready. No stderr from QEMU. This is not an SMP or visual framebuffer test.
+
+## 0.4.0 — pending local verification
+New CR3 root with shared inherited mappings and one private four-level subtree. Tests cover two-way alias, remap with INVLPG, and software walk after unmap. Six frames reserved permanently. No hardware fault test after unmap, no reclaim, no per-process address spaces, no SMP. No local Rust compiler or QEMU available.
+
+## 0.4.0 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-165307.zip. Rust 1.100.1, QEMU 11.1.0, TCG, release build 0.68s. 256 MiB/1, 512 MiB/2, 2048 MiB/4 vCPU: all PASS, no QEMU stderr. All five VMM markers confirmed along with previous tests. Not SMP, complete isolation, or visual framebuffer proof.
+
+## 0.5.0 — awaiting Windows verification
+Boot CPU LAPIC timer periodic interrupt test, xAPIC or inherited x2APIC. Require at least four actual interrupts with EOI and successful return, then mask and stop timer. No frequency calibration or SMP.
+
+## 0.5.0 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-165637.zip. Rust 1.100.1, QEMU 11.1.0, TCG, release build 0.81s. All three cases passed, xAPIC mode, 4 timer IRQs in each, no QEMU stderr. Not an SMP or x2APIC test.
+
+## 0.6.0 — awaiting Windows verification
+Bitmap allocator consumes remaining conventional regions after early reservations; reserved 64 KiB explicit heap and bitmap excluded from pool. Test 70 distinct frames, content, invalid frees, reallocation and accounting; heap alignment, distinct writes, reuse, exhaustion and full arena recovery. No global allocator, contiguous frame runs, full frame pool exhaustion test, SMP, new mappings or stack ownership. No Rust/QEMU runtime available during preparation.
+
+## 0.6.0 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-165958.zip. Rust 1.100.1, QEMU 11.1.0, TCG, release build 0.94s. All three cases passed, all frame and heap markers present, no QEMU stderr. Free physical pages: 52591 (256 MiB/1 vCPU), 118101 (512 MiB/2 vCPU), 511257 (2048 MiB/4 vCPU). Not a global allocator or SMP test.
+
+## 0.7.0 — awaiting Windows verification
+Boot stack switch and final stack bounds check; TSS loaded, descriptor busy, IST2 software interrupt records hardware frame and restores original RSP. IST1 assigned to double fault, not deliberately triggered; RSP0 configured but Ring 3 not tested. No local Rust compiler/QEMU.
+
+## 0.7.0 — Windows build failed
+User archive ZeroOS-logs-20261202-170308.zip: rustc 1.100.1, QEMU 11.1.0; E0308/E0277 in src/cpu.rs:115 (u64 - usize). No VM ran.
+
+## 0.7.1 — pending verification
+Explicit u64 conversion in test_ist; all prior tests retained. No local Rust compiler or QEMU available for runtime verification.
+
+## 0.7.1 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-170439.zip. Rust 1.100.1, QEMU 11.1.0, TCG, release build 0.95s. All three cases passed: kernel stack, TSS, IST switch, final stack check and prior markers. QEMU stderr empty. No SMP, double fault injection or user mode tested.
+
+## 0.8.0 — awaiting Windows verification
+Two static 32 KiB worker stacks and cooperative BSP context switch. Three rounds of A/B handoff, six ordered worker steps, three register probes (main, A, B) covering all eight Win64 callee-saved GPRs, XMM6 and MXCSR; stack locals survive yields. FXSAVE64/FXRSTOR64 saves legacy FP/SIMD state, not AVX upper lanes or other XSAVE state. Timer stopped, interrupts off. Threads park at the end; no scheduling policy, reclamation, guard pages or preemption. Local LLVM COFF assembly check passed; same instructions exercised with a separate Linux x86-64 C harness using ms_abi: 1000 rounds passed. Reproduce: python tests/check_context_asm.py. This is not a Rust or QEMU boot test.
+
+## 0.8.0 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-170826.zip. Rust 1.100.1, QEMU 11.1.0, TCG, release build 1.11s. All three cases passed (256 MiB/1, 512 MiB/2, 2048 MiB/4 vCPU). THREAD_REGISTER_SELF_TEST_OK, THREAD_STACK_SELF_TEST_OK, THREAD SEQUENCE: 6, THREAD_SWITCH_SELF_TEST_OK and all prior markers present. Empty QEMU stderr. Not SMP or preemption.
+
+## 0.9.0 — awaiting Windows verification
+BSP-only cooperative weighted round-robin scheduler using existing ABI switch. Three static 32 KiB worker stacks; weights 2:1:1, eight real dispatches; five yields and three exits. Checks first credit epoch, full dispatch order, per-thread volatile locals, completion and return to dispatcher with no runnable tasks. No timer preemption, runtime task creation, blocking/wakeup, stack reclamation, interrupt-safe scheduling, calibrated time slices, AVX/XSAVE or SMP. Existing assembly host harness rerun successfully (1000 rounds); new Rust scheduler has not been compiled or run here. Windows setup/build/run scripts unchanged. Smoke tests require new markers in all three configurations.
+
+## 0.9.0 — verified on Windows, 2026-12-02
+Source: ZeroOS-logs-20261202-171111.zip. Rust 1.100.1, QEMU 11.1.0, q35 TCG. Release build 1.14 s. 256/1, 512/2, 2048/4 all PASS. All prior markers and SCHED_WEIGHT, SCHED_ORDER, SCHED_LIFECYCLE, SCHED_EMPTY, SCHED_SELF_TEST_OK and eight dispatches confirmed. QEMU stderr empty. Cooperative BSP execution only.
+
+## 0.9.1 — pending Windows verification
+Three PIT channel-2 20 ms samples estimate divided LAPIC and BSP TSC rates; median with max spread 25%. A separate PIT 50 ms interval checks 4–7 actual APIC interrupts at nominal 100 Hz. Require TIMER_CALIBRATION_SELF_TEST_OK and TIMER_RATE_SELF_TEST_OK plus all earlier markers. No invariant TSC, real hardware, precise latency or preemption claims. Existing host context harness rerun; not a timer hardware test.
+
+## 0.9.1 — verified on user's Windows PC, 2026-12-02
+Archive: ZeroOS-logs-20261202-171329.zip. Rust 1.100.1, QEMU 11.1.0, q35 TCG, release build 1.20 s. 256/1, 512/2, 2048/4 all PASS, empty QEMU stderr. Median divided APIC Hz: 62499357, 62506557, 62503407 respectively; reloads 624994, 625066, 625034. All three measured 4 IRQs in the independent reference window. All prior markers passed. Not an SMP or physical hardware test.
+
+## 0.9.2 — awaiting Windows verification
+Two CPU-bound static-stack workers; nine timer IRQs alternate between them and return to main. Check four slices per worker with increasing work counter, all GPR signatures, XMM0/XMM15, MXCSR and stack slot. All previous smoke markers plus PREEMPT_PROGRESS_SELF_TEST_OK, PREEMPT_REGISTER_SELF_TEST_OK, PREEMPT_RETURN_SELF_TEST_OK, PREEMPT_SELF_TEST_OK and PREEMPT IRQ COUNT: 9. Separate interrupt context from cooperative scheduler. Local clang COFF and ELF syntax checks, balanced GPR push/pop and dispatch model pass (`python tests/check_preempt_asm.py`). Previous cooperative host test 1000 rounds passes. No local Rust compiler/QEMU; interrupt runtime unverified. No AVX/XSAVE, SMP, general task scheduler, physical hardware or benchmark claims.
+
+## 0.9.2 — verified on user's Windows PC, 2026-12-02
+Archive ZeroOS-logs-20261202-171816.zip. Rust 1.100.1, QEMU 11.1.0, q35 TCG, release build 1.25s. All three cases passed, QEMU stderr empty. Nine preemption IRQs each; work A/B: 1687643/1804041 (1 CPU), 1340307/1162459 (2 CPU), 1278544/1217771 (4 CPU). Previous markers and PREEMPT_PROGRESS/REGISTER/RETURN/SELF_TEST_OK present. Not a multicore benchmark: only BSP ran the test.
+
+## 0.10.0 — pending Windows verification
+ACPI 2 RSDP/XSDT/MADT validated before UEFI exit; copy enabled APIC IDs (up to 16, xAPIC IDs <255). Reserve low SIPI page via EFI AllocatePages when >1 CPU. BSP initializes a dedicated six-page AP 4-GiB identity root, starts each AP via INIT/SIPI and checks AP ID and unique stack top. Each AP waits for a shared release, performs 4096 atomic increments, reports completion and parks IF=0. BSP also contributes 4096. Smoke tests require discovered/online CPU counts exactly matching 1/2/4, one unique online record per AP and total 4096/8192/16384. No AP scheduler, interrupts, TSS, general SMP synchronization, production hardware support or benchmark. APs execute assembly only with separate page tables; no AVX or Rust AP context. Local trampoline rebuild/relocation/offset checks, old host context test and preemption assembly checks pass. No local Rust compiler or QEMU boot test.
+
+
+## 0.10.1 — Windows smoke runner fix (kernel remains 0.10.0)
+User log ZeroOS-logs-20261202-172328.zip confirms successful release compilation in 1.49 s and EFI creation. Windows PowerShell smoke.ps1 line 28 threw MethodCountCouldNotFindBest because String.Contains received five arguments. QEMU stopped before any kernel serial markers were observed. Wait only for ZEROOS_KERNEL_READY, then check every existing mandatory marker, CPU counts, unique AP IDs, shared work and IRQ range. No kernel changes and no relaxed pass criteria. PowerShell execution and SMP boot still require Windows verification.
+
+## 0.10.1 — verified baseline (kernel 0.10.0)
+Source: ZeroOS-logs-20261202-172447.zip, results.txt, three serial logs and developer stderr/stdout. Windows release compiled in 1.39 s. All prior markers and SMP markers passed; QEMU stderr files empty. 1/2/4 discovered and online CPUs, shared work 4096/8192/16384 respectively. AP IDs 1 (2 CPUs) and 1,2,3 (4 CPUs). This confirms AP startup and the bounded atomic workload, not a general SMP scheduler.
+
+## 0.10.2 — pending Windows verification
+Three rounds of one mailbox job per CPU (BSP plus APs), using independently checked sum-of-squares workloads. Expected (jobs, checksum, AP stop acknowledgments): 1 CPU (3, 4443614265, 0), 2 CPUs (6, 31360324170, 1), 4 CPUs (12, 270428378970, 3). The Windows smoke runner requires all previous markers plus three dispatch markers and exact numeric results. Host LLVM rebuild of AP blob (399 bytes, relocation free), 3000 actual mailbox jobs on three Linux threads, 1000 context switches and COFF/ELF preemption assembly syntax checks passed. Rust build, privileged startup and PowerShell execution not tested locally. APs still use temporary identity mappings, IF=0 and no local IDT/TSS; park after receiving stop. No performance claim.
+
+## 0.10.2 — verified on user's Windows PC, 2026-12-02
+Source ZeroOS-logs-20261202-172806.zip. Rust 1.100.1, QEMU 11.1.0, q35 TCG, release build 1.51 s. 256/1, 512/2, 2048/4 all PASS, empty QEMU stderr. Jobs/checksum/stop acknowledgements: 3/4443614265/0, 6/31360324170/1, 12/270428378970/3. All earlier tests passed.
+
+## 0.10.3 — pending Windows verification
+After the existing shared-work barrier, each AP enters a Rust EFI ABI callback with legacy FPU/SSE enabled. It verifies its APIC ID and stack range, constructs its private GDT, IDT and TSS, checks GDTR/IDTR/TR and the busy TSS bit, and invokes a software INT 0x42 using IST2. The probe returns the interrupt stack pointer in RAX, checks the expected five-slot frame and restored original stack. Separate emergency IST1 is configured but not fault-injected. Atomic results published per AP; the BSP and Windows smoke runner require the exact number and IDs of validated APs before preserving the previous mailbox tests. Single CPU case requires zero APs (not an AP runtime test). APs still have IF=0, temporary low-4-GiB identity page tables and no general scheduling or hardware IRQs. Rebuilt 574-byte SIPI blob relocation-free, checked callback slot and relative calls, assembled IST stub for COFF, reran 3000 mailbox jobs, 1000 context switches and preemption assembly checks successfully. Rust compilation, Windows PowerShell and privileged QEMU execution not tested locally. No new dependencies.
+
+## 0.10.3 — confirmed by Windows logs 20261202-173311
+Release build 1.47 s. PASS 256 MiB/1 vCPU, 512 MiB/2 vCPU and 2048 MiB/4 vCPU. AP tables ready counts 0,1,3; all previous dispatch checksums retained. QEMU stderr empty for every VM.
+
+## 0.10.4 — pending Windows verification
+After AP local table validation, switch CR3 to BSP root and check NX/WP plus PAT compatibility. AP reads BSP marker through high VA and writes a per-AP token; BSP verifies via identity mapping and checks exact CR3. Rust mailbox runs under shared root, with the original 3-round job oracle. Require new root/alias markers, CPU counts 1/2/4, AP IDs matching startup, and all previous checks. Four existing host assembly regression scripts passed; they do not exercise privileged CR3 or the new Rust worker. No Rust or QEMU executable in this environment. No concurrent mapping mutations or reclaim yet.
+
+## 0.10.4 — verified by Windows logs 20261202-173658
+Release build 1.54 s, rustc 1.100.1, QEMU 11.1.0, q35 TCG. All three cases PASS; QEMU stderr files empty. Common-root CPUs 1/2/4, AP root IDs none/1/1,2,3. Shared alias marker in each log; job totals 3/6/12 and original checksums 4443614265/31360324170/270428378970. Previous tests and kernel-ready marker passed. This is a bounded test, not an SMP thread scheduler.
+
+## 0.10.5 — pending Windows verification
+Fixed xAPIC vector 0x52, per-ID atomic receive counters, EOI, IRETQ. AP-local IRQ initialization after common CR3; reply from AP worker after IRQ returns, exact ACK and receive counts, ISR cleared. Three BSP self sends and three directed round trips per AP, expected total 3/9/21; prior dispatch checks unchanged. Five host regression scripts pass, new assembly assembled as COFF and ELF, Python syntax verified, previous build/setup/run scripts byte-identical. No local Rust, QEMU or Windows runtime verification. APs poll until STOP; no general SMP scheduling, AP timer, TLB shootdown or idle wake support.
+
+## 0.10.5 — verified Windows logs 20261202-174047
+All 3 configurations PASS, release build 1.77 s, QEMU stderr empty. IPI total 3/9/21, BSP RX 3/6/12, round trips 0/3/9. Previous markers, checksums and kernel-ready present.
+
+## 0.10.6 — pending Windows verification
+Separate wake IPI 0x53, interrupt-protected counter recheck and STI/HLT, bounded controlled remap with local INVLPG on every CPU and old/new frame checks. New counts TLB ACK CPUs 1/2/4, idle APs 0/1/3, wake IRQs 0/6/18. All six host scripts passed (assembly/model and legacy host execution); no new Rust/QEMU runtime test locally. No reclaim, arbitrary page-table changes or production SMP scheduler.
+
+## 0.10.6 — verified Windows logs 20261202-174459
+All three configurations PASS, release build 1.64 s, QEMU stderr empty. TLB ACK CPUs 1/2/4, idle APs 0/1/3, wake IRQs 0/6/18, prior markers/checksums and kernel-ready present.
+
+## 0.10.7 — pending Windows verification
+Shared weighted policy with independent CPU-local dispatcher/context/stacks, initial worker barrier, register probe on all 5 yields per CPU, pinned CPU identity and exit lifecycle. Expected 3/6/12 threads, 8/16/32 dispatches, 5/10/20 probes, 0/7/21 AP wake IRQs. Existing TLB, IPI and dispatch criteria preserved. Six prior host checks and independent scheduler model pass. No local Rust compilation or QEMU execution; test only, not production SMP scheduling. No AP preemption/migration.
+
+## 0.10.7 — verified Windows logs 20261202-174910
+All three configurations PASS, release build 2.13 s, QEMU stderr empty. Scheduler CPUs 1/2/4, threads 3/6/12, dispatches 8/16/32, register probes 5/10/20. AP wake IRQs 0/7/21. All earlier markers and kernel-ready confirmed.
+
+## 0.10.8 — pending Windows verification
+Per-CPU xAPIC local timer preemption test: independent IRQ frames, FXSAVE areas, worker stacks and APIC-ID lookup. Barrier before timers start. Each CPU must produce exactly nine timer IRQs and four advancing slices per worker, preserve GPR/SSE/MXCSR/stack state and return to the original dispatcher. BSP checks lane IDs and positive work counts. Expected total timer IRQs 9/18/36 and AP wake IRQs 0/8/24. Eight local tests passed; new handler/worker assembly assembled as COFF and ELF, not executed with privileged interrupts. Rust build, PowerShell and QEMU pending. Fixed QEMU timer reload assumption; no generalized scheduling, migration or AVX. Existing weighted scheduler and BSP preemption preserved.
+
+## 0.10.8 — verified Windows logs 20261202-175444
+All three configurations PASS, release build 1.96 s, QEMU stderr empty. SMP preemption CPUs 1/2/4, IRQs 9/18/36, each worker positive progress; context and return markers present. Wake counts 0/8/24. All previous tests and kernel-ready confirmed.
+
+## 0.10.9 — pending Windows verification
+Bounded cooperative migration using existing ABI context switch/probe. Independent host regression test transferred a suspended stack 1000 times between two live Linux threads, checking distinct Linux thread IDs, stack local and GPR/XMM6/MXCSR. Model covers 1..16 CPUs. Expect threads/probes 2/4/8, moved 0/2/6, AP wake IRQs 0/9/27. Not a general scheduler. No new Rust compilation or QEMU execution locally.
+
+## 0.10.9 — verified Windows logs 20261202-180011
+All three configurations PASS, release build 1.91 s, QEMU stderr empty. All 70 required Windows markers present. Threads 2/4/8, moved 0/2/6, probes 2/4/8, wake IRQs 0/9/27. Prior tests and kernel-ready confirmed.
+
+## 0.10.10 — pending Windows verification
+New finite combined test: prime all pairs on BSP using 3 real timer IRQs each, then transfer suspended IRQ contexts to destination CPU and resume with 7 IRQs, high/normal quanta 4/2. Expected threads 2/4/8, moved 0/2/6, prime IRQs 3/6/12, resume IRQs 7/14/28, high slices 4/8/16, normal slices 2/4/8, wake IRQs 0/10/30. Preserve previous 70 markers, add three, exact counts and CPU IDs. All nine local host regression scripts passed; actual assembly selector exercised for all three modes in userspace. Rust compiler, QEMU and Windows PowerShell unavailable locally. No general scheduler or arbitrary live migration; test uses static pairs with no AVX/TLS.
+
+## 0.10.10 — verified Windows logs 20261202-180654
+All three configurations PASS, build 1.93 s, QEMU stderr empty. Threads 2/4/8, migrated 0/2/6, prime IRQs 3/6/12, resume IRQs 7/14/28, high slices 4/8/16 and normal 2/4/8. All 73 mandatory markers present.
+
+## 0.11.0 — pending Windows verification
+New private user address-space test on BSP. Seven mandatory user markers (80 total), hardware protection faults 5 and 7, DPL3 gate return via RSP0, stack magic, CR3 restoration. Ten local host scripts passed; new gate assembly built in COFF and ELF and exact payload bytes verified against clang assembly. Python smoke syntax checked. Rust and QEMU not available locally. Trusted fixed payload only; no arbitrary process isolation claim.
+
+
+## 0.11.1 — Ring 3 compile fix
+User log 20261202-181149: Rust E0133 at cpu.rs:300 (mutable static field address outside unsafe block). Build stopped before QEMU. Form only the raw address in an explicit unsafe block; no memory read/write or reference. All previous checks unchanged except the release banner. No syscall features added. QEMU verification pending.
+
+## 0.11.1 — verified Windows logs 20261202-181336
+All three configurations PASS, release build 2.07 s, all 80 required markers, stack NX=1, QEMU stderr empty.
+
+## 0.11.2 — pending Windows verification
+Ten host regression scripts passed, including COFF/ELF assembly of new syscall gate, checked payload encoding/offset and ABI alignment. Python smoke syntax passed. Require eight returning calls, six new syscall test markers, payload text and all prior markers. No Rust compilation or QEMU execution available locally. Trusted fixed payload only.
+
+## 0.11.2 — verified Windows logs 20261202-181759
+All three configurations PASS, release build 2.14 s, all 88 mandatory markers, eight returning calls per VM, payload output, NX=1 and empty QEMU stderr.
+
+## 0.11.3 — pending Windows verification
+Eleven host regression scripts passed. New relocation-free process payload assembled and compared to checked-in binary; exit offset 40. Require seven added lifecycle markers including three completed processes, same user virtual addresses with disjoint physical pages, distinct PID, private stack writes, actual frame reuse and return to original free count. Rust compilation and QEMU execution unavailable locally. Sequential trusted payloads only.
+
+## 0.11.3 — confirmed
+ZeroOS-logs-20261202-182128.zip: release build 2.34 s; 256 MiB/1, 512 MiB/2, 2048 MiB/4 all PASS. All 95 required markers present in each serial log, three completed processes each, QEMU stderr empty.
+
+## 0.11.4 — pending QEMU
+All 12 host check scripts passed; new exception stubs compiled to COFF and ELF, four payload byte sequences match assembled instructions, frame size normalization verified. All 95 previous Windows criteria retained except updated version banner; eight new mandatory markers (103 total). Eight setup/build/run scripts byte-identical. Rust compilation and QEMU hardware exception delivery not tested locally. No new dependencies.
+
+## 0.11.4 — confirmed
+ZeroOS-logs-20261202-182502.zip: all three PASS, 2.34 s release build, four process faults per VM, six fault/recovery checks and final ready marker, empty QEMU stderr.
+
+## 0.12.0 — pending QEMU
+All 13 host scripts passed. Independently assembled and linked ELF rebuilt byte-for-byte; validated ELF metadata, RX segment, nonzero entry and zero-fill size. Rust parser has 17 in-kernel negative cases. Eight new mandatory Windows markers; prior 103 retained with updated version. Rust compile and hardware execution unavailable locally. No new dependencies.
+
+## 0.12.0 — confirmed
+ZeroOS-logs-20261202-183712.zip: all three PASS, 2.23 s release build, ELF rejection/header/segment/entry/execution/reclaim checks and Hello from ELF64! in each VM, empty QEMU stderr.
+
+## 0.12.1 — pending QEMU
+All 14 host scripts passed. New standalone ELF reproduced byte-for-byte; three PT_LOAD segments RX/R/RW, RW spans three pages with BSS, expected fault and exit symbol offsets, no relocations. Kernel tests 17 malformed images and three sequential process instances with full memory reclamation. 120 mandatory Windows markers. Python smoke syntax checked; eight setup/build/run scripts byte-identical. Rust compiler and QEMU unavailable locally.
+
+## 0.12.1 — confirmed
+ZeroOS-logs-20261202-185038.zip: all three PASS, 2.50 s release build, all 120 mandatory markers present in each serial log, multi ELF output, BSS/data/RO/NX/reclaim checks, empty QEMU stderr.
+
+## 0.12.2 — pending Windows verification
+All 14 previous host regression scripts passed, plus new layout test using clang/LLD assembly fixture (not the Rust app). The native Rust ELF is generated on user's PC before kernel build. Python smoke syntax and bash build syntax passed; all old markers retained with release banner changed. New 126 markers total. No Rust compilation or QEMU execution locally.
+
+
+## 0.12.3 — native ELF layout/diagnostic fix
+0.12.2 compiled on Windows but all 3 VMs failed before native MAP marker. Exact predicate unknown because compiled ELF absent. Explicit large-model sections; accept GNU OSABI v0 in strict multi profile; diagnostic native ELF in logs and detailed serial stages. All 126 existing markers retained (version updated). New build/runtime pending.
+
+## 0.12.3 — confirmed
+ZeroOS-logs-20261202-190519.zip: all 3 PASS, 2.57 s kernel compilation, all 126 markers in each serial log, empty QEMU stderr. Actual native Rust ELF independently validated; 13,304 bytes, GNU OSABI v0, three load segments, SHA256 matches build output.
+
+## 0.13.0 — pending QEMU
+All 15 previous host check scripts pass; actual native ELF check and digest pass. Previous 126 markers retained, four added (130 total). Python smoke syntax checked; eight setup/build/run scripts byte-identical. New PCI module is not compiled or hardware-tested locally. Q35 inventory validation in Windows smoke requires host bridge, AHCI, correct counts, unique BDFs and multifunction discovery.
+
+## 0.13.0 Windows / QEMU confirmation
+20261202-190924: 3/3 PASS (256/1, 512/2, 2048/4), 2.62 s optimized build, all 130 required markers in each serial log, empty QEMU stderr; 5 devices, 1 populated bus, 2 secondary functions each. Actual native ELF digest 073190e13b3d8da6f4d0b3840ed4fb59d6d0bca25338dce51a3d4b259683db30, validated headers.
+
+## 0.13.1 local verification
+All 15 previous Python test scripts passed, actual native ELF independently validated; Python smoke syntax checked. New MCFG parser includes a fixture checked at boot, not executed locally. New Rust code, ECAM and Windows smoke execution pending. No new dependencies or changes to setup/build/run scripts.
+
+## 0.13.1 — confirmed
+ZeroOS-logs-20261202-191826.zip: 3/3 PASS, 3.01 s optimized build; all 134 required markers in each serial log, empty QEMU stderr. ECAM base 0xe0000000, buses 0-255, five matched devices and 29 empty slots per VM. AHCI extended offsets 0x100 and 0xffc read as ffffffff (not evidence of extended capabilities).
+
+## 0.13.2 — pending QEMU
+All 15 previous local Python check scripts passed, actual native ELF layout checked, Python smoke syntax valid. New seven markers (141 total) require Q35 AHCI BAR5, bounded private RO/NX mapping, real CAP/GHC/PI/VS and per-port reads, unmap and repeat mapping. Smoke compares BAR address and actual port inventory with PI bitmask. No local Rust compiler, QEMU or Windows PowerShell execution. No device writes, DMA, or disk access.
+
+## 0.13.2 confirmed / 0.14.0 pending
+
+User logs `ZeroOS-logs-20261202-192303.zip`: 256 MiB/1 CPU, 512 MiB/2 CPU, 2048 MiB/4 CPU all PASS; all 141 old smoke markers checked in each serial log, zero QEMU stderr bytes, optimized build 2.94 s. AHCI BAR5 0x81010000, 6 implemented ports, 2 linked (ATA port 0, ATAPI port 2). 0.14.0 adds 8 markers; 15 earlier host test scripts and static AHCI descriptor checks passed. Actual Rust build, DMA, hardware cleanup and Windows smoke pending. No performance claims.
+
+## 0.14.1 — read-only sector fixture
+0.14.0 confirmed by user log 20261202-192731: all 3 VM PASS; 149 required Windows markers each, empty QEMU stderr, 3.52 s optimized compilation. ATA IDENTIFY returned QEMU HARDDISK, 1032192 sectors of 512 bytes (528482304 bytes = 504 MiB), LBA48=1, PRDBC=512, guard and DMA stop passed.
+
+0.14.1 adds a dedicated 4 MiB raw nonbootable test fixture on Q35 SATA port 1 (ide.1), copied into private VM directories on Windows and attached with snapshot=on. Preserve port 0 IDENTIFY regression. Confirm fixture IDENTIFY capacity 8192 sectors, DMA/LBA48 and 512-byte logical sectors before issuing read-only ATA READ DMA EXT (0x25) for LBA 7 count 1, LBA 23 count 2, LBA 7 count 1. Check each byte, PRDBC, FNV-1a 32-bit, untouched tail guard, bounded waits and stopped engines before descriptor reuse or restoring old DMA addresses. 2048 bytes total in three read commands. One additional reserved DMA page; never reclaim on error. No disk-write command, NCQ, IOMMU, general block device API or physical hardware support. All 17 local test scripts passed (includes static new fixture/FIS/launcher check); Python syntax and shell syntax checked. Rust, Windows scripts and QEMU execution still unverified in authoring environment. 156 Windows markers; retain all 149 earlier criteria except banner version update. Next: block device abstraction, then NVMe and filesystem.
+
+## 0.14.1 — verified on user's Windows PC
+Source: ZeroOS-logs-20261202-193151.zip. All three VMs PASS; 156/156 markers each, 3.56 s release build, empty QEMU stderr. In each VM LBA 7 x1 / 23 x2 / 7 x1 returned 512/1024/512 bytes, FNV32 3265553861/3274928325/3265553861, total 2048 bytes.
+
+## 0.14.2 — pending Windows and QEMU
+18 local check scripts passed, including fixture data/command-plan verification. New Rust code has not been compiled. Require all 166 markers, nine rejected requests, six adapter read commands, 2616 delivered bytes and unchanged previous read rows in each VM.
+
+## 0.14.2 user run, 2026-12-02 19:36
+Source ZeroOS-logs-20261202-193641.zip. All three VMs PASS (256 MiB/1, 512 MiB/2, 2048 MiB/4), 166/166 required markers each, empty QEMU stderr, release build 3.69 s. BLOCK REJECTED REQUESTS: 9, BLOCK BACKEND READ COMMANDS: 6, BLOCK DELIVERED BYTES: 2616 in all three.
+
+## 0.14.3 local checks
+19 Python test scripts passed (static and host assembly/model checks only). New NVMe kernel Rust compilation and QEMU execution not performed locally. All 166 older Windows markers retained, with version banner updated, plus 15 new required markers (181 total).
+
+## 0.14.3 — user verification
+Source: ZeroOS-logs-20261202-194236.zip. 3/3 PASS, 181/181 required markers in each log, 3.86 s build, empty QEMU stderr. NVMe 8192 sectors of 512 bytes, 7 reads, CQ head 3, stop marker. All earlier tests passed.
+
+## 0.15.0 — pending user verification
+20 local check scripts passed (assembly, models and fixture checks, not Rust execution). Require 187 Windows markers including FAT16 mount, lookup, fragmented read, bounds/chain, 700 bytes and overall success. New Rust compilation and QEMU execution pending.
+
+## 0.15.1 — confirmed
+ZeroOS-logs-20261202-195057.zip: all 194 Windows markers present in each of 3 serial logs, all 3 PASS, empty QEMU stderr, release build 4.05 s. Disk app 4784 bytes, ELF validation, actual output Hello from NVMe FAT16!, exit/reclaim markers.
+
+## 0.16.0 — local verification only
+All 22 Python check scripts passed, including 1000 context switches, 1000 cross-thread stack transfers and previous assembly/fixture checks. New terminal test script checks source integration, bounds and marker agreement; does not execute Rust. Python syntax and shell syntax checked. 200 Windows markers, 194 retained except version banner. Rust compilation, PS/2 hardware acknowledgments, framebuffer and interactive input not yet tested on target.
+
+
+## 0.17.0 — PS/2 input
+0.16.0 confirmed 3/3 QEMU PASS, 200/200 required markers per VM, 4.13s build, empty QEMU stderr. New release adds shared PS/2 input routing, mouse packets and cursor, and loopback QMP live input verification (207 markers). Actual new Rust compilation and QEMU run pending; no physical hardware or media writes.
+
+
+## 0.18.0 — graphical workspace
+0.17.0 verified by ZeroOS-logs-20261202-200251.zip: 3/3 PASS, 207/207 markers each, 5.44 s release build, empty QEMU stderr, real keyboard and mouse QMP input. 0.18.0 adds a bounded 640x480+ framebuffer desktop with SYSTEM INFO and TERMINAL hit targets; `desktop` enters, clicking TERMINAL or Esc restores the console. Cursor XOR is removed before redraw and restored afterwards. Actual framebuffer pixel readback, geometry self-test and QMP click/return/HELP regression required (213 markers total). All 24 local scripts passed; new desktop checks static/model only. No local Rust compiler, QEMU or PowerShell runtime validation. QEMU Q35 only, no disk writes, no physical hardware, no new dependencies. Next: window management and damage-limited drawing.
+
+
+## 0.19.0 — bounded window manager
+0.18.0 verified from ZeroOS-logs-20261202-200721.zip: 3/3 QEMU PASS, 213/213 Windows markers per VM, 5.08 s build, empty QEMU stderr, real desktop click and return. New `windows` console command (or W from desktop) opens two built-in overlapping windows with focus/z-order, title drag, minimize, task-button restore/reopen, close and Esc return. BSP-only, direct GOP drawing on state changes, no arbitrary application surfaces, GPU acceleration or hardware testing. 222 mandatory Windows markers; preserve all previous checks. New Rust and QMP execution pending.
+
+Local regression: all 25 check_*.py scripts passed, including new window geometry/QMP trajectory model; Python syntax and shell syntax verified. No local Rust compiler, QEMU or PowerShell.
+
+
+## 0.20.0 — damage-limited CPU compositor
+0.19.0 verified from ZeroOS-logs-20261202-201201.zip: 3/3 QEMU PASS, all 222 mandatory Windows markers per VM, 5.54 s release build, empty QEMU stderr. Real QMP focus, drag, minimize, restore, close and terminal return/resume verified.
+0.20.0 adds half-open rectangular framebuffer clipping and a bounded damage union for old/new windows, focus and task-button state changes. The scene is recomposed only inside that rectangle; unchanged visual state does not repaint. Cursor is removed before rendering and reapplied afterward. Full redraw remains for entry/exit and the existing desktop; no GPU acceleration, buffering, vsync, benchmark or general client surfaces. New RAM guard/format/clip test and live exposed-background pixel check with damage/screen area diagnostics. 225 mandatory Windows markers (all old markers retained except version banner). Area is not the number of pixel writes or a measured speedup. Local checks: 26 scripts passed, including independent 250-scene raster model. New Rust/PowerShell/QEMU execution pending. QEMU Q35 only, no physical hardware or media writes. Next: application management and file browsing.
+
+
+## 0.21.0 — application launcher
+0.20.0 verified from ZeroOS-logs-20261202-201806.zip: all 3 VM PASS, 225/225 markers each, 5.23 s optimized build, empty QEMU stderr. Each automated drag damages 46400 of 1024000 screen pixels (95.46875% smaller area, not FPS). Manual VM log also records window activity.
+0.21.0 adds a BSP-owned application registry and launcher via `apps` or A from desktop. Run DISKAPP.ELF by clicking its tile, Enter, or the existing `run` terminal command. Both routes use the checked existing disk app execution path and verify free frame accounting; successful launches are counted and the verified exit status 73 displayed. Esc or TERMINAL returns to console. QMP performs two distinct real launches, checks two reclaim markers and three unique-in-time payload messages (boot + two live runs), and returns to HELP. 233 mandatory Windows markers. Only the single trusted, cached file from NVMe is available; PID 47 and synchronous execution are inherited limitations. No general ELF launch, concurrent apps, live filesystem reopening, writable media or physical hardware. Local Rust/QEMU and PowerShell execution pending.
+
+Local regression: all 27 check_*.py scripts passed, including application geometry, launcher routing and QMP accounting contract (static/model); Python syntax and shell syntax verified. Eight setup/build/run scripts byte-identical to 0.20.0. No local Rust compiler, QEMU or PowerShell.
+
+
+## 0.22.0 — read-only file browser
+0.21.0 verified from ZeroOS-logs-20261202-202329.zip: 3/3 QEMU PASS, 233/233 mandatory markers in each serial log, empty QEMU stderr, 4.98 s release build, two live app launches and two memory-reclaim markers per VM.
+0.22.0 captures a bounded catalog of the actual FAT16 root on NVMe during boot, before controller shutdown. Up to eight root 8.3 file entries; each readable file up to 8192 bytes is chain-validated and its first 16 bytes cached. Corrupt or oversized files expose no preview. The current fixture has HELLO.TXT (700), EMPTY.TXT (0), BAD.BIN (512, corrupt), DISKAPP.ELF (4784). `files` opens the framebuffer browser, F from desktop opens it too, click a row or press 1-8 to view status and hexadecimal preview, Esc returns to console; `ls` prints the cached root listing. This is a boot snapshot, not live disk access, no subdirectories, file editing, writing, or physical hardware. The full file is not kept except for the existing application cache. Ten new mandatory markers, 243 total; QMP clicks three actual rows and returns to HELP. All 28 local check scripts passed (host assembly, fixture/model/static checks), all eight setup/build/run scripts byte-identical; Python and shell syntax verified. Rust compilation, PowerShell and QEMU runtime are pending. Next: settings, persistent filesystem service and graphics API.
+
+
+## 0.22.1 — read-only VFS
+0.22.0 verified from ZeroOS-logs-20261202-202919.zip: 3/3 QEMU PASS, 243/243 Windows markers per VM, 6.23 s release build, empty QEMU stderr; four-file catalog, valid/empty/corrupt preview and return to terminal verified.
+0.22.1 adds a bounded four-slot VFS mount table, generic Filesystem trait, root file paths (/nvme/HELLO.TXT), separate mount and path errors, driver-based root enumeration and file reads. The existing FAT16 adapter is the only disk filesystem; a tiny in-memory probe exercises routing with the same filename on a second mount. Boot catalog and ELF reads use VFS; legacy 8.3 GUI conversion stays in its compatibility adapter. Seven new mandatory markers (250 Windows total, 291 Python). All 29 local check scripts passed (host assembly, fixture/model/static checks); Python and shell syntax verified. Eight setup/build/run scripts and the test disk image are byte-identical. New Rust compilation, PowerShell and QEMU execution pending. No persistent mount after NVMe shutdown, nested directories, user-mode file syscalls or disk writes. Directory metadata names are limited to 64 bytes; the current FAT16 adapter and GUI support a restricted 8.3 character set. Next: FAT32, partition discovery (GPT), read-only NTFS, exFAT, and persistent storage service before writes. No physical hardware tests.
+
+## 0.22.2 — FAT32 read-only
+0.22.1 confirmed by ZeroOS-logs-20261202-203608.zip: all 3 PASS, 250/250 markers each, 5.40 s build and empty QEMU stderr. Add a separate FAT32 volume at LBA 8192 on a private 78192-sector (40034304 byte) NVMe fixture, preserving the original 4 MiB prefix and byte-identical SATA fixture. BPB checks include the FAT32 cluster-count threshold, FAT capacity, active FAT selection, version, root cluster and volume bounds. Read-only short names in a bounded root directory chain, 28-bit FAT links, 32-bit file cluster number, fragmented 900-byte HELLO.TXT at clusters 65537 and 9, empty file, invalid cyclic file and missing/short-buffer tests through VFS mount /fat32. Old FAT16 catalog and ELF boot behavior remain unchanged; FAT32 mount is boot-test only, not a second GUI catalog or persistent mount. No GPT, LFN, subdirectories, writes, or physical media. Windows firmware helper and Linux launch/smoke scripts select the expanded NVMe image. 257 mandatory Windows markers, with only the version and NVMe capacity values changed from previous criteria. 30 local check scripts passed (host assembly, fixture/model/static), Python and shell syntax verified; Rust build, PowerShell and actual QEMU execution are pending. Next: GPT partition discovery and explicit volume bounds, then NTFS read-only.
+
+
+## 0.22.3 — read-only GPT and bounded partition devices
+0.22.2 verified from ZeroOS-logs-20261202-204524.zip: 3/3 QEMU PASS, all 257 Windows markers per VM, 5.67 s release build, empty QEMU stderr, 900-byte FAT32 file read. 0.22.3 adds a protective MBR, GPT 1.0 primary and backup headers/entry arrays, CRC32 validation, range and overlap checks, bounded partition-backed block devices and VFS reads through discovered partitions. Test NVMe now has 78225 sectors (40051200 bytes); FAT16 LBA 128–8127, FAT32 LBA 8192–78191, primary array LBA 64–95 to preserve old raw read-test sectors, backup array LBA 78192–78223, backup header LBA 78224. Original SATA fixture and both FAT volumes are byte-identical. Both GPT copies must be valid; no repair/fallback, partition writes or arbitrary physical disks. Parser supports 512-byte sectors, 128 entries of 128 bytes and up to 16 populated partitions, no hybrid MBR. Boot catalog and ELF now use a bounded GPT FAT16 volume; FAT32 also tested via its GPT partition. Still a fixed QEMU fixture profile, no persistent mounting, NTFS or exFAT. 267 Windows markers (308 Python); prior criteria retained except version and NVMe capacity. All 31 local check scripts passed (host assembly, fixture/model/static), Python and shell syntax verified. Eight setup/build/run scripts unchanged. No local Rust compiler, QEMU or PowerShell; runtime validation pending. Next: read-only NTFS on a private GPT test image.
+
+
+## 0.22.4 — read-only NTFS structure prototype
+0.22.3 confirmed by ZeroOS-logs-20261202-205137.zip: 3/3 QEMU PASS, 267/267 Windows markers in each serial log, 5.90 s release build, empty QEMU stderr. New private NVMe fixture: 111009 sectors (56836608 bytes), third GPT basic data partition LBA 78208–110975, 16 MiB. Existing FAT16 and FAT32 volumes and SATA image unchanged. NTFS prototype reads the boot sector, contiguous unnamed $MFT data run, checks record-0 mirror and FILE multi-sector update sequence fixups, enumerates resident root $I30 file-name index, reads unnamed resident and fragmented nonresident $DATA using bounded signed mapping pairs, rejects invalid LCN and short output buffers, exposes /ntfs via VFS during boot. The synthetic fixture has SMALL.TXT (18 bytes) and FRAG.BIN (5000 bytes, clusters 100 and 60); generated by tests/make_ntfs_fixture.py from the previous image. It is intentionally not a complete or mountable Windows-created volume (missing full system metadata). This is a structure-level prototype, not proven interoperability with NTFS disks. Limited to 512-byte sectors, 1024-byte FILE records, contiguous MFT, resident root index, ASCII names, ordinary uncompressed/unencrypted nonsparse data, at most 16 extents; no attribute lists, index allocation, nested directories, journal replay, persistent mounts, GUI integration, writes or physical hardware. 275 Windows markers; old expectations changed only for version, NVMe capacity and GPT partition count. All 32 local check scripts passed (host assembly, fixture/model/static), no local Rust compiler, QEMU or PowerShell. Next validate on a real formatted read-only NTFS image before claiming Windows disk compatibility; then exFAT.
+
+
+## 0.22.4.1 — extended NTFS structure prototype
+0.22.4 confirmed from ZeroOS-logs-20261202-205838.zip: 3/3 QEMU PASS, all 275 Windows markers in each serial log, 6.12 s release build, empty QEMU stderr. This update adds logical MFT byte reads across up to 16 extents, a single external index level with resident $BITMAP, 4096-byte INDX blocks and all eight sector fixups, VCN bounds and repeated-child rejection. The synthetic fixture now has two MFT extents (LCN 4 and 32), the same two files in an external root leaf at LCN 120, and a 32-byte boundary probe. The previous resident-index profile is retained in the independent Python model. 279 mandatory Windows markers; all previous criteria preserved except version. All 32 local check scripts passed (host assembly, fixture/model/static), setup/build/run scripts unchanged, GPT and FAT volumes and SATA image byte-identical. Rust/QEMU execution pending. Cargo SemVer uses 0.22.4-1; displayed version 0.22.4.1. No mkntfs installed and package host DNS unavailable; real formatted NTFS interoperability remains unverified. Only one external index level, 4 KiB cluster/index geometry for external nodes, resident bitmap, 64 index blocks/visible root files, ASCII names, no attribute lists, compressed/sparse/encrypted files, nested directories, journal replay, disk writes, live mounts or physical hardware.
+
+## 0.22.5 — exFAT read-only prototype
+0.22.4.1 confirmed by ZeroOS-logs-20261202-210438.zip: all 279 Windows smoke markers in each of 3 QEMU profiles, 6.86 s release build, empty QEMU stderr. NTFS remains a synthetic-structure test, not verified on a Windows-created filesystem.
+
+Added a fourth GPT basic-data partition (LBA 111104–143871, 16 MiB) to the private NVMe fixture, now 143905 sectors / 73679360 bytes. The old FAT16/FAT32/NTFS partitions and SATA fixture are byte-identical. New `exfat.rs` implements a deliberately narrow read-only exFAT 1.00 profile: 512-byte sectors, 4096-byte clusters, one FAT, single-cluster root/bitmap/upcase, ASCII names up to 64 bytes, fully initialized files up to 32 clusters, no subdirectories or writes. Main and backup boot checksums, directory entry-set checksums, ASCII name hashes, bitmap and upcase checksum, contiguous and FAT-chain reads, bounds and cycle rejection are checked. Synthetic fixture includes two long ASCII names with multiple name entries (5000 and 4200 bytes), an empty file, a cyclic chain and an unallocated-cluster reference. The latter two are deliberately corrupt. The upcase map is generated, not the canonical Microsoft table. VFS exercises `/exfat/` during boot; GUI still uses cached FAT16 root.
+
+33 local fixture/model/static/assembly scripts passed; 287 Windows smoke markers (328 for Python profile). The three changed literal expectations are version, GPT partition count and NVMe capacity; no previous behavior checks removed. Rust compilation/QEMU execution of 0.22.5 is pending on the Developer PC. No physical drives or media writes. Reference: https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification . Next: persistent read-only disk access (0.22.6), then safe writes on a separate disposable fixture.
+
+
+## 0.22.6 — on-demand runtime storage (read-only)
+0.22.5 verified from ZeroOS-logs-20261202-211100.zip: 3/3 QEMU PASS, all 287 Windows markers in each serial log, 6.33 s release build, no compiler warnings, empty QEMU stderr. Both test disk images are byte-identical in 0.22.6.
+
+The terminal now owns an exclusive NVMe Runtime handle created by the boot test. It retains five allocator-reserved DMA pages and the BSP kernel root. After the SMP STOP handshake, each synchronous request validates IF=0 and the original CR3, maps the two private MMIO pages, enables bus mastering, resets and identifies the private QEMU fixture, builds fresh admin and I/O queues, validates both GPT copies and selects the bounded fixture partition. It dispatches reads through the existing VFS and filesystem drivers. Controller disable, RDY clear, MMIO unmap and PCI bus-master disable precede successful return; transport failure poisons the handle and reserved pages are never reclaimed. No mappings survive a request or span a user context. Boot stack increased from 64 to 128 KiB to allow deeper filesystem calls while the terminal retains its console and I/O buffers.
+
+`cat /nvme/hello.txt`, `cat /fat32/hello.txt`, `cat /ntfs/small.txt`, `cat /exfat/contiguous file.bin` read fresh bytes after kernel-ready; output includes byte count, FNV-1a 32-bit checksum and first 16 bytes in hex. `refresh` rereads the FAT16 root and its previews and replaces the previous GUI catalog only after a successful session. `ls` and `files` still show the last snapshot; `run` still launches the cached ELF. Missing and malformed paths return errors. Root-only, ASCII names, 48-character input limit, maximum read 8192 bytes. No persistent always-enabled controller, asynchronous I/O, arbitrary partition discovery beyond the fixture profile, physical drives, media writes or user file syscalls. NTFS/exFAT remain synthetic-format prototypes.
+
+34 local check scripts passed (host assembly, fixture/model/static), including four independently extracted runtime file checksums and test input/cleanup contract. All prior markers retained except version; 294 Windows and 335 Python mandatory markers. QMP tests append four successful file reads (5818 total bytes), one missing lookup and one catalog refresh, requiring exactly six live stop acknowledgements and positive DMA command counts. Eight setup/build/run scripts unchanged. Python and shell syntax verified. No local Rust compiler, QEMU or PowerShell, so the new runtime path and Windows scripts require Developer PC validation. Next: isolated disposable-fixture write tests, not NTFS/exFAT writes or real disk writes.
+
+
+## 0.22.7 — guarded NVMe write and flush (QEMU snapshot only)
+0.22.6 verified from ZeroOS-logs-20261202-213206.zip: 3/3 QEMU PASS, all 294 Windows markers in each serial log, 7.10 s release build, no compiler warnings, empty QEMU stderr. All four runtime file checksums and six stop acknowledgements matched.
+0.22.7 adds an explicitly writable block backend for the private NVMe fixture, strictly restricted to one sector at LBA 8190 in the unallocated gap between FAT16 and FAT32. Existing GPT and all partition bytes are unchanged; only guard sectors 8189 and 8191 were initialized in the new fixture. The command `writecheck` validates both GPT copies and exact partition ranges, checks both guards and the initial/previous test pattern, rejects five malformed or out-of-range write requests, issues one NVMe Write with FUA and one Flush, disables bus mastering and unmaps MMIO, then reopens the controller in a separate session, reads back and compares all 512 bytes, verifies both guards, and reports FNV32 127087045 on the first run. A second manual invocation toggles the test pattern. A failure poisons runtime storage. QMP performs the write before the six previous runtime read operations, so all four files and catalog are checked again after the write; eight runtime stop acknowledgements are required, with 72 and 70 commands in the first two sessions. Host smoke verifies the SHA-256 of the backing image after QEMU exits (Windows private copy compared with source, Python source compared with initial hash). Existing launchers use snapshot=on. The original host disk image must remain unchanged. No writes inside partitions, no user-selected LBA/data, no filesystem writes or persistence across VM termination, no physical hardware; this is only the first block-write milestone. 302 mandatory Windows markers (294 previous criteria retained except version). All 35 local host assembly/fixture/model/static scripts passed; Python/shell syntax and actual previous native ELF verified. Eight setup/build/run scripts byte-identical. Rust compilation, actual QEMU write/flush and PowerShell execution pending. Next: bounded writes to a file on a disposable volume, then system settings. Reference: https://learn.microsoft.com/en-us/windows/win32/api/nvme/ns-nvme-nvme_cdw12_read_write .
+
+
+### 0.22.8 — Preallocated FAT16 note write
+0.22.7 passed 3/3 QEMU profiles, 302/302 markers, 7.11 s build, and all three backing SHA-256 checks.
+New `save <text>` overwrites only preallocated SAVE.TXT (64 ASCII bytes padded with spaces). Validates exact fixture GPT/BPB/root, both FAT copies and absence of inbound cluster links, limits DMA writes to LBA 293 only in the file-write session, flushes, then reopens read-only and compares full sector and VFS bytes. `cat /nvme/save.txt` shows note; `refresh` updates GUI preview. No allocation, metadata changes, arbitrary writes or persistence across VM exit (snapshot=on). No physical disk testing. New Rust/QEMU execution pending.
+
+Local verification: 36/36 check scripts passed (assembly, fixture/model/static), previous actual native ELF passed. Both fixture images differ from 0.22.7 only in LBAs 129, 161, 193, 293. Eight launch/build/setup scripts unchanged. New smoke suite: 310 markers, 11 storage sessions, note FNV32 1510907785.
+
+### 0.23.0 — System settings
+0.22.8 verified on Windows: all 3 QEMU profiles passed, 310/310 markers per profile, 7.87 s release build, 11 storage sessions, SAVE.TXT FNV32 1510907785 and unchanged backing SHA-256 for all three VMs.
+New `settings` command (or S on desktop) opens a BSP graphical panel. Click or press 1 to switch the terminal and settings-panel theme, 2 to change the relative pointer multiplier (1x/2x), S to save, R to reset in-memory values, L to reload saved values, Esc to return. The default is dark/1x. Other GUI views keep their existing palettes. The strict 64-byte versioned CONFIG.TXT file is preallocated at cluster 101 (LBA 294). Write is scoped to one sector after validating the exact fixture GPT, BPB, root and both FAT copies; rejects cross-links to clusters 100/101 and out-of-range writes. Flush followed by independent NVMe reopen compares full sector and VFS decode. Reset never overwrites disk; load is explicit, not automatic at startup. SAVE.TXT remains independent. QEMU snapshot=on means settings persist within the running VM only. No physical hardware, no arbitrary file creation, no actual host settings changes.
+Local verification: 37/37 host check scripts passed (assembly/fixture/model/static), prior real native ELF verified. Both fixture images differ from 0.22.8 only in LBAs 129, 161, 193, 294. Eight launch/build/setup scripts byte-identical. Smoke requires 322 Windows markers (previous 310 preserved except version and catalog count now six), 14 runtime storage sessions, mouse theme click, keyboard speed change, config save/reset/load and actual terminal framebuffer readback. Rust compile, PowerShell execution and QEMU runtime tests still pending. Next: graphics API for isolated applications.
+
+
+## Update 0.24.0 — User Graphics API
+0.23.0 verified from ZeroOS-logs-20261202-215840.zip: 3/3 QEMU PASS, all 322 Windows markers in each serial log, 8.33 s release build, no compiler warnings, empty QEMU stderr, 14 storage stop acknowledgements per VM, settings save/reset/load and backing SHA-256 confirmed.
+0.24.0 introduces a capability-scoped native graphics syscall 0x100 (RAX=0x100, RDX=user pointer, R8=20; five little-endian u32 values x,y,w,h,RGB24). The independently assembled and linked graphics.elf is embedded as a trusted demo, run with PID 48 in its own Ring 3 address space. The kernel copies the request through validated supervisor identity aliases; no user mapping of the framebuffer. Four commands maximum, logical surface 320x200, rejects invalid pointers (-14), invalid lengths/coordinates/colors (-22), and full queue (-28). Other processes get ENOSYS. The demo checks four successful and four rejected requests, exits with status 74, and its six private pages are reclaimed before the kernel renders the verified batch. Actual framebuffer readback checks four interior and two exterior pixels. Type `gfx` to open, Esc returns to terminal; QMP exercises both. Only rectangle commands, CPU rendering after process exit, trusted static ELF, no general GUI process sandbox, interactive app event API, GPU acceleration or hardware testing. Disk images and all eight setup/build/run scripts unchanged. 328 Windows mandatory markers (322 prior except version), 38/38 local host assembly/fixture/model/static checks passed. Actual previous native ELF verified. No local Rust compiler/QEMU/PowerShell; new kernel compile and QEMU execution pending. Next: virtual GPU transport and rendering.
+
+
+## 0.25.3 — Windows QEMU discovery hotfix
+The 20261202-224825 developer log confirms Rust 1.100.1 / Cargo 1.100.1, a successful 10.62 s release build, and QEMU 11.1.0 detection. Smoke did not launch: two QEMU installations were returned by Get-Command and coerced to one space-separated path in firmware.ps1. The setup and shared firmware discovery now select the first application in command search order; explicit -QemuPath remains supported. No Rust code, VM arguments, marker expectations or disk fixtures changed. 42 local host/model/static checks passed, including a new static QEMU discovery check; the exported native ELF passed. Windows PowerShell execution and QEMU acceptance (346 mandatory markers in each profile) remain pending. The separate manual SMP failure is not diagnosed by this log.
+
+
+## 0.26.0 — Bounded GPU damage transfers
+0.25.3 confirmed by ZeroOS-logs-20261202-225406.zip: three QEMU profiles PASS, 346/346 markers each, 9.62 s release build, no compiler warnings, empty QEMU stderr, five GPU compositor updates and fourteen storage stop acknowledgements per VM, six GOP/GPU screenshots independently checked, unchanged NVMe backing SHA-256. Manual GUI launch SMP failure remains unverified.
+0.26.0 clips the window manager damage to the framebuffer, validates the last DMA byte, and issues TRANSFER_TO_HOST_2D with the dirty rectangle and its byte offset, then RESOURCE_FLUSH for that rectangle. Explicit full-frame fallback for QEMU's full-width zero-offset fast path. GPU UPDATE BYTES reports the acknowledged transfer payload size, not measured bus bandwidth; GPU UPDATE TSC reports elapsed TSC ticks including MMIO and serial/polling overhead, not FPS. Expected 185600 bytes for the prior 46400-pixel drag versus 4096000 bytes full frame (95.46875% reduction); new live test must verify this. CPU rendering, GOP primary, synchronous queue and full initial scanout remain. No 3D acceleration.
+43/43 local host checks passed (mailbox timed out during parallel run, passed isolated; new damage model passes), prior native Rust ELF verified, Python/Bash syntax checked, original fixture bytes and launch scripts unchanged. 347 mandatory Windows markers; no local Rust compiler, QEMU or PowerShell, so new kernel compilation and runtime are pending. QMP pixel and lifecycle tests preserved.
+
+
+## 0.26.1 — Graphics Benchmark
+
+0.26.0 confirmed by Windows/QEMU 11.1.0 logs 20261202-230238: 3/3 PASS, 347/347 markers per VM, 8.41 s build, 5 successful partial updates per VM, 1,730,560 bytes total vs 20,480,000 full-frame baseline bytes (91.55% less). Drag: 185,600 bytes. All six compositor screenshot pairs and three 64x64 patterns independently rechecked; 14 storage sessions per VM; NVMe backing SHA-256 unchanged in reported results.
+
+0.26.1 adds `gpubench`: exclusive 1280x800 secondary scanout, same 290x160 changed rectangle, two warm-up pairs then eight measured full/partial pairs with alternating order. Uses the same checked synchronous transfer/flush path as the compositor; excludes CPU drawing and successful serial output from measured TSC interval, includes MMIO mapping and completion. Logs every sample, sums, byte totals (32,768,000 full vs 1,484,800 partial), calibrated TSC rate; stops DMA before reporting VIRTIO_GPU_BENCHMARK_OK. Console shows mean TSC ticks. Does not assert a speedup or measure FPS, display latency, physical GPU acceleration, or CPU rendering speed. QMP runs the command after the existing scanout and stop checks; Windows/Python acceptance checks sample count, positive durations and accounting. All 347 old Windows markers retained except the version literal; 348 required now. Both fixtures unchanged.
+
+Local validation: 44/44 check_*.py scripts passed, including assembly host harnesses and new benchmark static/model checks. Python/Bash syntax and native Rust ELF from 0.26.0 logs checked. Rust, QEMU and PowerShell not installed in the current environment; 0.26.1 Rust build and actual QEMU execution are NOT yet verified. Manual SMP startup issue not reproduced by headless logs; no SMP changes in this version. Next: use benchmark logs to choose further graphics optimization, then 3D foundations.
+
+
+## 0.26.2 — Adaptive Windows Test Modes
+
+Windows developer testing now defaults to SMART. Run `FAST.cmd`, `SMART.cmd`, `FULL.cmd`, or `powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1 -TestMode FAST|SMART|FULL` (select one value). The existing Developer application can import this source ZIP; its own GUI executable has not been modified. If it invokes start.ps1 or smoke.ps1 without explicit mode, SMART is used. Linux smoke.py remains the existing single-profile full regression, with updated version literal.
+
+- FAST: one 512 MiB/2-vCPU VM, 267 boot markers plus the actual gpubench QMP command and its numeric sample/byte/tick checks (268 markers total). It intentionally does not exercise all interactive GUI/storage regressions and is not release acceptance. New markers are required by default, not skipped automatically.
+- SMART: one 512 MiB/2-vCPU VM with all 348 markers, numerical checks, interactive QMP and screenshot checks. The SHA-256 core source inventory checks 62 files against tests/smart-baseline.json; unexpected core, ABI, storage, fixture, build/launch changes, new or missing files, or unreadable baseline escalate to FULL. Only five existing graphics files may differ and the Cargo version literal is normalized. This is conservative file-based selection, not a dependency-graph analysis. Baseline is based on 0.26.1/0.26.2 source and does not certify VM behavior. Do not silently regenerate it after a core change; require a fresh full acceptance run and update the policy consciously.
+- FULL: original 1/2/4-vCPU, 256/512/2048 MiB matrix, 348 markers each, all numeric and QMP regressions. Required for stable releases, core changes and milestones; also run after first successful 0.26.2 SMART to confirm the unverified benchmark.
+
+`logs/test-mode.txt` states requested/effective mode and profile count; `logs/test-timing.txt` records boot, QMP groups and VM durations; `logs/stage-timing.txt` records setup/build/smoke durations. The FAST result has a distinct `-fast` suffix. Old harness logs are cleared before smoke. Both existing private snapshot fixtures and NVMe backing SHA-256 verification remain active in all modes. Setup only calls rustup target add for missing targets; ShowWindow now reuses the already built EFI. No reduced keyboard pacing, parallel QEMU, or cross-import compiler cache introduced, to avoid timing regressions or stale artifacts. Repeated build caching remains Cargo's normal per-workspace behavior.
+
+0.26.0 supplied logs show approximately 149 seconds from the Developer all start at 22:59:55 to final stdout ZIP timestamp 23:02:24, of which release compilation was 8.41 seconds. Reducing the full interactive matrix from three VMs to one is the primary expected gain; new elapsed times are not measured yet. 45/45 host check scripts passed (static/model/assembly/fixture), Python/Bash syntax passed. Original full marker list unchanged except version, Rust source logic unchanged except version strings, both fixture hashes identical. Rust/QEMU/PowerShell are unavailable in this container; Windows script execution, actual new benchmark and mode speed are not verified. Prior 0.26.1 has no new VM logs supplied. Manual SMP failure remains open. Next: use the new modes, verify benchmark results, then resume graphics development.
+
+
+
+### 0.27.0 — software 3D foundations (FULL accepted)
+
+0.26.2 SMART: verified 348/348 markers on 512 MiB/2 vCPU; build 9.22 s, QEMU 48.35 s, 14 storage stops, empty QEMU stderr, unchanged NVMe hash. GPU benchmark 8 samples/mode: full 8,575,166 ticks, partial 3,006,958 ticks, TSC 2,687,334,460 Hz; 2.85x measured transfer-time ratio (not FPS). FULL not run for 0.26.2.
+
+New `gpu3d` renders a fixed cube using integer orthographic projection, 12 triangles and exact per-pixel rational depth selection. Reversed triangle order must yield identical colors; coverage 1154 pixels of 4096. CPU writes only the existing 64x64 reserved GPU backing. QMP independently checks all RGB pixels by SHA-256 `d33f146bb4d55737af3a59783c6083ce0e65f408f10a83ce60f3537ca460defc`; `gpustop` confirms dedicated stop marker. GOP console stays primary; no hardware acceleration, dynamic models, animation, textures, perspective, user-facing 3D API, Vulkan or DirectX. 351 full/SMART markers, 271 FAST markers. All old markers retained except version banner. SMART baseline deliberately unchanged; new module and terminal integration trigger FULL, required before baseline can be consciously refreshed. FAST also runs 3D screenshot and stop tests. No fixture changes. Rust/PowerShell/QEMU execution not available in local environment.
+
+Local verification: 46/46 check_*.py scripts passed; Python AST and Bash syntax checks passed; both fixtures byte-identical to 0.26.2. These checks do not execute the Rust renderer or PowerShell.
+
+
+### 0.27.0 acceptance — 2026-12-02
+
+`ZeroOS-logs-20261202-232239.zip`: FULL, 3/3 QEMU profiles PASS; all 351 required markers present per profile, 9.15 s Rust build, 148.95 s smoke total. All three 64x64 3D screenshots independently matched the expected RGB payload SHA256 `d33f146bb4d55737af3a59783c6083ce0e65f408f10a83ce60f3537ca460defc`; 14 storage stop markers per profile, empty QEMU stderr, unchanged NVMe backing SHA256 reported by Windows smoke.
+
+### 0.27.1 — perspective spin benchmark (FULL accepted)
+
+`gpu3dspin` uses a bounded 64x64 cube with eight fixed-point yaw phases, tilt, perspective division and interpolated reciprocal depth. After one warm-up frame, eight measured frames run through the existing synchronous CPU raster + VirtIO transfer/flush path. Per-frame RGB FNV32, individual TSC samples, total, calibrated TSC rate and integer milli-FPS are checked by the smoke scripts. The final image stays visible on the secondary output until `gpustop`; QMP verifies its 4096 pixels by SHA256. The original `gpu3d` static test is retained. The demo is a throughput benchmark, not continuous interactive animation or physical display FPS; no GPU 3D acceleration.
+
+47 local check scripts passed (model/static/host harness); Python syntax and shell syntax checked. New Rust code and PowerShell/QEMU execution not tested in this environment. Full markers 353, FAST 273; SMART baseline refreshed to verified 0.27.0, so changes to terminal and render3d trigger FULL for this release. All previous marker requirements retained (version banner updated); disk fixtures unchanged.
+
+### 0.27.1 acceptance — 2026-12-02
+
+`ZeroOS-logs-20261202-233121.zip`: FULL, 3/3 QEMU profiles PASS; all 353 required markers per profile, 12.80 s Rust build, 156.39 s smoke total. All 24 measured frame FNV32 values, TSC accounting, and all six static/spin 64x64 screenshot RGB SHA256 values independently checked. Throughput 765.983, 720.215 and 731.967 FPS (64x64 CPU rendering and synchronous VirtIO transfers; not display FPS). Empty QEMU stderr, 14 storage stop markers per profile and unchanged NVMe backing SHA256 reported.
+
+### 0.27.2 — interactive software 3D and bounded raster (pending VM acceptance)
+
+`gpu3dlive` opens a continuous, paced rotating cube on the secondary VirtIO GPU output (8 fixed poses/second target, not a measured frame rate). R resets to phase zero and pauses, N advances one phase while paused, Space toggles pause/resume, Esc stops the device and returns to terminal. Existing PS/2 input loop remains active; no new interrupt or DMA ownership model. The same perspective renderer precomputes each triangle's signed area and bounding rectangle once per frame, rejecting outside pixels before computing edge functions; all eight existing benchmark RGB hashes must remain identical. Model checks reject 365044/393216 triangle candidates (92.84%); this is not measured performance. Existing static and spin tests unchanged in meaning. New QMP checks require automatic completion of one rotation, reset, step, resume, stop and terminal return, and compare reset/step scanouts against independent RGB SHA256 references. All seven new markers required in FAST as well as SMART/FULL (360 full, 280 FAST per VM). SMART baseline refreshed to verified 0.27.1; terminal and renderer changes require FULL.
+
+Local checks: 48/48 check_*.py scripts passed; Python AST and Bash syntax checks, archive integrity and fixture hashes checked. Rust, PowerShell and QEMU are unavailable in this container; new code has not been compiled or run inside a VM. No hardware acceleration, no generic user-space 3D API; 64x64 output and eight discrete poses, no interpolation or v-sync. Manual SMP failure remains open.
+
+### 0.27.2 acceptance — 2026-12-02
+
+`ZeroOS-logs-20261202-234719.zip`: 3/3 FULL PASS, 360/360 serial markers per VM, 8.21 s Rust build, 163.90 s smoke total. Four 64x64 3D RGB screenshot payloads per VM independently matched reference SHA256 (static, spin, reset, step); empty QEMU stderr, 14 storage stops per VM and reported unchanged NVMe hash. 1562.082 / 1652.973 / 1544.377 FPS in the original 64x64 throughput benchmark (not display FPS).
+
+### 0.27.3 — higher-resolution live 3D (pending VM acceptance)
+
+`gpu3dlive` uses 256x256 (16x pixels), 32 fixed-point poses and a 32 updates/s target, not a measured frame rate. Same exclusive DMA resource and bounded projection/rasterization, no new allocation or external dependencies. R/N/Space/Esc preserved. Old static and spin 64x64 tests unchanged. Live reset/step QMP verifies 65536 RGB pixels per capture against independent SHA256 references 4e25984e0ad38a98a4485950e566a086e0e5edcb9d5d80a69750eeb758bcbefd / e099ceefee6165e52e6bc6c5dc24db98413cbf4798087a1faaa35393e0310bf3. All prior required markers retained except version literal, plus GPU3D_LIVE_HD_OK (361 FULL/SMART, 281 FAST). SMART baseline refreshed to accepted 0.27.2; terminal and renderer changes require FULL. No hardware acceleration or real gaming benchmark.
+
+Local verification: 49/49 check_*.py scripts passed; Python AST and Bash syntax checks passed, previous native ELF verified and both disk fixtures byte-identical. Rust, QEMU and PowerShell not available in this container; new code execution pending.
+
+
+### 0.27.3 — FULL acceptance, 20261202-235558
+User-supplied log archive: all 3 QEMU profiles PASS; 361/361 Windows markers in each serial log, release build 8.09 s, smoke total 164.23 s, empty QEMU stderr, 14 storage stop acknowledgements per VM, unchanged NVMe backing SHA-256 per host logs. Independently verified all six 256x256 reset/step RGB payload hashes (393216 pixels), three static GPU patterns, and native Rust ELF layout. Live 32 FPS remains a target, not a measured rate.
+
+### 0.27.4 — procedural materials and lighting (pending VM acceptance)
+`gpu3dlive` still starts with the unchanged flat-shaded 256x256 scene. Press M to pause and toggle textured material rendering at the current pose; R resets pose, N steps when paused, Space resumes, Esc stops DMA and returns. New material path uses the same visibility/depth comparison, perspective-correct face UVs via reciprocal depth, an 8x8 procedural checker texture and bounded ambient plus directional diffuse illumination in yaw space (no physically based lighting). No image loading, general mesh API, GPU acceleration or new dependencies. Existing static/spin/live references remain unchanged. Both QMP clients capture and independently check the textured phase-1 image and the restored flat image (65536 pixels each); new textured RGB SHA-256 e85c1451ba9fadc1ee8c4c8f08ebbe4b9da118060c02f143b9bb74c40243aa37. Guest markers GPU3D_MATERIAL_ON_OK and GPU3D_MATERIAL_OFF_OK added: 363 FULL/SMART, 283 FAST. Baseline refreshed to FULL-accepted 0.27.3; renderer/terminal changes still trigger FULL. Both raw disk fixtures unchanged. Local 50/50 check_*.py scripts passed (model/static/fixture/host assembly), Python AST and Bash syntax passed; previous native ELF verified. Rust compiler, QEMU, and PowerShell not available here, so new Rust compilation and Windows VM acceptance remain pending. Next: verify all profiles; consider more general mesh/material input and asset loading rather than adding arbitrary demo-only features.
+
+
+## 0.28.0 — Bounded 3D assets (pending VM validation)
+- 0.27.4 verified: FULL 3/3, 363/363 markers per VM, compile 11.18 s, smoke 165.71 s. All 42 storage stops, empty QEMU stderr, unchanged NVMe backing SHA-256. Independently verified all six flat/material snapshots and exported native ELF.
+- `apps/assets/pyramid.zm` and `pyramid.zt` are separate binary resources embedded with `include_bytes!`. Runtime decoder checks magic, exact length, counts, coordinates, triangle indices and nondegeneracy, texture dimensions. ZM01: 4-byte magic, vertex/triangle counts (u8), vertices as xyz biased by 1, each face three u8 indices and RGB tint; 3..16 vertices, 1..24 triangles, xyz -1..1. ZT01: 4-byte magic, u8 width/height (1..32), RGB24 row-major bytes. Demo uses 5 vertices, 6 triangles, 4x4 texture. No disk fixture modifications. No arbitrary file loading yet.
+- `gpu3dlive`: O toggles asset pyramid / flat cube and pauses, N steps, R resets, Space resumes, M selects cube material mode, Esc stops. Uses existing depth and perspective projection and per-triangle UV (0,0),(1,0),(0,1) with perspective-correct interpolation. Texture samples tinted per triangle. Existing material lighting remains in cube mode, not the asset mode.
+- Runtime negative tests on embedded demo resource: truncation, invalid index, duplicate index, zero texture width. New host model validates malformed headers/lengths/coordinates/counts and independently computes 256x256 reference SHA256 88a5343eb7c25f44abd4927bbde66d12dec8e542155cd9035b18aa6a9d3b2cc4. QMP captures asset and return-to-flat snapshots. 365 FULL / 285 FAST markers per VM; SMART escalates to FULL because source/asset inventory changed.
+- 51/51 host scripts passed (model/static/host harness); Rust, QEMU and Windows PowerShell unavailable in this environment, so actual runtime remains unverified. Next: bounded loading from disposable filesystem fixture, then broader mesh coordinates/UV and scene objects. No hardware 3D, OBJ/glTF/PNG support or arbitrary files yet.

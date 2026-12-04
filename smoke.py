@@ -1,0 +1,135 @@
+"""Run after build; requires Python 3, QEMU and an x64 UEFI firmware file."""
+import argparse
+import hashlib
+import re
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import socket
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--qemu', default='qemu-system-x86_64')
+parser.add_argument('--firmware', required=True)
+parser.add_argument('--timeout', type=float, default=60)
+a = parser.parse_args()
+root = Path(__file__).resolve().parent
+if not (root / 'esp/EFI/BOOT/BOOTX64.EFI').is_file():
+    raise SystemExit('Build first using build.ps1 or build.sh')
+firmware = Path(a.firmware).resolve(strict=True)
+backing = root / 'fixtures/nvme-test.img'
+backing_hash = hashlib.sha256(backing.read_bytes()).digest()
+with tempfile.TemporaryDirectory() as tmp:
+    log = Path(tmp) / 'serial.log'
+    command = [a.qemu, '-machine', 'q35', '-m', '512M', '-smp', '2', '-bios', str(firmware), '-drive', f'format=raw,file=fat:{root / "esp"}', '-drive', f'if=none,id=zero_fixture,format=raw,snapshot=on,file={root / "fixtures/read-test.img"}', '-device', 'ide-hd,drive=zero_fixture,bus=ide.1', '-drive', f'if=none,id=zero_nvme,format=raw,snapshot=on,file={root / "fixtures/nvme-test.img"}', '-device', 'nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0','-vga','std','-device','virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu', '-net', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-no-reboot', '-no-shutdown']
+    sys.path.insert(0,str(root / 'tests'))
+    from qmp_input import exercise
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1',0))
+        port=reservation.getsockname()[1]
+    command += ['-fw_cfg','name=opt/zeroos/boot-mode,string=diagnostic','-qmp',f'tcp:127.0.0.1:{port},server=on,wait=off']
+    p = subprocess.Popen(command)
+    try:
+        deadline = time.monotonic() + a.timeout
+        result = ''
+        while time.monotonic() < deadline:
+            if log.exists():
+                result = log.read_text(encoding='ascii', errors='replace')
+            if 'ZEROOS_KERNEL_READY' in result or p.poll() is not None:
+                break
+            time.sleep(.2)
+        if 'ZEROOS_KERNEL_READY' in result:
+            exercise(port,log)
+            end = time.monotonic()+10
+            while time.monotonic()<end:
+                result=log.read_text(encoding='ascii',errors='replace')
+                if all(m in result for m in ['TERMINAL_LIVE_HELP_OK','MOUSE_LIVE_MOVE_OK','MOUSE_LIVE_PRESS_OK','MOUSE_LIVE_RELEASE_OK','DESKTOP_LAYOUT_SELF_TEST_OK','DESKTOP_FRAMEBUFFER_SELF_TEST_OK','DESKTOP_LIVE_OPEN_OK','DESKTOP_LIVE_INFO_OK','DESKTOP_LIVE_TERMINAL_OK','DESKTOP_LIVE_RESUME_OK','WM_LIVE_RESUME_OK','APPS_LIVE_RESUME_OK','FILES_LIVE_RESUME_OK','SETTINGS_RETURN_OK','GFX_RETURN_OK','VIRTIO_GPU_2D_STOP_OK']): break
+                if p.poll() is not None: break
+                time.sleep(.1)
+        print(result)
+        if result.count("BOOT_MODE_DIAGNOSTIC") != 1 or "BOOT_MODE_NORMAL" in result or "BOOT_DIAGNOSTICS_COMPLETE" not in result:
+            raise SystemExit("FAIL: wrong diagnostic boot profile")
+        markers = ['ZEROOS 0.30.7: UEFI ENTRY','VIRTIO_GPU_PARTIAL_TRANSFER_OK','VIRTIO_GPU_BENCHMARK_OK','GPU3D_DEPTH_OK','GPU3D_SCANOUT_OK','GPU3D_STOP_OK','GPU3D_SPIN_SCANOUT_OK','GPU3D_SPIN_STOP_OK','GPU3D_LIVE_HD_OK','GPU3D_MATERIAL_ON_OK','GPU3D_MATERIAL_OFF_OK','GPU3D_ASSET_LOAD_OK','GPU3D_ASSET_RETURN_OK','GPU3D_LIVE_START_OK','GPU3D_LIVE_CYCLE_OK','GPU3D_LIVE_RESET_OK','GPU3D_LIVE_STEP_OK','GPU3D_LIVE_RESUME_OK','GPU3D_LIVE_STOP_OK','GPU3D_LIVE_RETURN_OK','VIRTIO_GPU_COMPOSITOR_READY_OK','VIRTIO_GPU_COMPOSITOR_UPDATE_OK','VIRTIO_GPU_COMPOSITOR_STOP_OK','VIRTIO_GPU_RESOURCE_CREATE_OK','VIRTIO_GPU_BACKING_ATTACH_OK','VIRTIO_GPU_TRANSFER_OK','VIRTIO_GPU_SCANOUT_OK','VIRTIO_GPU_FLUSH_OK','VIRTIO_GPU_2D_READY_OK','VIRTIO_GPU_2D_STOP_OK','VIRTIO_GPU_PCI_CAPS_OK','VIRTIO_GPU_MMIO_OK','VIRTIO_GPU_FEATURES_OK','VIRTIO_GPU_QUEUE_OK','VIRTIO_GPU_DISPLAY_INFO_OK','VIRTIO_GPU_DMA_STOP_OK','VIRTIO_GPU_SELF_TEST_OK','VIRTIO GPU RESPONSE BYTES: 408', 'EXIT_BOOT_SERVICES: OK', 'MEMORY DESCRIPTORS:', 'PMM_SELF_TEST_OK', 'KERNEL_STACK_SELF_TEST_OK','TSS_SELF_TEST_OK','IST_SWITCH_SELF_TEST_OK','KERNEL_STACK_FINAL_SELF_TEST_OK','GDT_SELF_TEST_OK', 'IDT_SELF_TEST_OK', 'INT3_SELF_TEST_OK','VMM_CR3_SELF_TEST_OK','VMM_ALIAS_SELF_TEST_OK','VMM_REMAP_SELF_TEST_OK','VMM_UNMAP_WALK_SELF_TEST_OK','VMM_SELF_TEST_OK', 'LAPIC_SELF_TEST_OK', 'LAPIC_TIMER_IRQ_SELF_TEST_OK','TIMER_CALIBRATION_SELF_TEST_OK','TIMER_RATE_SELF_TEST_OK', 'FRAME_REUSE_SELF_TEST_OK', 'FRAME_ACCOUNTING_SELF_TEST_OK', 'FRAME_SELF_TEST_OK', 'HEAP_ALIGNMENT_SELF_TEST_OK', 'HEAP_REUSE_SELF_TEST_OK', 'HEAP_EXHAUSTION_SELF_TEST_OK', 'HEAP_SELF_TEST_OK','THREAD_REGISTER_SELF_TEST_OK','THREAD_STACK_SELF_TEST_OK','THREAD_SWITCH_SELF_TEST_OK','THREAD SEQUENCE: 6','SCHED_WEIGHT_SELF_TEST_OK','SCHED_ORDER_SELF_TEST_OK','SCHED_LIFECYCLE_SELF_TEST_OK','SCHED_EMPTY_SELF_TEST_OK','SCHED DISPATCHES: 8','SCHED_SELF_TEST_OK', 'PREEMPT_PROGRESS_SELF_TEST_OK','PREEMPT_REGISTER_SELF_TEST_OK','PREEMPT_RETURN_SELF_TEST_OK','PREEMPT_SELF_TEST_OK','PREEMPT IRQ COUNT: 9','SMP_TOPOLOGY_SELF_TEST_OK','SMP_STARTUP_SELF_TEST_OK','SMP_SHARED_WORK_SELF_TEST_OK','SMP_AP_TABLES_SELF_TEST_OK','SMP_SHARED_ROOT_SELF_TEST_OK','SMP_SHARED_ALIAS_SELF_TEST_OK','SMP_IPI_SELF_SEND_SELF_TEST_OK','SMP_IPI_ROUNDTRIP_SELF_TEST_OK','SMP_IPI_EOI_SELF_TEST_OK','SMP IPI BSP RX: 6','SMP IPI ROUNDTRIPS: 3','SMP IPI TOTAL IRQ: 9','SMP IPI AP ID: 1','SMP SHARED ROOT CPUS: 2','SMP SHARED ROOT ID: 1','SMP AP TABLES READY: 1','SMP AP TABLES ID: 1','SMP_SELF_TEST_OK','SMP_RUNTIME_READY','SMP_RUNTIME_CONTEXT_OK','SMP_RUNTIME_AP_RING3_OK','SMP_RUNTIME_AP_QUEUE_OK','SMP_RUNTIME_AP_LIVE_QUEUE_OK','SMP_RUNTIME_AP_PREEMPT_OK','SMP_RUNTIME_AP_ROUND_ROBIN_OK','SMP_RUNTIME_AP_ASYNC_OK','SMP_RUNTIME_PROBE_OK','SMP_DISPATCH_REUSE_SELF_TEST_OK','SMP_DISPATCH_STOP_SELF_TEST_OK','SMP_DISPATCH_SELF_TEST_OK','SMP DISPATCH JOBS: 6','SMP DISPATCH CHECKSUM: 31360324170','SMP STOP ACKS: 1','SMP DISCOVERED CPUS: 2','SMP ONLINE CPUS: 2','SMP SHARED WORK: 8192','SMP_IDLE_WAKE_SELF_TEST_OK','SMP_TLB_PRIME_SELF_TEST_OK','SMP_TLB_SHOOTDOWN_SELF_TEST_OK','SMP_WAKE_DELIVERY_SELF_TEST_OK','SMP TLB ACK CPUS: 2','SMP IDLE AP CPUS: 1','SMP WAKE IRQ COUNT: 10','SMP_SCHED_BARRIER_SELF_TEST_OK','SMP_SCHED_CONTEXT_SELF_TEST_OK','SMP_SCHED_LIFECYCLE_SELF_TEST_OK','SMP_SCHED_SELF_TEST_OK','SMP SCHED CPUS: 2','SMP SCHED THREADS: 6','SMP SCHED DISPATCHES: 16','SMP SCHED REGISTER PROBES: 10','SMP SCHED CPU ID: 0','SMP SCHED CPU ID: 1','SMP_PREEMPT_PROGRESS_SELF_TEST_OK','SMP_PREEMPT_CONTEXT_SELF_TEST_OK','SMP_PREEMPT_RETURN_SELF_TEST_OK','SMP MIGRATION THREADS: 4','SMP MIGRATION MOVED: 2','SMP MIGRATION PROBES: 4','SMP MIGRATION CPU ID: 0','SMP MIGRATION CPU ID: 1','SMP_PREEMPT_SELF_TEST_OK','SMP_MIGRATION_BALANCE_SELF_TEST_OK','SMP_MIGRATION_CONTEXT_SELF_TEST_OK','SMP_MIGRATION_SELF_TEST_OK','SMP PREEMPT CPUS: 2','SMP PREEMPT IRQS: 18','SMP PREEMPT CPU ID: 0','SMP PREEMPT CPU ID: 1','SMP_UNIFIED_IRQ_MIGRATION_SELF_TEST_OK','SMP_UNIFIED_WEIGHT_SELF_TEST_OK','SMP_UNIFIED_SELF_TEST_OK','SMP UNIFIED CPU ID: 0','SMP UNIFIED CPU ID: 1','SMP UNIFIED THREADS: 4','SMP UNIFIED MOVED: 2','SMP UNIFIED PRIME IRQS: 6','SMP UNIFIED RESUME IRQS: 14','SMP UNIFIED HIGH SLICES: 8','SMP UNIFIED NORMAL SLICES: 4','USER_ROOT_SELF_TEST_OK','USER_CPL_SELF_TEST_OK','USER_SUPERVISOR_READ_FAULT_SELF_TEST_OK','USER_CODE_WRITE_FAULT_SELF_TEST_OK','USER_GATE_STACK_SELF_TEST_OK','USER_RETURN_SELF_TEST_OK','USER_SYSCALL_RETURN_SELF_TEST_OK','USER_SYSCALL_WRITE_SELF_TEST_OK','USER_SYSCALL_BAD_POINTER_SELF_TEST_OK','USER_SYSCALL_UNKNOWN_SELF_TEST_OK','USER_SYSCALL_CONTEXT_SELF_TEST_OK','USER_SYSCALL_EXIT_SELF_TEST_OK','USER RETURNING SYSCALLS: 8','Hello from Ring 3!','USER_SELF_TEST_OK','PROCESS_ADDRESS_SPACE_SELF_TEST_OK','PROCESS_PID_SELF_TEST_OK','PROCESS_ISOLATION_SELF_TEST_OK','PROCESS_REUSE_SELF_TEST_OK','PROCESS_RECLAIM_SELF_TEST_OK','PROCESS COMPLETED: 3','PROCESS_SELF_TEST_OK','PROCESS_FAULT_UD_SELF_TEST_OK','PROCESS_FAULT_DE_SELF_TEST_OK','PROCESS_FAULT_GP_SELF_TEST_OK','PROCESS_FAULT_PF_SELF_TEST_OK','PROCESS_FAULT_SURVIVOR_SELF_TEST_OK','PROCESS_FAULT_RECLAIM_SELF_TEST_OK','PROCESS FAULTS: 4','PROCESS_FAULT_SELF_TEST_OK','TASK_TABLE_CAPACITY_OK','TASK_TABLE_DISPATCH_OK','TASK_TABLE_RECLAIM_OK','USER_CONTEXT_SAVE_OK','USER_CONTEXT_RESUME_OK','USER_CONTEXT_RECLAIM_OK','TASK_RESUME_ROUND_ROBIN_OK','TASK_RESUME_STACKS_OK','TASK_RESUME_RECLAIM_OK','TASK_TIMER_PREEMPT_OK','TASK_TIMER_PROGRESS_OK','TASK_TIMER_RECLAIM_OK','TASK_BLOCK_PROGRESS_OK','TASK_BLOCK_WAKE_OK','TASK_BLOCK_RECLAIM_OK','TASK_ELF_VFS_PREEMPT_OK','TASK_ELF_VFS_BLOCK_OK','TASK_ELF_VFS_RECLAIM_OK','TASK LIFECYCLE CYCLES: 1000','TASK LIFECYCLE RESULTS: EXIT 500 FAULT 250 CANCEL 250','TASK_LIFECYCLE_RECLAIM_OK','TASK_QUAL_FAULT_CONTAINMENT_OK','TASK_QUAL_SYSCALL_BOUNDS_OK','TASK_QUAL_RECLAIM_OK','TASK TIMER SPAWN: 1004','TASK TIMER SPAWN: 1005','TASK TIMER PROGRESS: 1004','TASK TIMER PROGRESS: 1005','TASK 1004 CANCELLED','TASK 1005 CANCELLED','TASK RESUME SPAWN: 1002','TASK RESUME SPAWN: 1003','TASK 1002 YIELDED','TASK 1003 YIELDED','TASK 1002 EXITED','TASK 1003 EXITED','TASK SPAWN: 1000','TASK SPAWN: 1001','TASK 1000 READY','TASK 1001 READY','TASK 1000 EXITED','TASK 1001 CANCELLED','TASK REAPED: 2','TASK TABLE EMPTY','ELF_REJECTION_SELF_TEST_OK','ELF_HEADER_SELF_TEST_OK','ELF_SEGMENT_SELF_TEST_OK','ELF_ENTRY_SELF_TEST_OK','ELF_EXECUTION_SELF_TEST_OK','ELF_RECLAIM_SELF_TEST_OK','Hello from ELF64!','ELF_SELF_TEST_OK','ELF_MULTI_REJECTION_SELF_TEST_OK','ELF_MULTI_MAP_SELF_TEST_OK','ELF_MULTI_BSS_SELF_TEST_OK','ELF_MULTI_DATA_SELF_TEST_OK','ELF_MULTI_RO_SELF_TEST_OK','ELF_MULTI_NX_SELF_TEST_OK','ELF_MULTI_RECLAIM_SELF_TEST_OK','Hello from multi-segment ELF!','ELF_MULTI_SELF_TEST_OK','ELF_NATIVE_MAP_SELF_TEST_OK','ELF_NATIVE_EXECUTION_SELF_TEST_OK','ELF_NATIVE_DATA_SELF_TEST_OK','ELF_NATIVE_RECLAIM_SELF_TEST_OK','Hello from native Rust!','ELF_NATIVE_SELF_TEST_OK','PCI_CONFIG_SELF_TEST_OK','PCI_MULTIFUNCTION_SELF_TEST_OK','PCI_Q35_AHCI_SELF_TEST_OK','PCI_SELF_TEST_OK','PCI_MCFG_SELF_TEST_OK','PCI_ECAM_COMPARE_SELF_TEST_OK','PCI_ECAM_EXTENDED_READ_SELF_TEST_OK','PCI_ECAM_SELF_TEST_OK','MMIO_BAR_SELF_TEST_OK','MMIO_BOUNDS_SELF_TEST_OK','AHCI_REGISTERS_SELF_TEST_OK','AHCI_PORTS_SELF_TEST_OK','MMIO_UNMAP_SELF_TEST_OK','MMIO_REUSE_SELF_TEST_OK','MMIO_SELF_TEST_OK','AHCI_IDENTIFY_DMA_FRAME_SELF_TEST_OK','AHCI_IDENTIFY_TARGET_SELF_TEST_OK','AHCI_IDENTIFY_STOP_SELF_TEST_OK','AHCI_IDENTIFY_DMA_SETUP_SELF_TEST_OK','AHCI_IDENTIFY_DMA_STOP_SELF_TEST_OK','AHCI_IDENTIFY_BUFFER_SELF_TEST_OK','AHCI_IDENTIFY_DATA_SELF_TEST_OK','AHCI_IDENTIFY_SELF_TEST_OK','AHCI_READ_DMA_FRAME_SELF_TEST_OK','AHCI_READ_FIXTURE_SELF_TEST_OK','AHCI_READ_CONTENT_SELF_TEST_OK','AHCI_READ_REUSE_SELF_TEST_OK','AHCI_READ_GUARD_SELF_TEST_OK','AHCI_READ_DMA_STOP_SELF_TEST_OK','AHCI_READ_SELF_TEST_OK','BLOCK_GEOMETRY_SELF_TEST_OK','BLOCK_ALIGNED_SELF_TEST_OK','BLOCK_CHUNKING_SELF_TEST_OK','BLOCK_UNALIGNED_SELF_TEST_OK','BLOCK_LAST_SECTOR_SELF_TEST_OK','BLOCK_BOUNDS_SELF_TEST_OK','BLOCK_SELF_TEST_OK','BLOCK REJECTED REQUESTS: 9','BLOCK BACKEND READ COMMANDS: 6','BLOCK DELIVERED BYTES: 2616','NVME_DMA_FRAMES_SELF_TEST_OK','NVME_CAP_SELF_TEST_OK','NVME_RESET_SELF_TEST_OK','NVME_ADMIN_QUEUE_SELF_TEST_OK','NVME_IDENTIFY_CONTROLLER_SELF_TEST_OK','NVME_IDENTIFY_NAMESPACE_SELF_TEST_OK','NVME_IO_QUEUE_SELF_TEST_OK','NVME_READ_SELF_TEST_OK','NVME_QUEUE_WRAP_SELF_TEST_OK','NVME_BLOCK_SELF_TEST_OK','NVME_STOP_SELF_TEST_OK','FAT16_MOUNT_SELF_TEST_OK','FAT16_LOOKUP_SELF_TEST_OK','FAT16_FRAGMENTED_READ_SELF_TEST_OK','FAT16_BOUNDS_CHAIN_SELF_TEST_OK','FAT16 FILE BYTES: 700','FAT16_SELF_TEST_OK','FAT32_MOUNT_SELF_TEST_OK','FAT32_ROOT_CHAIN_SELF_TEST_OK','FAT32_FRAGMENTED_READ_SELF_TEST_OK','FAT32_ERRORS_SELF_TEST_OK','FAT32_VFS_SELF_TEST_OK','FAT32 FILE BYTES: 900','FAT32_SELF_TEST_OK','GPT_PMBR_SELF_TEST_OK','GPT_HEADER_CRC_SELF_TEST_OK','GPT_ARRAY_CRC_SELF_TEST_OK','GPT_BACKUP_SELF_TEST_OK','GPT PARTITIONS: 4','GPT_PARTITION_SELF_TEST_OK','GPT_REJECTION_SELF_TEST_OK','GPT_VOLUME_BOUNDS_SELF_TEST_OK','GPT_VFS_SELF_TEST_OK','GPT_SELF_TEST_OK','NTFS_MOUNT_SELF_TEST_OK','NTFS_MFT_FIXUP_SELF_TEST_OK','NTFS_ROOT_SELF_TEST_OK','NTFS_MFT_RUNS_SELF_TEST_OK','NTFS_INDX_FIXUP_SELF_TEST_OK','NTFS_INDEX_BOUNDS_SELF_TEST_OK','NTFS_INDEX_ALLOCATION_SELF_TEST_OK','NTFS_RESIDENT_SELF_TEST_OK','NTFS_NONRESIDENT_SELF_TEST_OK','NTFS_BOUNDS_SELF_TEST_OK','NTFS_VFS_SELF_TEST_OK','NTFS_SELF_TEST_OK','EXFAT_BOOT_CHECKSUM_SELF_TEST_OK','EXFAT_BITMAP_UPCASE_SELF_TEST_OK','EXFAT_DIRECTORY_SELF_TEST_OK','EXFAT_FRAGMENTED_SELF_TEST_OK','EXFAT_CONTIGUOUS_SELF_TEST_OK','EXFAT_REJECTION_SELF_TEST_OK','EXFAT_VFS_SELF_TEST_OK','EXFAT_SELF_TEST_OK','VFS_MOUNT_SELF_TEST_OK','VFS_ROUTING_SELF_TEST_OK','VFS_PATH_SELF_TEST_OK','VFS_ERRORS_SELF_TEST_OK','VFS_CATALOG_SELF_TEST_OK','VFS_EXEC_READ_SELF_TEST_OK','VFS_SELF_TEST_OK','DISK_APP_READ_SELF_TEST_OK','DISK APP BYTES: 4784','DISK_APP_ELF_SELF_TEST_OK','Hello from NVMe FAT16!','DISK_APP_EXECUTION_SELF_TEST_OK','DISK_APP_RECLAIM_SELF_TEST_OK','DISK_APP_SELF_TEST_OK','NVME_SELF_TEST_OK','NVME NAMESPACE BLOCKS: 143905','NVME READ COMMANDS: 7','NVME IO CQ HEAD: 3','TERMINAL_KEY_DECODE_SELF_TEST_OK','TERMINAL_EDITOR_SELF_TEST_OK','TERMINAL_COMMAND_SELF_TEST_OK','TERMINAL_SELF_TEST_OK','TERMINAL_PS2_READY','TERMINAL_READY','IDLE_TIMER_WAKE_OK','IDLE_STATS_OK','MOUSE_PACKET_SELF_TEST_OK','MOUSE_BOUNDS_SELF_TEST_OK','MOUSE_PS2_READY','TERMINAL_LIVE_HELP_OK','MOUSE_LIVE_MOVE_OK','MOUSE_LIVE_PRESS_OK','MOUSE_LIVE_RELEASE_OK','DESKTOP_LAYOUT_SELF_TEST_OK','DESKTOP_FRAMEBUFFER_SELF_TEST_OK','DESKTOP_LIVE_OPEN_OK','DESKTOP_LIVE_INFO_OK','DESKTOP_LIVE_TERMINAL_OK','DESKTOP_LIVE_RESUME_OK','COMPOSITOR_CLIP_SELF_TEST_OK','COMPOSITOR_DAMAGE_SELF_TEST_OK','COMPOSITOR_LIVE_PARTIAL_SELF_TEST_OK','WM_STATE_SELF_TEST_OK','WM_LIVE_OPEN_OK','WM_LIVE_FOCUS_OK','WM_LIVE_DRAG_OK','WM_LIVE_MINIMIZE_OK','WM_LIVE_RESTORE_OK','WM_LIVE_CLOSE_OK','WM_LIVE_RETURN_OK','WM_LIVE_RESUME_OK','APPS_LAYOUT_SELF_TEST_OK','APPS_REGISTRY_SELF_TEST_OK','APPS_LIVE_TERMINAL_OK','APPS_LIVE_OPEN_OK','APPS_LIVE_GUI_OK','APPS_LIVE_RECLAIM_OK','APPS_LIVE_RETURN_OK','APPS_LIVE_RESUME_OK','FILES ROOT ENTRIES: 6','FILES_CATALOG_SELF_TEST_OK','FILES_PREVIEW_SELF_TEST_OK','FILES_LAYOUT_SELF_TEST_OK','FILES_LIVE_OPEN_OK','FILES_LIVE_PREVIEW_OK','FILES_LIVE_EMPTY_OK','FILES_LIVE_CORRUPT_OK','FILES_LIVE_RETURN_OK','FILES_LIVE_RESUME_OK','STORAGE LIVE READ: /nvme/hello.txt BYTES: 700 FNV32: 3835500681','STORAGE LIVE READ: /fat32/hello.txt BYTES: 900 FNV32: 451357409','STORAGE LIVE READ: /ntfs/small.txt BYTES: 18 FNV32: 1363038642','STORAGE LIVE READ: /exfat/contiguous file.bin BYTES: 4200 FNV32: 1533960653','STORAGE LIVE ERROR: MISSING','STORAGE_LIVE_REFRESH_OK','STORAGE_LIVE_STOP_OK','STORAGE_WRITE_TARGET_OK','STORAGE_WRITE_BOUNDS_OK','STORAGE_WRITE_DMA_OK','STORAGE_WRITE_FLUSH_OK','STORAGE_WRITE_REOPEN_OK','STORAGE_WRITE_GUARDS_OK','STORAGE WRITE LBA: 8190 BYTES: 512 FNV32: 127087045','STORAGE_WRITE_SELF_TEST_OK','FILE_SAVE_TARGET_OK','FILE_SAVE_BOUNDS_OK','FILE_SAVE_FLUSH_OK','FILE_SAVE_REOPEN_OK','FILE SAVE BYTES: 64 FNV32: 1510907785','FILE_SAVE_SELF_TEST_OK','STORAGE LIVE READ: /nvme/save.txt BYTES: 64 FNV32: 1510907785','NOTE TEXT: hello zeroos','SETTINGS_CODEC_SELF_TEST_OK','SETTINGS_LAYOUT_SPEED_SELF_TEST_OK','SETTINGS_OPEN_OK','SETTINGS_THEME_LIGHT_OK','SETTINGS_SPEED_2X_OK','SETTINGS_WRITE_BOUNDS_OK','SETTINGS_WRITE_REOPEN_OK','SETTINGS_SAVE_OK','SETTINGS_RESET_OK','SETTINGS_LOAD_LIGHT_2X_OK','SETTINGS_TERMINAL_THEME_OK','SETTINGS_RETURN_OK','GFX_RING3_EXECUTION_OK','GFX_REQUEST_REJECTION_OK','GFX_PROCESS_RECLAIM_OK','GFX_FRAMEBUFFER_OK','GFX_LIVE_OPEN_OK','GFX_RETURN_OK','ZEROOS_KERNEL_READY']
+        if any(len(re.findall(rf'(?m)^BOOT PROFILE {phase} TSC: [1-9][0-9]*\r?$', result)) != 1 for phase in ('PCI_GPU','STORAGE','SMP','PROCESSES','TERMINAL')) or len(re.findall(r'(?m)^BOOT PROFILE TSC HZ: [1-9][0-9]*\r?$',result)) != 1:
+            raise SystemExit('FAIL: missing or invalid post-calibration boot timings')
+        if re.findall(r'(?m)^SMP RUNTIME AP RING3 EXITS: (\d+)\r?$',result)!=['3','3'] or result.splitlines().count('SMP_RUNTIME_AP_RING3_OK')!=1:
+            raise SystemExit('FAIL: AP CPL3 exit accounting')
+        if re.findall(r'(?m)^SMP RUNTIME AP QUEUE LANE: (\d+) JOBS: (\d+)\r?$',result)!=[('1','3'),('1','3')] or result.splitlines().count('SMP_RUNTIME_AP_QUEUE_OK')!=1:
+            raise SystemExit('FAIL: AP FIFO accounting')
+        if re.findall(r'(?m)^SMP RUNTIME AP LIVE ENQUEUES: (\d+)\r?$',result)!=['0','2'] or result.splitlines().count('SMP_RUNTIME_AP_LIVE_QUEUE_OK')!=1:
+            raise SystemExit('FAIL: AP live enqueue accounting')
+        if re.findall(r'(?m)^SMP RUNTIME AP PREEMPTIONS: (\d+)\r?$',result)!=['4','4'] or result.splitlines().count('SMP_RUNTIME_AP_PREEMPT_OK')!=1:
+            raise SystemExit('FAIL: AP timer suspension/resume accounting')
+        if re.findall(r'(?m)^SMP RUNTIME AP RR LANE: (\d+) TRACE: (\d+)\r?$',result)!=[('1','1212123')]*2 or result.splitlines().count('SMP_RUNTIME_AP_ROUND_ROBIN_OK')!=1:
+            raise SystemExit('FAIL: AP round-robin trace')
+        polls = [int(n) for n in re.findall(r'(?m)^SMP RUNTIME BSP POLLS: (\d+)\r?$', result)]
+        if len(polls)!=2 or polls[0]<1 or polls[1]<3 or result.splitlines().count('SMP_RUNTIME_AP_ASYNC_OK')!=1:
+            raise SystemExit('FAIL: asynchronous AP controller polling')
+        if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
+            raise RuntimeError('invalid per-CPU runtime context evidence')
+        if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:
+            raise SystemExit('FAIL: runtime SMP mailbox accounting')
+        count = re.search(r"(?m)^LAPIC TIMER IRQ COUNT: (\d+)\r?$", result)
+        if any(len(re.findall(rf'(?m)^SMP PREEMPT WORK {task}: [1-9][0-9]*\r?$', result)) != 2 for task in 'AB'):
+            raise SystemExit('FAIL: missing per-CPU preemption work')
+        devices = re.findall(r'(?m)^PCI DEVICE ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) ID=[0-9a-f]{4}:[0-9a-f]{4} CLASS=([0-9a-f]{6}) HDR=[0-9a-f]{2} CMD=[0-9a-f]{4}\r?$', result)
+        pci_count = re.search(r'(?m)^PCI DEVICES: (\d+)\r?$', result)
+        if not pci_count or int(pci_count[1]) != len(devices) or len({d[0] for d in devices}) != len(devices) or not any(a == '00:00.0' and c.startswith('0600') for a,c in devices) or ('00:1f.2','010601') not in devices:
+            raise SystemExit('FAIL: PCI inventory mismatch')
+        ecam = re.findall(r'(?m)^PCI ECAM MATCH ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\r?$', result)
+        ecam_count = re.search(r'(?m)^PCI ECAM MATCHED DEVICES: (\d+)\r?$', result)
+        if not ecam_count or int(ecam_count[1]) != len(ecam) or sorted(ecam) != sorted(d[0] for d in devices if d[0].startswith('00:')) or not all(re.search(rf'(?m)^PCI ECAM AHCI EXT {offset}: [0-9a-f]{{8}}\r?$', result) for offset in ('100','FFC')):
+            raise SystemExit('FAIL: ECAM inventory mismatch')
+        pi = re.search(r'(?m)^AHCI PI: ([0-9a-f]{8})\r?$', result)
+        ports = [int(x) for x in re.findall(r'(?m)^AHCI PORT ([0-5]) SIG=[0-9a-f]{8} SSTS=[0-9a-f]{8}\r?$', result)]
+        bar = re.search(r'(?m)^AHCI MMIO BASE: ([0-9a-f]{16})\r?$', result)
+        pci_bar = re.search(r'(?m)^PCI BAR 00:1f\.2 INDEX=5 TYPE=MEM32 BASE=([0-9a-f]{16})\r?$', result)
+        nports = re.search(r'(?m)^AHCI PORTS IMPLEMENTED: ([1-6])\r?$', result)
+        if not pi or not 1 <= int(pi[1],16) <= 63 or ports != [i for i in range(6) if int(pi[1],16) & (1<<i)] or not bar or not pci_bar or bar[1] != pci_bar[1] or not nports or int(nports[1]) != len(ports) or not re.search(r'(?m)^AHCI VS: 0001[0-9a-f]{4}\r?$',result):
+            raise SystemExit('FAIL: MMIO register inventory mismatch')
+        sectors = re.search(r'(?m)^AHCI IDENTIFY SECTORS: ([1-9][0-9]*)\r?$', result)
+        size = re.search(r'(?m)^AHCI IDENTIFY SECTOR BYTES: ([1-9][0-9]*)\r?$', result)
+        capacity = re.search(r'(?m)^AHCI IDENTIFY CAPACITY BYTES: ([1-9][0-9]*)\r?$', result)
+        if not sectors or not size or not capacity or int(size[1]) < 512 or int(sectors[1])*int(size[1]) != int(capacity[1]) or not re.search(r'(?m)^AHCI IDENTIFY MODEL: [ -~]+\r?$', result) or not re.search(r'(?m)^AHCI IDENTIFY PRDBC: 512\r?$', result) or not re.search(r'(?m)^AHCI IDENTIFY LBA48: [01]\r?$', result):
+            raise SystemExit('FAIL: AHCI IDENTIFY data mismatch')
+        if re.findall(r'(?m)^AHCI READ LBA: [^\r\n]+', result) != ['AHCI READ LBA: 7 COUNT: 1 PRDBC: 512 FNV32: 3265553861', 'AHCI READ LBA: 23 COUNT: 2 PRDBC: 1024 FNV32: 3274928325', 'AHCI READ LBA: 7 COUNT: 1 PRDBC: 512 FNV32: 3265553861'] or not re.search(r'(?m)^AHCI READ TOTAL BYTES: 2048\r?$', result):
+            raise SystemExit('FAIL: AHCI read data mismatch')
+        if not all(re.search(rf'(?m)^BLOCK {label}: {value}\r?$', result) for label,value in [('REJECTED REQUESTS',9),('BACKEND READ COMMANDS',6),('DELIVERED BYTES',2616)]):
+            raise SystemExit('FAIL: block counts mismatch')
+        if re.findall(r'(?m)^APPS LIVE LAUNCHES: ([0-9]+)\r?$',result)!=['1','2'] or len(re.findall(r'(?m)^Hello from NVMe FAT16!\r?$',result))!=3 or len(re.findall(r'(?m)^APPS_LIVE_RECLAIM_OK\r?$',result))!=2 or 'APPS_SELF_TEST_FAILED' in result or 'FILES_SELF_TEST_FAILED' in result:
+            raise SystemExit('FAIL: application launch accounting')
+        if len(re.findall(r"(?m)^STORAGE_LIVE_STOP_OK\r?$",result))!=14 or len(re.findall(r"(?m)^STORAGE LIVE DMA COMMANDS: [1-9][0-9]*\r?$",result))!=14:
+            raise SystemExit("FAIL: runtime storage session accounting")
+        if re.findall(r'(?m)^STORAGE LIVE DMA COMMANDS: ([0-9]+)\r?$',result)[:2]!=['72','70'] or 'STORAGE_WRITE_SELF_TEST_FAILED' in result or 'FILE_SAVE_SELF_TEST_FAILED' in result or 'SETTINGS_OPERATION_FAILED' in result or 'SETTINGS_SELF_TEST_FAILED' in result:
+            raise SystemExit('FAIL: write session accounting')
+        damage = re.search(r'(?m)^COMPOSITOR DAMAGE PIXELS: ([1-9][0-9]*)\r?$', result)
+        screen = re.search(r'(?m)^COMPOSITOR SCREEN PIXELS: ([1-9][0-9]*)\r?$', result)
+        gpu_bytes = [int(x) for x in re.findall(r'(?m)^VIRTIO GPU UPDATE BYTES: ([1-9][0-9]*)\r?$', result)]
+        gpu_ticks = re.findall(r'(?m)^VIRTIO GPU UPDATE TSC: ([1-9][0-9]*)\r?$', result)
+        if len(gpu_bytes) < 5 or len(gpu_ticks) != len(gpu_bytes) or max(gpu_bytes) > 4096000 or 185600 not in gpu_bytes:
+            raise SystemExit('FAIL: GPU partial transfer metrics')
+        for mode,expected_bytes in [('FULL',32768000),('PARTIAL',1484800)]:
+            samples=[int(x) for x in re.findall(rf'(?m)^GPU BENCH {mode} TSC: ([1-9][0-9]*)\r?$',result)]
+            if len(samples)!=8 or f'GPU BENCH {mode} TOTAL TSC: {sum(samples)}\n' not in result or f'GPU BENCH {mode} BYTES: {expected_bytes}\n' not in result:
+                raise SystemExit('FAIL: GPU benchmark accounting')
+        if 'GPU BENCH SAMPLES PER MODE: 8\n' not in result or not re.search(r'(?m)^GPU BENCH TSC HZ: [1-9][0-9]*\r?$',result):
+            raise SystemExit('FAIL: GPU benchmark sample count or calibration')
+        spin_hashes=re.findall(r'(?m)^GPU3D SPIN RGB FNV32: ([0-9]+)\r?$',result)
+        spin_ticks=[int(x) for x in re.findall(r'(?m)^GPU3D SPIN FRAME TSC: ([1-9][0-9]*)\r?$',result)]
+        spin_hz=re.search(r'(?m)^GPU3D SPIN TSC HZ: ([1-9][0-9]*)\r?$',result)
+        spin_fps=re.search(r'(?m)^GPU3D SPIN FPS MILLI: ([0-9]+)\r?$',result)
+        if ','.join(spin_hashes)!='313432413,1571631936,1877846077,3541966083,3907738321,1765578720,3036058081,1077044853' or len(spin_ticks)!=8 or not spin_hz or not spin_fps or int(spin_fps[1])!=int(spin_hz[1])*8000//sum(spin_ticks) or f'GPU3D SPIN TOTAL TSC: {sum(spin_ticks)}\n' not in result or 'GPU3D SPIN FRAMES: 8\n' not in result:
+            raise SystemExit('FAIL: spin benchmark accounting')
+        if not damage or not screen or int(damage[1]) >= int(screen[1]) or 'COMPOSITOR_SELF_TEST_FAILED' in result or 'WM_SELF_TEST_FAILED' in result or 'DESKTOP_SELF_TEST_FAILED' in result or 'MOUSE_SELF_TEST_FAILED' in result or 'TERMINAL_SELF_TEST_FAILED' in result or 'DISK_APP_SELF_TEST_FAILED' in result or 'DISK_APP_READ_SELF_TEST_FAILED' in result or 'FAT16_SELF_TEST_FAILED' in result or 'NVME_SELF_TEST_FAILED' in result or 'AHCI_READ_SELF_TEST_FAILED' in result or 'AHCI_IDENTIFY_SELF_TEST_FAILED' in result or 'MMIO_SELF_TEST_FAILED' in result or 'PCI_ECAM_SELF_TEST_FAILED' in result or 'PCI_SELF_TEST_FAILED' in result or 'ELF_MULTI_SELF_TEST_FAILED' in result or 'ELF_SELF_TEST_FAILED' in result or not all(marker in result for marker in markers) or not count or not 4 <= int(count[1]) <= 7:
+            raise SystemExit('FAIL: missing boot markers')
+        print('PASS: firmware exit and kernel entry confirmed by serial log')
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired: p.kill(); p.wait()
+
+        if hashlib.sha256(backing.read_bytes()).digest()!=backing_hash:
+            raise SystemExit('FAIL: NVMe backing image was modified')
+        print('NVME_BACKING_SHA256_OK')

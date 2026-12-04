@@ -1,0 +1,15 @@
+[package]
+name = "zeroos"
+version = "0.30.7"
+edition = "2021"
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1

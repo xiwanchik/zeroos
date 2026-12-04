@@ -1,0 +1,32 @@
+/target/
+/esp/
+/serial.log
+/OVMF_VARS.local.fd
+
+/logs/
+
+/.vm/
+
+# Build artifacts from source (keep *.S / *.rs / *.ld sources, drop compiled outputs)
+*.bin
+*.elf
+
+# Temporary / editor / OS-personal files
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Secrets / credentials (never commit)
+*.pem
+*.key
+*.env
+credentials.json
+.secrets/
+
+# Local QEMU/UEFI runtime state (per-machine, not source)
+OVMF_VARS*.fd
+nvme-test.img.local
+*.img.local
