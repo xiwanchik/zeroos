@@ -1,14 +1,8 @@
-# Compiled outputs from specific source rules are NOT ignored wholesale:
-# src/*.bin and apps/*.elf are include_bytes! runtime assets the kernel embeds
-# at compile time (smp.rs:97, user.rs:6/371/527/815/888, elf.rs:37/99/127,
-# vfs.rs:112-113, render3d.rs:164-165). Excluding them breaks `cargo build`
-# after clean checkout and the elf/disk_app/render3d self-tests that parse them.
-# They are reproducible only via an external .S/.ld -> .bin/.elf step that
-# build.rs/build.ps1 do NOT run, so they are tracked assets, not artifacts.
-
 # Real build output trees (cargo + UEFI staging)
 /target/
 /esp/
+/apps/*.elf
+/src/*.bin
 
 # Runtime / per-VM state (never source)
 /serial.log
