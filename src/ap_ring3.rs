@@ -80,6 +80,7 @@ pub(crate) fn preemptions(slot: usize) -> Option<usize> {
 pub(crate) fn dispatch_trace(slot: usize) -> Option<usize> {
     if drained(slot)!=Some(QUEUE_DEPTH) { return None; }
     let trace=QUEUES[slot].trace.load(Ordering::Acquire);
+    if trace==1212123 { QUEUES[slot].trace.store(0,Ordering::Release); }
     (trace==1212123).then_some(trace)
 }
 pub(crate) unsafe fn reclaim(frames: &mut Frames, slot: usize, position: usize, space: paging::UserSpace, seed: u64) -> bool {
