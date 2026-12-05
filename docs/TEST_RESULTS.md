@@ -725,3 +725,10 @@ User-supplied log archive: all 3 QEMU profiles PASS; 361/361 Windows markers in 
 - `gpu3dlive`: O toggles asset pyramid / flat cube and pauses, N steps, R resets, Space resumes, M selects cube material mode, Esc stops. Uses existing depth and perspective projection and per-triangle UV (0,0),(1,0),(0,1) with perspective-correct interpolation. Texture samples tinted per triangle. Existing material lighting remains in cube mode, not the asset mode.
 - Runtime negative tests on embedded demo resource: truncation, invalid index, duplicate index, zero texture width. New host model validates malformed headers/lengths/coordinates/counts and independently computes 256x256 reference SHA256 88a5343eb7c25f44abd4927bbde66d12dec8e542155cd9035b18aa6a9d3b2cc4. QMP captures asset and return-to-flat snapshots. 365 FULL / 285 FAST markers per VM; SMART escalates to FULL because source/asset inventory changed.
 - 51/51 host scripts passed (model/static/host harness); Rust, QEMU and Windows PowerShell unavailable in this environment, so actual runtime remains unverified. Next: bounded loading from disposable filesystem fixture, then broader mesh coordinates/UV and scene objects. No hardware 3D, OBJ/glTF/PNG support or arbitrary files yet.
+
+### P2.4e host evidence follow-up
+
+Rust recovery for source `2c44bc6cff98b1af57160a4a1ee36464874678f0`. Original FAST/FULL/AP ZIP SHA256 `2b0ae358fd2895245a33eb2ea18581ce7b8516b7ec9b1cdfde48bcb97b455374` verified locally; no QEMU rerun. Additional Rust evidence ZIP SHA256 `7f1e01d18bbda6856f0e6efb59bf259c6c45e44e274bb872977f3f9f8645c3d2` (1 chunks).
+Actual host default Rust installation: NOT_AVAILABLE. Actual explicit CARGO_HOME and fallback: PASS. Private profile default-layout test with copied real verified proxies and existing RUSTUP_HOME: PASS. This is supplementary functional evidence, NOT a host default-install PASS. Independent reviewer must decide if this satisfies the configuration criterion; no stage acceptance claimed.
+
+No phase is accepted by Bridge. Next: independent review of the evidence; do not advance to TaskTable without acceptance.
