@@ -1,7 +1,7 @@
 //! Bounded P2 migration: one real ELF yields on BSP, resumes on AP.
 //! No shared mutable TaskTable access, no page-table edits during transfer.
 use super::*;
-use crate::ap_ring3::{ElfKey, ElfJob, SavedFrame};
+use crate::ap_ring3::{ElfKey, ElfJob, MigrationFrame};
 
 pub(crate) const PID:u64=45;
 pub(crate) const YIELD_RETURN:u64=RESUME_YIELD_RETURN;
@@ -76,7 +76,7 @@ impl TaskTable {
             || unsafe { task.process.data()!=0 || paging::current_cr3()!=self.kernel_root }
             || !cpu::default_entry_stack_selected() || !cpu::on_boot_stack()
             || read_active_context_slot(bsp_lease.apic_id)!=Some(0) { return Err(()); }
-        let saved=SavedFrame::from_task_context(&ctx.frame,&ctx.fx);
+        let saved=MigrationFrame::from_task_context(&ctx.frame,&ctx.fx);
         event("BSP_YIELD",bsp_lease,PID);
         event("BSP_ACK",bsp_lease,0);
         // Keep the address space and saved state intact. Both CPU root switches

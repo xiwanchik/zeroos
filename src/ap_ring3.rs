@@ -167,25 +167,31 @@ unsafe extern "efiapi" fn resume(_record:*mut Exit, _saved:u64) {
 // live on the owning AP's supervisor dispatcher stack, not in user memory.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-pub(crate) struct SavedFrame([u64; (SLICE_FRAME_BYTES/8) as usize]);
-impl SavedFrame {
+struct SavedFrame([u64; (SLICE_FRAME_BYTES/8) as usize]);
+
+// Keep the AP round-robin snapshot private. Only migration publishes a
+// typed, owned copy of that same aligned frame layout across modules.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct MigrationFrame(SavedFrame);
+impl MigrationFrame {
     // BSP ResumeContext stores GPR/hardware frame first, FXSAVE second.
     // AP resume consumes the same bytes in IRQ-stack order.
     pub(crate) fn from_task_context(frame: &[u64;20], fx: &[u8;512]) -> Self {
-        let mut saved=Self([0; (SLICE_FRAME_BYTES/8) as usize]);
+        let mut saved=SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]);
         for (i,word) in fx.chunks_exact(8).enumerate() {
             saved.0[i]=u64::from_le_bytes(word.try_into().unwrap());
         }
         saved.0[64..].copy_from_slice(frame);
-        saved
+        Self(saved)
     }
     fn valid_migration(&self, job: &ElfJob) -> bool {
-        let f=&self.0[64..];
+        let f=&self.0.0[64..];
         f[..14].iter().enumerate().all(|(i,&v)| v==job.key.pid+i as u64+1)
             && f[14]==0 && f[15]==job.entry+crate::user::migration::YIELD_RETURN
             && f[16]==0x33 && f[17]&0x3243==0x43
             && f[18]==job.stack-8 && f[19]==0x2b
-            && self.0[20]==job.key.pid && self.0[50]==job.key.pid+1
+            && self.0.0[20]==job.key.pid && self.0.0[50]==job.key.pid+1
     }
 }
 struct Progress { frame: SavedFrame, slices: usize, count: u64, done: bool }
@@ -305,7 +311,7 @@ pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub 
 #[derive(Clone, Copy)]
 pub(crate) struct ElfJob {
     pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64, pub pair: bool,
-    pub resume: Option<SavedFrame>,
+    pub resume: Option<MigrationFrame>,
 }
 #[derive(Clone, Copy)]
 struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
@@ -454,7 +460,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         cpu::set_ap_user_gate(index-1,Some(elf_gate));
         paging::switch_test_root(job.key.root);
         if let Some(saved)=job.resume.as_ref() {
-            resume(record,saved.0.as_ptr() as u64);
+            resume(record,saved.0.0.as_ptr() as u64);
         } else {
             enter(job.entry,job.stack,record,0,2);
         }
