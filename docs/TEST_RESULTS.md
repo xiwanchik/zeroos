@@ -1,3 +1,22 @@
+<!-- zeroos-state-v1:begin -->
+# ZeroOS — current verified state
+
+
+
+**P2.4e accepted by independent review; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
+
+Accepted intermediate checkpoints: none. Current increment: A1 — Explicit BSP execution ownership; no AP dispatch.
+
+Reviewed base: `2265d3373b334971036c66480e7c16abef430432`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6199227152.
+
+Original P2.4e source: `2c44bc6cff98b1af57160a4a1ee36464874678f0`; review 6199227152; FAST 2/2 and FULL 6/6 accepted. Rust default-layout verified in isolated profile; no actual default installation on host.
+
+Current increment: static/build/native/import, FAST 2/2 and FULL 6/6 PASS; EFI SHA256 `2c63c27d8da57557054b3317fa8932f13ff85302c2a34a5a2308aab6e7cdae9d`. Independent review pending. This is not acceptance of P2 or the entire TaskTable task.
+
+Historical sections below do not override the current reviewed state.
+
+<!-- zeroos-state-v1:end -->
+
 # ZeroOS 0.30.7 — shared QEMU setup resolver (2026-12-05)
 
 User setup transcript: Rust GNU 1.100.1, Cargo 1.100.1; setup.ps1 line 79 `QEMU check failed`. No kernel build or QEMU guest test occurred. Previous setup selected first PATH executable independently of the pin-first launcher. This mismatch is confirmed by source, not proven to be the cause on the current host. Setup and firmware now share Find-ZeroQemu, preserve explicit launch override, and prefer the existing qualified executable. If the selected executable fails the version check, report path/hash/exit code and stop; do not silently substitute or reinstall. Missing pin is logged; existing PATH discovery/installer policy retained. Kernel, disk fixtures, desktop reference, master plan and all regression markers unchanged. Developer 0.2.2 unchanged. FULL pending; no Windows/PowerShell execution locally.

@@ -1,3 +1,22 @@
+<!-- zeroos-state-v1:begin -->
+# ZeroOS — current verified state
+
+
+
+**P2.4e accepted by independent review; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
+
+Accepted intermediate checkpoints: none. Current increment: A1 — Explicit BSP execution ownership; no AP dispatch.
+
+Reviewed base: `2265d3373b334971036c66480e7c16abef430432`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6199227152.
+
+Original P2.4e source: `2c44bc6cff98b1af57160a4a1ee36464874678f0`; review 6199227152; FAST 2/2 and FULL 6/6 accepted. Rust default-layout verified in isolated profile; no actual default installation on host.
+
+Current increment: static/build/native/import, FAST 2/2 and FULL 6/6 PASS; EFI SHA256 `2c63c27d8da57557054b3317fa8932f13ff85302c2a34a5a2308aab6e7cdae9d`. Independent review pending. This is not acceptance of P2 or the entire TaskTable task.
+
+Historical sections below do not override the current reviewed state.
+
+<!-- zeroos-state-v1:end -->
+
 # ZeroOS — STATUS
 
 2026-12-04. Active **P2.4e — asynchronous BSP controller for AP queues, awaiting FULL**. Last FULL accepted: 0.30.6 (`ZeroOS-logs-20261204-221558.zip`). P0 CLOSED 7/7; P1 CLOSED 7/7 (bounded native ELF ABI); P2 3/9. Developer 0.2.2 frozen; import source ZIP -> SMART -> Prepare/check.

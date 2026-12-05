@@ -521,8 +521,37 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block { Until(u64), WaitPid(u64) }
+// A1: explicit execution ownership, still a single BSP controller.  A lease
+// identifies one slice, not a task's lifetime.  AP publication/completion is
+// deliberately not implemented here; no other CPU may access this table yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExecutionLease { apic_id: u8, generation: u64, pid: u64, root: u64 }
+fn execution_apic_id() -> u8 {
+    (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8
+}
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64> }
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
+    owner: Option<ExecutionLease> }
+impl Task {
+    fn claim_execution(&mut self, apic_id: u8, generation: u64) -> Option<ExecutionLease> {
+        if self.owner.is_some() || self.process.state != ProcessState::Ready || generation == 0 { return None; }
+        let lease = ExecutionLease { apic_id, generation, pid: self.process.pid, root: self.process.space.root };
+        self.owner = Some(lease);
+        Some(lease)
+    }
+    // Synchronous BSP completion is an acknowledgement only after the actual
+    // return to the controller's root and entry stack. An AP will need its own
+    // release/acquire completion protocol; this method must not be used as one.
+    fn acknowledge_execution(&mut self, lease: ExecutionLease, kernel_root: u64) -> bool {
+        if self.owner != Some(lease) || lease.pid != self.process.pid || lease.root != self.process.space.root
+            || execution_apic_id() != lease.apic_id || self.process.state == ProcessState::Running
+            || unsafe { paging::current_cr3() } != kernel_root || kernel_root == lease.root
+            || unsafe { read_volatile(addr_of!(ACTIVE_CONTEXT)) } != 0
+            || !cpu::default_entry_stack_selected() || !cpu::on_boot_stack() { return false; }
+        self.owner = None;
+        true
+    }
+}
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
 const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
 pub struct TaskTable {
@@ -530,6 +559,8 @@ pub struct TaskTable {
     next_pid: u64,
     last_pid: u64,
     kernel_root: u64,
+    controller_apic: u8,
+    next_execution: u64,
 }
 impl ProcessState {
     fn name(self) -> &'static str {
@@ -540,12 +571,14 @@ impl ProcessState {
 impl TaskTable {
     pub fn new() -> Self {
         Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
-            kernel_root: unsafe { paging::current_cr3() } }
+            kernel_root: unsafe { paging::current_cr3() },
+            controller_apic: execution_apic_id(), next_execution: 1 }
     }
     fn guard(&self) {
         let flags: u64;
         unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)); }
-        if flags & 0x200 != 0 || unsafe { paging::current_cr3() } != self.kernel_root
+        if execution_apic_id() != self.controller_apic || flags & 0x200 != 0
+            || unsafe { paging::current_cr3() } != self.kernel_root
             || !cpu::default_entry_stack_selected() || unsafe { read_volatile(addr_of!(ACTIVE_CONTEXT)) } != 0 {
             serial::line("TASK_TABLE_CONTEXT_FAILED"); crate::halt();
         }
@@ -583,7 +616,7 @@ impl TaskTable {
         } else { None };
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None });
         self.next_pid = next;
         Some(pid)
     }
@@ -611,7 +644,7 @@ impl TaskTable {
         unsafe { cpu::reset_task_entry_stack(index); }
         let context = ResumeContext::timed(entry, process.space.stack_top);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None });
         self.next_pid = next;
         Some(pid)
     }
@@ -620,12 +653,12 @@ impl TaskTable {
     }
     fn wake_blocked(&mut self) {
         self.guard();
-        if !self.slots.iter().flatten().any(|t| t.process.state == ProcessState::Blocked) { return; }
+        if !self.slots.iter().flatten().any(|t| t.owner.is_none() && t.process.state == ProcessState::Blocked) { return; }
         let now = unsafe { crate::timer::tsc() };
         let done: [Option<u64>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref()
-            .filter(|t| finished(t.process.state)).map(|t| t.process.pid));
+            .filter(|t| t.owner.is_none() && finished(t.process.state)).map(|t| t.process.pid));
         for t in self.slots.iter_mut().flatten() {
-            if t.process.state != ProcessState::Blocked { continue; }
+            if t.owner.is_some() || t.process.state != ProcessState::Blocked { continue; }
             let ready = match t.blocked {
                 Some(Block::Until(deadline)) => now >= deadline,
                 Some(Block::WaitPid(pid)) => done.contains(&Some(pid)),
@@ -643,20 +676,25 @@ impl TaskTable {
     // cooperative/legacy tasks automatically; their command contract stays intact.
     pub fn auto_slice(&mut self) -> bool {
         self.wake_blocked();
-        if !self.slots.iter().flatten().any(|t| t.process.state == ProcessState::Ready
+        if !self.slots.iter().flatten().any(|t| t.owner.is_none() && t.process.state == ProcessState::Ready
             && t.context.as_ref().is_some_and(|c| c.timed)) { return false; }
         self.dispatch_inner(true).is_some()
     }
     fn dispatch_inner(&mut self, timed_only: bool) -> Option<(u64, &'static str)> {
         self.wake_blocked();
-        // Snapshot before borrowing the selected slot. No other CPU mutates tasks.
-        let states: [Option<(u64, ProcessState)>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref().map(|t| (t.process.pid, t.process.state)));
+        // Snapshot before borrowing the selected slot. A1 still has one controller.
+        let states: [Option<(u64, ProcessState)>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref().map(|t|
+            (t.process.pid, if t.owner.is_some() { ProcessState::Running } else { t.process.state })));
         // Round-robin in monotonic PID order, independent of slot reuse.
         let last = self.last_pid;
         let (index, t) = self.slots.iter_mut().enumerate().filter_map(|(i,s)| s.as_mut().map(|t|(i,t)))
-            .filter(|(_,t)| t.process.state == ProcessState::Ready
+            .filter(|(_,t)| t.owner.is_none() && t.process.state == ProcessState::Ready
                 && (!timed_only || t.context.as_ref().is_some_and(|c| c.timed)))
             .min_by_key(|(_,t)| (t.process.pid <= last, t.process.pid))?;
+        let generation = self.next_execution;
+        let Some(next) = generation.checked_add(1) else { crate::halt(); };
+        let Some(lease) = t.claim_execution(self.controller_apic, generation) else { crate::halt(); };
+        self.next_execution = next;
         let timed = t.context.as_ref().is_some_and(|c| c.timed);
         let before = if timed && !t.elf_task { unsafe { t.process.data() } } else { 0 };
         let ok = unsafe { if let Some(c) = t.context.as_mut() {
@@ -752,6 +790,9 @@ impl TaskTable {
                 serial::write("TASK TIMER PROGRESS: "); serial::number(t.process.pid); serial::line("");
             }
         }
+        if !t.acknowledge_execution(lease, self.kernel_root) {
+            serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt();
+        }
         self.last_pid = t.process.pid;
         Some((t.process.pid, if t.process.state == ProcessState::Ready {
             if timed { "PREEMPTED" } else { "YIELDED" }
@@ -760,7 +801,7 @@ impl TaskTable {
     pub fn cancel(&mut self, pid: u64) -> bool {
         self.guard();
         let Some(t) = self.slots.iter_mut().filter_map(Option::as_mut).find(|t| t.process.pid == pid) else { return false; };
-        if !matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) { return false; }
+        if t.owner.is_some() || !matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) { return false; }
         t.blocked = None;
         t.process.state = ProcessState::Cancelled;
         true
@@ -769,7 +810,7 @@ impl TaskTable {
         self.wake_blocked();
         let mut count = 0;
         for slot in &mut self.slots {
-            if !slot.as_ref().is_some_and(|t| matches!(t.process.state,
+            if !slot.as_ref().is_some_and(|t| t.owner.is_none() && matches!(t.process.state,
                 ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled)) { continue; }
             let before = frames.remaining();
             let t = slot.take().unwrap();
@@ -803,7 +844,8 @@ pub fn task_table_self_test(frames: &mut crate::allocator::Frames) -> bool {
         || table.reap(frames) != 3 || frames.remaining() != before - 6
         || table.spawn(frames) != Some(1004) || table.cancel(1000)
         || table.dispatch() != Some((1003, "EXITED")) || table.dispatch() != Some((1004, "EXITED"))
-        || table.dispatch().is_some() { return false; }
+        || table.dispatch().is_some() || table.next_execution != 5
+        || table.slots.iter().flatten().any(|t| t.owner.is_some()) { return false; }
     serial::line("TASK_TABLE_DISPATCH_OK");
     if table.reap(frames) != 2 || table.reap(frames) != 0 || table.list().count() != 0
         || frames.remaining() != before || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
