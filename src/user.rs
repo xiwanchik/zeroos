@@ -564,10 +564,20 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
-    owner: Option<ExecutionLease> }
+    owner: Option<ExecutionLease>, affinity_apic: u8 }
 impl Task {
+    // The controller owns affinity. A ready, unleased task may be pinned;
+    // neither a running task nor a completed task can be reassigned.
+    fn pin_to(&mut self, apic_id: u8) -> bool {
+        if self.owner.is_some() || self.process.state != ProcessState::Ready { return false; }
+        self.affinity_apic = apic_id;
+        true
+    }
+    fn permits_cpu(&self, apic_id: u8) -> bool { self.affinity_apic == apic_id }
+
     fn claim_execution(&mut self, apic_id: u8, generation: u64) -> Option<ExecutionLease> {
         if self.owner.is_some() || self.process.state != ProcessState::Ready || generation == 0 { return None; }
+        if !self.permits_cpu(apic_id) { return None; }
         // A2: the owning CPU's context slot must be empty before a slice starts.
         // Out-of-range APIC IDs are treated as occupied (fail closed).
         if read_active_context_slot(apic_id) != Some(0) { return None; }
@@ -579,7 +589,7 @@ impl Task {
     // return to the controller's root and entry stack. An AP will need its own
     // release/acquire completion protocol; this method must not be used as one.
     fn acknowledge_execution(&mut self, lease: ExecutionLease, kernel_root: u64) -> bool {
-        if self.owner != Some(lease) || lease.pid != self.process.pid || lease.root != self.process.space.root
+        if self.owner != Some(lease) || !self.permits_cpu(lease.apic_id) || lease.pid != self.process.pid || lease.root != self.process.space.root
             || execution_apic_id() != lease.apic_id || self.process.state == ProcessState::Running
             || unsafe { paging::current_cr3() } != kernel_root || kernel_root == lease.root
             || read_active_context_slot(lease.apic_id) != Some(0)
@@ -652,7 +662,7 @@ impl TaskTable {
         } else { None };
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic });
         self.next_pid = next;
         Some(pid)
     }
@@ -680,7 +690,7 @@ impl TaskTable {
         unsafe { cpu::reset_task_entry_stack(index); }
         let context = ResumeContext::timed(entry, process.space.stack_top);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic });
         self.next_pid = next;
         Some(pid)
     }
@@ -713,7 +723,7 @@ impl TaskTable {
     pub fn auto_slice(&mut self) -> bool {
         self.wake_blocked();
         if !self.slots.iter().flatten().any(|t| t.owner.is_none() && t.process.state == ProcessState::Ready
-            && t.context.as_ref().is_some_and(|c| c.timed)) { return false; }
+            && t.permits_cpu(self.controller_apic) && t.context.as_ref().is_some_and(|c| c.timed)) { return false; }
         self.dispatch_inner(true).is_some()
     }
     fn dispatch_inner(&mut self, timed_only: bool) -> Option<(u64, &'static str)> {
@@ -723,8 +733,10 @@ impl TaskTable {
             (t.process.pid, if t.owner.is_some() { ProcessState::Running } else { t.process.state })));
         // Round-robin in monotonic PID order, independent of slot reuse.
         let last = self.last_pid;
+        let controller_apic = self.controller_apic;
         let (index, t) = self.slots.iter_mut().enumerate().filter_map(|(i,s)| s.as_mut().map(|t|(i,t)))
             .filter(|(_,t)| t.owner.is_none() && t.process.state == ProcessState::Ready
+                && t.permits_cpu(controller_apic)
                 && (!timed_only || t.context.as_ref().is_some_and(|c| c.timed)))
             .min_by_key(|(_,t)| (t.process.pid <= last, t.process.pid))?;
         let generation = self.next_execution;
@@ -1443,6 +1455,7 @@ impl TaskTable {
         if t.owner.is_some() || !t.elf_task || t.process.state!=ProcessState::Ready
             || t.process.space.extra.iter().any(|&p|p!=0) || !t.process.space.nx
             || t.process.space.code!=crate::elf::BASE || generation==0 { crate::halt(); }
+        if !t.pin_to(apic) || !t.permits_cpu(apic) { crate::halt(); }
         let lease=ExecutionLease { apic_id:apic, generation, pid, root:t.process.space.root };
         // BSP owns the lease, but must never read another CPU's live context slot.
         t.owner=Some(lease);
@@ -1472,7 +1485,7 @@ impl TaskTable {
         if self.slots.iter().flatten().count()!=1 { return Err(()); }
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==lease.pid).ok_or(())?;
         if t.owner!=Some(lease) || t.process.space.root!=lease.root || t.process.state!=ProcessState::Running
-            || !t.elf_task || !crate::ap_ring3::consume_elf_ack(key) { return Err(()); }
+            || !t.elf_task || !t.permits_cpu(lease.apic_id) || !crate::ap_ring3::consume_elf_ack(key) { return Err(()); }
         t.exit_status=Some(ack.status);
         t.process.state=ProcessState::Exited;
         t.owner=None;

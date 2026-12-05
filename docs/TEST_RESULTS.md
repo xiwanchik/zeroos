@@ -1,3 +1,11 @@
+# P2-RUNTIME-1 — single-CPU TaskTable affinity candidate, qualification pending
+
+Accepted C: 00901d64434e97bbf03abb7e568ad670d0365569, review 6206446492, FAST 2/2 FULL 6/6. Candidate changes only TaskTable affinity and actual B/C ownership paths plus status documentation. Static source checks: both constructors pin BSP; auto/manual selection checks affinity; claim and ACK enforce affinity; B and C pin before publication; C wrong-CPU claim is rejected before AP publish; new UART events are after checks and ACK/reclaim. No Rust/QEMU execution in authoring environment. Full original regressions and new gate required. Migration/TLB remain open.
+
+---
+
+Historical records (including older status headers) follow.
+
 # P2.4 C — source candidate, host qualification pending
 
 C source candidate implements two real single-segment ELF fixtures (BSP PID 43, AP PID 44) using the existing TaskTable loader and 12 disjoint private frames. A bounded diagnostic-only returning syscall coordinates AP progress, BSP progress, overlapping AP progress, real BSP #UD and acknowledgement, then AP survivor progress and exact exit acknowledgement. Reap only after both returned; verify frame count and allocator audit. Preserve B and legacy AP jobs, NORMAL/1-vCPU gating. `tests/check_tasktable_pair.py` independently rebuilds both fixtures, checks code/ownership and tests its separate UART gate. Eleven targeted static/model/assembly checks passed in local reconstructed source, changed blob IDs and key dependencies matched exact Git files. Rust compiler/QEMU not available; no C runtime result yet. C requires fresh FAST 2/2, FULL 6/6, B regression and C UART evidence, and independent review. This is a bounded BSP-fault/AP-survivor diagnostic, not general AP fault handling or P2 closure.

@@ -81,6 +81,14 @@ fn event(name:&str,k:ElfKey,value:u64) {
     }
     serial::line("");
 }
+// Emitted by the BSP controller only, after the corresponding checks.
+fn affinity_event(name: &str, apic: u8, lease: ExecutionLease) {
+    serial::write("ZEROOS_P2_AFFINITY "); serial::write(name);
+    for (label,n) in [(" APIC=",apic as u64),(" PID=",lease.pid),(" GEN=",lease.generation),(" ROOT=",lease.root)] {
+        serial::write(label); serial::number(n);
+    }
+    serial::line("");
+}
 impl TaskTable {
     // Only called after B's exact ACK/reclaim, before terminal input. An AP may
     // still be returning to HLT; retry in the controller, not inside this call.
@@ -123,12 +131,20 @@ impl TaskTable {
         let bsp=self.slots[bi].as_mut().ok_or(())?;
         bsp.context=Some(ResumeContext::new(bsp.process.entry,bsp.process.space.stack_top));
         let ap=self.slots[ai].as_mut().ok_or(())?;
+        // Reject an actual wrong-CPU claim while the AP task is still Ready.
+        // This exercises the same claim path used by the BSP dispatcher.
+        if !ap.pin_to(apic) || !ap.permits_cpu(apic)
+            || ap.claim_execution(self.controller_apic,generation).is_some()
+            || ap.owner.is_some() || ap.process.state!=ProcessState::Ready { return Err(()); }
         ap.owner=Some(ap_lease); ap.process.state=ProcessState::Running;
         self.next_execution=bsp_generation;
         unsafe { addr_of_mut!(SPEC).write(Some(spec)); }
         serial::line(""); serial::line("TASKTABLE_C_BEGIN");
+        affinity_event("PIN",apic,ap_lease);
+        affinity_event("BSP_REJECT",self.controller_apic,ap_lease);
         if !crate::smp::post_elf(job) { return Err(()); }
         event("AP_POST",spec.ap,0);
+        affinity_event("AP_POST",apic,ap_lease);
         Ok(Some(PairProbe { spec,ap_lease,free,allocated,faulted:false }))
     }
     pub(crate) fn poll_ap_pair(&mut self,frames:&mut crate::allocator::Frames,probe:&mut PairProbe) -> Result<bool,()> {
@@ -139,7 +155,7 @@ impl TaskTable {
             if crate::ap_ring3::elf_ack()?.is_some() { return Err(()); }
             match PHASE.load(Ordering::Acquire) { 0=>return Ok(false), 1=>(), _=>return Err(()) }
             let ap=self.slots.iter().flatten().find(|t|t.process.pid==spec.ap.pid).ok_or(())?;
-            if ap.owner!=Some(probe.ap_lease) || ap.process.state!=ProcessState::Running || ap.process.space.root!=spec.ap.root
+            if ap.owner!=Some(probe.ap_lease) || !ap.permits_cpu(spec.ap.apic) || ap.process.state!=ProcessState::Running || ap.process.space.root!=spec.ap.root
                 || self.next_execution!=spec.bsp.generation { return Err(()); }
             event("AP_PROGRESS_BEFORE",spec.ap,spec.ap.pid);
             // dispatch() runs the real faulting ELF and performs the existing
@@ -163,17 +179,19 @@ impl TaskTable {
         let Some(ack)=crate::ap_ring3::elf_ack()? else { return Ok(false); };
         let ap=self.slots.iter_mut().flatten().find(|t|t.process.pid==spec.ap.pid).ok_or(())?;
         if !ack.pair || ack.key!=spec.ap || ack.status!=spec.ap.pid || ack.progress!=spec.ap.pid+2 || ack.index!=1
-            || ap.owner!=Some(probe.ap_lease) || ap.process.state!=ProcessState::Running || ap.process.space.root!=spec.ap.root
+            || ap.owner!=Some(probe.ap_lease) || !ap.permits_cpu(ack.key.apic) || ap.process.state!=ProcessState::Running || ap.process.space.root!=spec.ap.root
             || PHASE.load(Ordering::Acquire)!=4 || !crate::ap_ring3::consume_elf_ack(spec.ap) { return Err(()); }
         // DONE is after restored AP root/gate/stack, with no remaining reader.
         ap.exit_status=Some(ack.status); ap.process.state=ProcessState::Exited; ap.owner=None;
         event("AP_PROGRESS_AFTER",spec.ap,ack.progress);
         event("AP_EXIT",spec.ap,ack.status);
         event("AP_ACK",spec.ap,0);
+        affinity_event("AP_ACK",ack.key.apic,probe.ap_lease);
         unsafe { addr_of_mut!(SPEC).write(None); }
         if self.reap(frames)!=2 || frames.remaining()!=probe.free || frames.audit_allocated()!=Some(probe.allocated)
             || self.slots.iter().any(Option::is_some) { return Err(()); }
         event("BSP_RECLAIM",spec.bsp,6); event("AP_RECLAIM",spec.ap,6);
+        affinity_event("RECLAIM",spec.ap.apic,probe.ap_lease);
         serial::line("TASKTABLE_C_END");
         Ok(true)
     }
