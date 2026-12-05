@@ -2,7 +2,7 @@
 Without --logs this is static/model evidence only; it does not execute ZeroOS.
 """
 from pathlib import Path
-import argparse, re, struct, subprocess, tempfile
+import argparse, os, re, struct, subprocess, tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
 EVENTS=(('AP_POST',0),('AP_PROGRESS_BEFORE',44),('BSP_PROGRESS_BEFORE',43),
@@ -20,8 +20,8 @@ def check_uart(raw, expected):
         return
     assert lines.count('TASKTABLE_C_BEGIN')==lines.count('TASKTABLE_C_END')==1
     assert lines.count('TASKTABLE_B_END')==1
-    assert lines.index('TASKTABLE_B_END')<lines.index('TASKTABLE_C_BEGIN')<selected[0][0]<selected[-1][0]<lines.index('TASKTABLE_C_END')
     assert len(selected)==len(EVENTS)
+    assert lines.index('TASKTABLE_B_END')<lines.index('TASKTABLE_C_BEGIN')<selected[0][0]<selected[-1][0]<lines.index('TASKTABLE_C_END')
     identities={}
     for (_,line),(name,value) in zip(selected,EVENTS):
         m=PATTERN.fullmatch(line); assert m and m[1]==name and int(m[6])==value, line
@@ -45,7 +45,7 @@ def fixture_and_source():
             args=['clang','-c','-target','x86_64-unknown-linux-gnu']
             if role=='ap': args+=['-Wa,-defsym,C_AP=1']
             subprocess.run(args+[str(ROOT/'apps/tasktable_c.S'),'-o',str(obj)],check=True)
-            subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(ROOT/'apps/hello.ld'),str(obj),'-o',str(out)],check=True)
+            subprocess.run(['ld.lld.exe' if os.name == 'nt' else 'ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(ROOT/'apps/hello.ld'),str(obj),'-o',str(out)],check=True)
             b=out.read_bytes(); assert b==(ROOT/f'apps/tasktable_c_{role}.elf').read_bytes()
             assert b[:9]==b'\x7fELF\x02\x01\x01\x00\x00' and struct.unpack_from('<Q',b,24)[0]==0x400000000000
             assert struct.unpack_from('<H',b,56)[0]==1
