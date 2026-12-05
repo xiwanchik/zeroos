@@ -233,7 +233,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                                     if let (Some(f),Some(l))=(console.frame,apps_layout) {
                                         match l.hit(pointer.x,pointer.y) {
                                             applications::Action::Run=>{
-                                                if !registry.launch(frames,app,diagnostic) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
+                                                if !registry.launch(frames,app) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
                                                 serial::line("APPS_LIVE_GUI_OK");
                                             }
                                             applications::Action::Back=>{apps_active=false;apps_resumed=true;console.restore();serial::line("APPS_LIVE_RETURN_OK");}
@@ -366,7 +366,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             if byte==27 {apps_active=false;apps_resumed=true;console.restore();serial::line("APPS_LIVE_RETURN_OK");}
             else if byte==b'\r' || byte==b'\n' {
                 if let (Some(f),Some(l))=(console.frame,apps_layout) {
-                    if !registry.launch(frames,app,diagnostic) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
+                    if !registry.launch(frames,app) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
                     serial::line("APPS_LIVE_GUI_OK");
                 }
             }
@@ -432,7 +432,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::Run => {
                         console.line("Running cached DISKAPP.ELF in Ring 3...");
                         // The existing trusted disk payload prints to COM1. Its exit and reclaim are checked.
-                        if registry.launch(frames,app,diagnostic) {
+                        if registry.launch(frames,app) {
                             serial::line("APPS_LIVE_TERMINAL_OK");
                             console.line("DISKAPP.ELF exited 73. Memory reclaimed.");
                         } else { console.line("Run failed. Console stopped for safety."); crate::halt(); }

@@ -2,6 +2,7 @@
 With --image, validate the actual independently compiled native Rust ELF.
 """
 import argparse
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -54,6 +55,6 @@ _start: ud2
 .zero 8
 ''')
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(asm),'-o',str(d/'fixture.o')],check=True)
-        subprocess.run(['ld.lld','-m','elf_x86_64','-no-pie','--build-id=none','-z','max-page-size=4096','-T',str(root/'apps/native.ld'),str(d/'fixture.o'),'-o',str(d/'fixture.elf')],check=True)
+        subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-no-pie','--build-id=none','-z','max-page-size=4096','-T',str(root/'apps/native.ld'),str(d/'fixture.o'),'-o',str(d/'fixture.elf')],check=True)
         check((d/'fixture.elf').read_bytes())
     print('PASS: linker script layout with assembly fixture only; Rust compilation NOT tested')

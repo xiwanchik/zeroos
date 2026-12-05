@@ -2,12 +2,12 @@
 This is not execution of the Rust parser or Ring 3.
 """
 from pathlib import Path
-import struct, subprocess, tempfile
+import os, struct, subprocess, tempfile
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as td:
     obj = Path(td)/'hello.o'; elf = Path(td)/'hello.elf'
     subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(root/'apps/hello.S'),'-o',str(obj)],check=True)
-    subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
+    subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
     raw=elf.read_bytes()
     assert raw==(root/'apps/hello.elf').read_bytes()
     assert raw[:9]==b'\x7fELF\x02\x01\x01\x00\x00'

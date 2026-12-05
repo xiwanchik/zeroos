@@ -1,6 +1,6 @@
 """Validate file on disk and independent ELF compilation; not a kernel runtime test."""
 from pathlib import Path
-import struct, subprocess, tempfile
+import os, struct, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 raw=(root/'fixtures/read-test.img').read_bytes(); base=128*512
 entry=base+65*512+3*32
@@ -17,7 +17,7 @@ app=bytes(data[:size]); assert app==(root/'apps/diskapp.elf').read_bytes()
 with tempfile.TemporaryDirectory() as td:
     obj=Path(td)/'diskapp.o'; elf=Path(td)/'diskapp.elf'
     subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(root/'apps/diskapp.S'),'-o',str(obj)],check=True)
-    subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
+    subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
     assert elf.read_bytes()==app
 assert app[:9]==b'\x7fELF\x02\x01\x01\x00\x00'
 assert struct.unpack_from('<Q',app,24)[0]==0x400000000010

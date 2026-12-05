@@ -205,7 +205,7 @@ fn kernel_main(map: uefi::MemoryMap, frame: Option<screen::Frame>, topology: smp
         serial::line("ELF_MULTI_SELF_TEST_OK");
         if !unsafe { user::elf_native_self_test(&mut frames) } { serial::line("ELF_NATIVE_SELF_TEST_FAILED"); halt(); }
         serial::line("ELF_NATIVE_SELF_TEST_OK");
-        if !unsafe { user::disk_app_self_test(&mut frames, &disk_app[..disk_app_len], diagnostic) } { serial::line("DISK_APP_SELF_TEST_FAILED"); halt(); }
+        if !unsafe { user::disk_app_self_test(&mut frames, &disk_app[..disk_app_len]) } { serial::line("DISK_APP_SELF_TEST_FAILED"); halt(); }
         serial::line("DISK_APP_SELF_TEST_OK");
         if !unsafe { heap::self_test(&mut heap) } { serial::line("HEAP_SELF_TEST_FAILED"); halt(); }
         serial::line("HEAP_SELF_TEST_OK");

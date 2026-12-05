@@ -621,6 +621,7 @@ impl RuntimeProbe {
                     checksum=checksum.wrapping_add(result);
                 }
                 // All APs acknowledged their kernel root before any reclaim.
+                serial::line("");
                 let mut exits=0usize;
                 let mut preemptions=0usize;
                 for i in 0..cpus-1 {

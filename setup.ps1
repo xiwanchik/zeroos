@@ -4,13 +4,8 @@ Set-Location $PSScriptRoot
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Use x64 PowerShell on x64 Windows.' }
 function Refresh-ToolPath {
     $paths = @("$env:USERPROFILE\.cargo\bin", "$env:ProgramFiles\qemu")
-    # Scoop cargo bin is where the live rustc 1.100.1 lives on this host
-    # (USERPROFILE\.cargo\bin does NOT exist; machine/user PATH lack it in a
-    # clean PS5.1 -> setup.ps1:76 'rustc check failed' before QEMU check).
-    # Add the real scoop cargo bin first so `& rustc` resolves to a working exe.
-    $scoopCargo = 'D:\osdev\cargo\bin'
-    if (Test-Path -LiteralPath (Join-Path $scoopCargo 'rustc.exe') -PathType Leaf) { $paths = ,$scoopCargo + $paths }
-    if ($env:CARGO_HOME) { $paths += (Join-Path $env:CARGO_HOME 'bin') }
+    # Explicit CARGO_HOME takes priority over the standard default cargo bin.
+    if ($env:CARGO_HOME) { $paths = ,(Join-Path $env:CARGO_HOME 'bin') + $paths }
     $paths += [Environment]::GetEnvironmentVariable('Path','Machine')
     $paths += [Environment]::GetEnvironmentVariable('Path','User')
     $env:Path = (($paths + @($env:Path)) | Where-Object { $_ } | Select-Object -Unique) -join ';'

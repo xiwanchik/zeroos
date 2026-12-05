@@ -1,12 +1,12 @@
 """Rebuild real ELF; check segment permissions, BSS extent, symbol ABI and no relocs.
 Does not execute the Rust loader or hardware permission tests."""
 from pathlib import Path
-import struct, subprocess, tempfile, re
+import os, struct, subprocess, tempfile, re
 root=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as td:
     obj=Path(td)/'multi.o'; exe=Path(td)/'multi.elf'
     subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(root/'apps/multi.S'),'-o',str(obj)],check=True)
-    subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/multi.ld'),str(obj),'-o',str(exe)],check=True)
+    subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/multi.ld'),str(obj),'-o',str(exe)],check=True)
     raw=exe.read_bytes(); assert raw==(root/'apps/multi.elf').read_bytes()
     base=0x400000000000
     assert struct.unpack_from('<Q',raw,24)[0]==base+16

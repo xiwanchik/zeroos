@@ -1,6 +1,6 @@
 """Static source/assembly checks; actual exception delivery requires QEMU."""
 from pathlib import Path
-import re, json, subprocess, tempfile
+import os, re, json, subprocess, tempfile
 r=Path(__file__).resolve().parents[1]
 u=(r/'src/user.rs').read_text(); c=(r/'src/cpu.rs').read_text()
 rows=re.findall(r'process_extra_fault!\((\w+), (\d+), (\w+)\);',u)
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as td:
  for target in ('x86_64-pc-windows-msvc','x86_64-unknown-linux-gnu'):
   subprocess.run(['clang','--target='+target,'-c',str(p/'g.s'),'-o',str(p/'g.o')],check=True)
  subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(r/'apps/abi_probe.S'),'-o',str(p/'p.o')],check=True)
- subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(r/'apps/hello.ld'),str(p/'p.o'),'-o',str(p/'p.elf')],check=True)
+ subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(r/'apps/hello.ld'),str(p/'p.o'),'-o',str(p/'p.elf')],check=True)
  assert (p/'p.elf').read_bytes()==(r/'apps/abi_probe.elf').read_bytes()
  (p/'g.s').write_text('.intel_syntax noprefix\n.text\npushfq\nor qword ptr [rsp], 0x100\npopfq\nnop\nint3\n')
  subprocess.run(['clang','-c',str(p/'g.s'),'-o',str(p/'g.o')],check=True)

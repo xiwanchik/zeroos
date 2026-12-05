@@ -1272,7 +1272,7 @@ pub unsafe fn elf_native_self_test(frames: &mut crate::allocator::Frames) -> boo
 }
 
 // Execute bytes read from the separate FAT volume, after NVMe is stopped.
-pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u8], diagnostic: bool) -> bool {
+pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u8]) -> bool {
     use crate::elf;
     let before = frames.remaining();
     let kernel = paging::current_cr3();
@@ -1290,9 +1290,9 @@ pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u
     if f[0] != 73 || f[1] < elf::BASE || f[1] >= elf::BASE + image.bytes.len() as u64
         || f[2] != 0x33 || f[3] != p.space.stack_top || f[4] != 0x2b
         || !cpu::on_ring0_entry_stack(f[5]) || read_volatile(addr_of!(CALLS)) != [1,0,1,0,0] { return false; }
-    if diagnostic { serial::line("DISK_APP_EXECUTION_SELF_TEST_OK"); }
+    serial::line("DISK_APP_EXECUTION_SELF_TEST_OK");
     if !p.destroy(frames) || frames.remaining() != before || paging::current_cr3() != kernel { return false; }
-    if diagnostic { serial::line("DISK_APP_RECLAIM_SELF_TEST_OK"); }
+    serial::line("DISK_APP_RECLAIM_SELF_TEST_OK");
     true
 }
 

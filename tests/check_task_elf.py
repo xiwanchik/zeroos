@@ -1,13 +1,13 @@
 """Independent ELF assembly and static integration; no Rust or VM execution."""
 from pathlib import Path
-import struct, subprocess, tempfile
+import os, struct, subprocess, tempfile
 r=Path(__file__).resolve().parents[1]
 images=[]
 with tempfile.TemporaryDirectory() as td:
     for name in ('worker_a','worker_b'):
         obj=Path(td)/f'{name}.o'; out=Path(td)/f'{name}.elf'
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(r/f'apps/{name}.S'),'-o',str(obj)],check=True)
-        subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(r/'apps/hello.ld'),str(obj),'-o',str(out)],check=True)
+        subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(r/'apps/hello.ld'),str(obj),'-o',str(out)],check=True)
         raw=out.read_bytes();assert raw==(r/f'apps/{name}.elf').read_bytes()
         assert raw[:9]==b'\x7fELF\x02\x01\x01\x00\x00'
         assert struct.unpack_from('<Q',raw,24)[0]==0x400000000000
