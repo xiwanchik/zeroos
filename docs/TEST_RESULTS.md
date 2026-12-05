@@ -5,13 +5,13 @@
 
 **P2.4e accepted by independent review; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
 
-Accepted intermediate checkpoints: none. Current increment: A1 — Explicit BSP execution ownership; no AP dispatch.
+Accepted intermediate checkpoints: A1. Current increment: A2 — CPU-local execution state and entry/return context.
 
-Reviewed base: `2265d3373b334971036c66480e7c16abef430432`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6199227152.
+Reviewed base: `a5da7e1d83633c5734358b7ac7357c8f30a273cc`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6201994451.
 
 Original P2.4e source: `2c44bc6cff98b1af57160a4a1ee36464874678f0`; review 6199227152; FAST 2/2 and FULL 6/6 accepted. Rust default-layout verified in isolated profile; no actual default installation on host.
 
-Current increment: static/build/native/import, FAST 2/2 and FULL 6/6 PASS; EFI SHA256 `2c63c27d8da57557054b3317fa8932f13ff85302c2a34a5a2308aab6e7cdae9d`. Independent review pending. This is not acceptance of P2 or the entire TaskTable task.
+Current increment: static/build/native/import, FAST 2/2 and FULL 6/6 PASS; EFI SHA256 `d3c258ea86347a3162b64abdd69acc541ac52ca3c2fec5e55e7de82c7a67af91`. Independent review pending. This is not acceptance of P2 or the entire TaskTable task.
 
 Historical sections below do not override the current reviewed state.
 

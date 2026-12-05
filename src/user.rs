@@ -119,7 +119,6 @@ unsafe extern "efiapi" fn user_pf() {
 // No suspended kernel frames: a slice returns to the caller before another runs.
 #[repr(C, align(16))]
 struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool }
-static mut ACTIVE_CONTEXT: u64 = 0;
 static mut CONTEXT_YIELDED: u64 = 0;
 static mut CONTEXT_ENTRY_SP: u64 = 0;
 impl ResumeContext {
@@ -164,17 +163,21 @@ unsafe extern "efiapi" fn yield_finish() {
     naked_asm!(
         "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
+        "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
+        "test rdi, rdi", "je 9f",
         "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
         "mov qword ptr [rip + {yielded}], 1",
         "cmp qword ptr [rsp + 112], 35", "jne 4f", "mov qword ptr [rip + {yielded}], 3", "jmp 5f",
         "4:", "cmp qword ptr [rsp + 112], 61", "jne 5f", "mov qword ptr [rip + {yielded}], 4", "5:",
         "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
-        "mov rdi, [rip + {active}]", "fxsave64 [rdi + 160]",
+        "fxsave64 [rdi + 160]",
         "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
         "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
-        active = sym ACTIVE_CONTEXT, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
+        "9:", "ud2",
+        active = sym crate::cpu::ACTIVE_CONTEXT_SLOTS, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
         entry_sp = sym CONTEXT_ENTRY_SP,
     );
 }
@@ -186,11 +189,13 @@ unsafe extern "efiapi" fn yield_finish() {
 unsafe extern "efiapi" fn user_timer_irq() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
-        "cmp qword ptr [rip + {active}], 0", "je 9f",
         "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
+        "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
+        "test rdi, rdi", "je 9f",
         "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
-        "mov rdi, [rip + {active}]", "fxsave64 [rdi + 160]",
+        "fxsave64 [rdi + 160]",
         "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
         "mov rax, qword ptr [rip + {base}]", "test rax, rax", "jz 2f",
         "mov dword ptr [rax + 0xb0], 0", "jmp 3f",
@@ -200,7 +205,7 @@ unsafe extern "efiapi" fn user_timer_irq() {
         "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "ud2",
-        active = sym ACTIVE_CONTEXT, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
+        active = sym crate::cpu::ACTIVE_CONTEXT_SLOTS, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
         entry_sp = sym CONTEXT_ENTRY_SP, base = sym crate::timer::MMIO_BASE,
     );
 }
@@ -213,8 +218,13 @@ unsafe extern "efiapi" fn user_exit() {
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "je 2f",
         "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "jne 1f",
-        "3:", "cmp qword ptr [rip + {active}], 0", "jne {yield_gate}", "1:",
-        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "3:", "push rax", "push rdx", "push rcx", "push rbx", "push rdi",
+        "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
+        "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
+        "test rdi, rdi", "jne 4f",
+        "pop rdi", "pop rbx", "pop rcx", "pop rdx", "pop rax", "jmp 1f",
+        "4:", "pop rdi", "pop rbx", "pop rcx", "pop rdx", "pop rax", "jmp {yield_gate}",
+        "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
         // TSS stack top is 16-byte aligned; hardware frame 40 + 15*8 = 160.
         // 32-byte EFI shadow space followed by an aligned 512-byte FX image.
@@ -232,7 +242,7 @@ unsafe extern "efiapi" fn user_exit() {
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "ud2",
         frame = sym RETURN_FRAME, saved = sym KERNEL_SP, dispatch = sym syscall_dispatch,
-        active = sym ACTIVE_CONTEXT, yield_gate = sym yield_finish,
+        active = sym crate::cpu::ACTIVE_CONTEXT_SLOTS, yield_gate = sym yield_finish,
     );
 }
 
@@ -386,7 +396,8 @@ impl Process {
     unsafe fn data(&self) -> u64 { read_volatile((self.space.stack_phys + 4080) as *const u64) }
     unsafe fn execute(&mut self) -> bool { self.execute_inner(None) }
     unsafe fn execute_inner(&mut self, context: Option<&mut ResumeContext>) -> bool {
-        if self.state != ProcessState::Ready || read_volatile(addr_of!(ACTIVE_CONTEXT)) != 0 { return false; }
+        let apic = execution_apic_id();
+        if self.state != ProcessState::Ready || read_active_context_slot(apic) != Some(0) { return false; }
         if context.as_ref().is_some_and(|c| !c.valid(self)) { return false; }
         let old = paging::current_cr3();
         let flags: u64;
@@ -410,14 +421,18 @@ impl Process {
         if let Some(c) = context {
             let timed = c.timed;
             let ptr = c as *mut ResumeContext;
-            write_volatile(addr_of_mut!(ACTIVE_CONTEXT), ptr as u64);
+            if write_active_context_slot(apic, ptr as u64).is_none() { return false; }
             if timed && !crate::timer::start_user_slice(user_timer_irq) {
                 serial::line("TASK_TIMER_ARM_FAILED"); crate::halt();
             }
             resume_enter(ptr);
             if timed { crate::timer::stop_preempt(); }
-            write_volatile(addr_of_mut!(ACTIVE_CONTEXT), 0);
-        } else { enter(self.entry, self.space.stack_top, 0); }
+            if read_active_context_slot(apic) != Some(ptr as u64) { return false; }
+            if write_active_context_slot(apic, 0).is_none() { return false; }
+        } else {
+            if read_active_context_slot(apic) != Some(0) { return false; }
+            enter(self.entry, self.space.stack_top, 0);
+        }
         cpu::restore_user_test_gates();
         paging::switch_test_root(old);
         write_volatile(addr_of_mut!(ACTIVE_PID), 0);
@@ -428,7 +443,8 @@ impl Process {
             else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4) { ProcessState::Blocked }
             else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2) { ProcessState::Ready }
             else { ProcessState::Exited };
-        paging::current_cr3() == old && cpu::on_boot_stack()
+        let ok = paging::current_cr3() == old && cpu::on_boot_stack();
+        ok
     }
     unsafe fn run(&mut self) -> bool {
         if !self.execute() || self.state != ProcessState::Exited { return false; }
@@ -524,10 +540,23 @@ enum Block { Until(u64), WaitPid(u64) }
 // A1: explicit execution ownership, still a single BSP controller.  A lease
 // identifies one slice, not a task's lifetime.  AP publication/completion is
 // deliberately not implemented here; no other CPU may access this table yet.
+// A2: the active execution context lives in a CPU-local slot selected by the
+// owning APIC ID.  Only that CPU writes its slot; the slot is zero before any
+// claim and cleared on the acknowledged return path.  Another CPU's live slot
+// is never read or written here.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ExecutionLease { apic_id: u8, generation: u64, pid: u64, root: u64 }
 fn execution_apic_id() -> u8 {
-    (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8
+    unsafe { (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8 }
+}
+fn context_slot_for_apic(apic_id: u8) -> Option<u64> {
+    unsafe { cpu::active_context_slot_for_apic(apic_id) }
+}
+fn read_active_context_slot(apic_id: u8) -> Option<u64> {
+    unsafe { cpu::read_active_context_slot(apic_id) }
+}
+fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
+    unsafe { cpu::write_active_context_slot(apic_id, value) }
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
@@ -535,6 +564,9 @@ struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext
 impl Task {
     fn claim_execution(&mut self, apic_id: u8, generation: u64) -> Option<ExecutionLease> {
         if self.owner.is_some() || self.process.state != ProcessState::Ready || generation == 0 { return None; }
+        // A2: the owning CPU's context slot must be empty before a slice starts.
+        // Out-of-range APIC IDs are treated as occupied (fail closed).
+        if read_active_context_slot(apic_id) != Some(0) { return None; }
         let lease = ExecutionLease { apic_id, generation, pid: self.process.pid, root: self.process.space.root };
         self.owner = Some(lease);
         Some(lease)
@@ -546,7 +578,7 @@ impl Task {
         if self.owner != Some(lease) || lease.pid != self.process.pid || lease.root != self.process.space.root
             || execution_apic_id() != lease.apic_id || self.process.state == ProcessState::Running
             || unsafe { paging::current_cr3() } != kernel_root || kernel_root == lease.root
-            || unsafe { read_volatile(addr_of!(ACTIVE_CONTEXT)) } != 0
+            || read_active_context_slot(lease.apic_id) != Some(0)
             || !cpu::default_entry_stack_selected() || !cpu::on_boot_stack() { return false; }
         self.owner = None;
         true
@@ -579,7 +611,7 @@ impl TaskTable {
         unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)); }
         if execution_apic_id() != self.controller_apic || flags & 0x200 != 0
             || unsafe { paging::current_cr3() } != self.kernel_root
-            || !cpu::default_entry_stack_selected() || unsafe { read_volatile(addr_of!(ACTIVE_CONTEXT)) } != 0 {
+            || !cpu::default_entry_stack_selected() || read_active_context_slot(execution_apic_id()) != Some(0) {
             serial::line("TASK_TABLE_CONTEXT_FAILED"); crate::halt();
         }
     }
@@ -749,7 +781,9 @@ impl TaskTable {
                 && read_volatile(addr_of!(PROCESS_FAULT))[0] == 6
                 && read_volatile(addr_of!(RETURN_FRAME)) == [0; 6]
         } else { t.process.run() } };
-        if !ok { serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt(); }
+        if !ok {
+            serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt();
+        }
         if t.process.state == ProcessState::Blocked {
             let c = t.context.as_mut().unwrap();
             let arg = c.frame[12];
@@ -850,6 +884,28 @@ pub fn task_table_self_test(frames: &mut crate::allocator::Frames) -> bool {
     if table.reap(frames) != 2 || table.reap(frames) != 0 || table.list().count() != 0
         || frames.remaining() != before || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
     serial::line("TASK_TABLE_RECLAIM_OK");
+    // A2: after every dispatch the owning CPU's context slot is empty again.
+    if read_active_context_slot(table.controller_apic) != Some(0) { return false; }
+    serial::line("TASK_TABLE_CONTEXT_SLOT_CLEARED_OK");
+    // A2: a lease cannot be claimed while the CPU-local slot is live.
+    let mut live = TaskTable::new();
+    live.next_pid = 2000;
+    if live.spawn(frames) != Some(2000) || frames.remaining() != before - 6 { return false; }
+    let slot = context_slot_for_apic(live.controller_apic).unwrap();
+    if slot == 0 { return false; }
+    // Simulate a stale live slot from a previous unacknowledged dispatch: the
+    // actual claim path must reject it without changing owner or generation.
+    let t = live.slots.iter_mut().flatten().find(|t| t.process.pid == 2000).unwrap();
+    let owner_before = t.owner;
+    let generation_before = live.next_execution;
+    write_active_context_slot(live.controller_apic, slot);
+    if t.claim_execution(live.controller_apic, live.next_execution).is_some() { return false; }
+    if t.owner != owner_before || live.next_execution != generation_before { return false; }
+    write_active_context_slot(live.controller_apic, 0);
+    if live.dispatch() != Some((2000, "EXITED")) { return false; }
+    if read_active_context_slot(live.controller_apic) != Some(0) { return false; }
+    if live.cancel(2000) || live.reap(frames) != 1 || frames.remaining() != before { return false; }
+    serial::line("TASK_TABLE_CONTEXT_SLOT_OWNERSHIP_OK");
     true
 }
 
@@ -891,7 +947,7 @@ pub unsafe fn resume_context_self_test(frames: &mut crate::allocator::Frames) ->
     if !b.execute_inner(Some(&mut cb)) || !check_resume_exit(&b) || a.data() != a.pid { return false; }
     serial::line("USER_CONTEXT_RESUME_OK");
     if !a.destroy(frames) || !b.destroy(frames) || frames.remaining() != before
-        || paging::current_cr3() != kernel || read_volatile(addr_of!(ACTIVE_CONTEXT)) != 0 { return false; }
+        || paging::current_cr3() != kernel || read_active_context_slot(execution_apic_id()) != Some(0) { return false; }
     serial::line("USER_CONTEXT_RECLAIM_OK");
     true
 }

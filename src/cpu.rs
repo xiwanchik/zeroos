@@ -38,6 +38,33 @@ pub(crate) unsafe fn restore_entry_stack() {
 pub(crate) fn default_entry_stack_selected() -> bool {
     unsafe { addr_of!(TSS.0.rsp).read_unaligned()[0] == default_entry_stack_top() }
 }
+
+// CPU-local active execution-context slot: the single owning APIC's supervisor
+// context pointer, or zero when no slice is active on that logical CPU. The BSP
+// and each AP own exactly one slot indexed by their APIC ID; another CPU never
+// reads or writes a live slot. Bounds are checked before any access.
+pub(crate) const ACTIVE_CONTEXT_SLOT_COUNT: usize = 256;
+pub(crate) static mut ACTIVE_CONTEXT_SLOTS: [u64; ACTIVE_CONTEXT_SLOT_COUNT] = [0; ACTIVE_CONTEXT_SLOT_COUNT];
+pub(crate) unsafe fn active_context_slot_for_apic(apic_id: u8) -> Option<u64> {
+    let slot = apic_id as usize;
+    if slot >= ACTIVE_CONTEXT_SLOT_COUNT { return None; }
+    Some(addr_of!(ACTIVE_CONTEXT_SLOTS).cast::<u64>().add(slot) as u64)
+}
+/// Bounds-checked read of the owning CPU's live context token. Returns None
+/// when the APIC ID is out of range (treat as no live execution, never panic).
+pub(crate) unsafe fn read_active_context_slot(apic_id: u8) -> Option<u64> {
+    let slot = apic_id as usize;
+    if slot >= ACTIVE_CONTEXT_SLOT_COUNT { return None; }
+    Some(read_volatile(addr_of!(ACTIVE_CONTEXT_SLOTS).cast::<u64>().add(slot)))
+}
+/// Bounds-checked write of the owning CPU's live context token. Returns None
+/// when the APIC ID is out of range; the slot is left unchanged.
+pub(crate) unsafe fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
+    let slot = apic_id as usize;
+    if slot >= ACTIVE_CONTEXT_SLOT_COUNT { return None; }
+    write_volatile(addr_of_mut!(ACTIVE_CONTEXT_SLOTS).cast::<u64>().add(slot), value);
+    Some(())
+}
 static mut DOUBLE_FAULT_STACK: Stack<STACK_BYTES> = Stack([0; STACK_BYTES]);
 static mut IST_TEST_STACK: Stack<STACK_BYTES> = Stack([0; STACK_BYTES]);
 
