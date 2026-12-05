@@ -1,3 +1,9 @@
+# P2.4 C — source candidate, host qualification pending
+
+C source candidate implements two real single-segment ELF fixtures (BSP PID 43, AP PID 44) using the existing TaskTable loader and 12 disjoint private frames. A bounded diagnostic-only returning syscall coordinates AP progress, BSP progress, overlapping AP progress, real BSP #UD and acknowledgement, then AP survivor progress and exact exit acknowledgement. Reap only after both returned; verify frame count and allocator audit. Preserve B and legacy AP jobs, NORMAL/1-vCPU gating. `tests/check_tasktable_pair.py` independently rebuilds both fixtures, checks code/ownership and tests its separate UART gate. Eleven targeted static/model/assembly checks passed in local reconstructed source, changed blob IDs and key dependencies matched exact Git files. Rust compiler/QEMU not available; no C runtime result yet. C requires fresh FAST 2/2, FULL 6/6, B regression and C UART evidence, and independent review. This is a bounded BSP-fault/AP-survivor diagnostic, not general AP fault handling or P2 closure.
+
+---
+
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 

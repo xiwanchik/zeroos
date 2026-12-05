@@ -194,6 +194,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         let Some(probe)=tasks.start_ap_elf(frames) else { serial::line("TASKTABLE_B_FAILED"); crate::halt(); };
         Some(probe)
     } else { None };
+    let mut ap_pair=None;
+    let mut ap_pair_wait=None;
     serial::line("TERMINAL_READY");
     serial::line("ZEROOS_KERNEL_READY");
     console.write(PROMPT);
@@ -206,9 +208,26 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
         if let Some(probe)=ap_elf.as_ref() {
             match tasks.poll_ap_elf(frames,probe) {
-                Ok(true)=>ap_elf=None,
+                Ok(true)=>{ ap_elf=None; ap_pair_wait=Some(unsafe { crate::timer::tsc() }); },
                 Ok(false)=>{ idle.wait(); continue; },
                 Err(())=>{ serial::line("TASKTABLE_B_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(since)=ap_pair_wait {
+            if (unsafe { crate::timer::tsc() }).wrapping_sub(since)>=(unsafe { crate::timer::calibrated_tsc_rate() }).saturating_mul(2) {
+                serial::line("TASKTABLE_C_FAILED"); crate::halt();
+            }
+            match tasks.start_ap_pair(frames) {
+                Ok(Some(probe))=>{ ap_pair=Some(probe); ap_pair_wait=None; },
+                Ok(None)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("TASKTABLE_C_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(probe)=ap_pair.as_mut() {
+            match tasks.poll_ap_pair(frames,probe) {
+                Ok(true)=>ap_pair=None,
+                Ok(false)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("TASKTABLE_C_FAILED"); crate::halt(); },
             }
         }
         let mut incoming = None;

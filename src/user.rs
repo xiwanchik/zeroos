@@ -3,6 +3,9 @@
 use core::{arch::{asm, naked_asm}, ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}};
 use crate::{cpu, memory::EarlyAllocator, paging, serial};
 
+#[path = "tasktable_pair.rs"]
+pub(crate) mod pair;
+
 const PAYLOAD: &[u8] = include_bytes!("user_payload.bin");
 const EXIT_RETURN_OFFSET: u64 = 268;
 const MAGIC: u64 = 0x5a45_4f52_494e_4733;
@@ -52,6 +55,7 @@ unsafe extern "efiapi" fn syscall_dispatch(number: u64, ptr: u64, len: u64) -> u
         }
         // Fall through to the existing ENOSYS accounting for other processes.
     }
+    if number==pair::SYSCALL { if let Some(result)=pair::bsp_step(ptr,len) { return result; } }
     let (result, bucket) = match number {
         39 => (read_volatile(addr_of!(ACTIVE_PID)), 0),
         1 if len == 0 => (0, 2),
@@ -1445,7 +1449,7 @@ impl TaskTable {
         t.process.state=ProcessState::Running;
         self.next_execution=next;
         let job=crate::ap_ring3::ElfJob { key:crate::ap_ring3::ElfKey { apic, pid, generation, root:lease.root },
-            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys };
+            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false };
         serial::line("");
         serial::line("TASKTABLE_B_BEGIN");
         if !crate::smp::post_elf(job) {
@@ -1463,7 +1467,7 @@ impl TaskTable {
         let Some(ack)=crate::ap_ring3::elf_ack()? else { return Ok(false); };
         let lease=probe.lease;
         let key=crate::ap_ring3::ElfKey { apic:lease.apic_id, pid:lease.pid, generation:lease.generation, root:lease.root };
-        if ack.key!=key || ack.status!=lease.pid || ack.progress!=lease.pid || ack.index!=1 || lease.apic_id==self.controller_apic { return Err(()); }
+        if ack.pair || ack.key!=key || ack.status!=lease.pid || ack.progress!=lease.pid || ack.index!=1 || lease.apic_id==self.controller_apic { return Err(()); }
         // One diagnostic task before terminal input. Match the exact retained owner.
         if self.slots.iter().flatten().count()!=1 { return Err(()); }
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==lease.pid).ok_or(())?;

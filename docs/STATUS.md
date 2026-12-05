@@ -3,7 +3,7 @@
 
 **P2.4e accepted; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
 
-Accepted intermediate checkpoints: A1, A2, B. C: work in progress on `chatgpt/p2.4-tasktable-c`; NOT qualified or accepted.
+Accepted intermediate checkpoints: A1, A2, B. C: source candidate on `chatgpt/p2.4-tasktable-c`; Windows qualification and independent review pending.
 
 Reviewed base B: `3d9a03db19e6d22fd6e3a3b9cf3973a8fc8e2e82`; independent review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6205568651.
 
@@ -11,7 +11,7 @@ B executes the existing HELLO ELF from one TaskTable entry on a non-BSP AP, vali
 
 Host qualification: static/build/native/import, FAST 2/2, FULL 6/6; raw B UART evidence on diagnostic 2/4-vCPU profiles, absent in NORMAL and 1-vCPU. EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`. Evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`. B was subsequently accepted by independent review. FCC/Claude retired from active development.
 
-C work in progress: reuse the existing AP ELF mailbox only after exact ACK consumption, AP idle, and a strictly newer generation. New `tests/check_ap_elf_reuse.py` plus six existing AP static/model/assembly checks passed locally using the B evidence sources over the project snapshot; Rust/QEMU not available in that environment. No claim of C VM qualification. Remaining: real two-ELF overlap, contained fault, survivor progress and exact lease/reclaim evidence in 2/4-vCPU diagnostics; NORMAL/1-vCPU and full regression matrix. Do not advance to later P2 work until independently accepted.
+C source candidate implements two real single-segment ELF fixtures (BSP PID 43, AP PID 44) using the existing TaskTable loader and 12 disjoint private frames. A bounded diagnostic-only returning syscall coordinates AP progress, BSP progress, overlapping AP progress, real BSP #UD and acknowledgement, then AP survivor progress and exact exit acknowledgement. Reap only after both returned; verify frame count and allocator audit. Preserve B and legacy AP jobs, NORMAL/1-vCPU gating. `tests/check_tasktable_pair.py` independently rebuilds both fixtures, checks code/ownership and tests its separate UART gate. Eleven targeted static/model/assembly checks passed in local reconstructed source, changed blob IDs and key dependencies matched exact Git files. Rust compiler/QEMU not available; no C runtime result yet. C requires fresh FAST 2/2, FULL 6/6, B regression and C UART evidence, and independent review. This is a bounded BSP-fault/AP-survivor diagnostic, not general AP fault handling or P2 closure.
 
 Historical sections below do not override the current reviewed state.
 

@@ -282,13 +282,13 @@ unsafe fn run_one(index: usize, id: u8, job: &Job, state: &mut Progress, timed: 
 pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub root: u64 }
 #[derive(Clone, Copy)]
 pub(crate) struct ElfJob {
-    pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64,
+    pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64, pub pair: bool,
 }
 #[derive(Clone, Copy)]
-struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64 }
-impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0 } } }
+struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
+impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0, since:0, rate:0 } } }
 #[derive(Clone, Copy)]
-pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19] }
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
 const ELF_RUNNING: usize = 2;
@@ -359,6 +359,9 @@ unsafe extern "efiapi" fn elf_syscall(number:u64, ptr:u64, len:u64) -> u64 {
     if ELF_STATE.load(Ordering::Acquire)!=ELF_RUNNING || job.key.apic!=(__cpuid(1).ebx>>24) as u8
         || paging::current_cr3()!=job.key.root { return (-38i64) as u64; }
     let out=&mut *addr_of_mut!(ELF_OUTPUT);
+    if job.pair && number==crate::user::pair::SYSCALL {
+        return crate::user::pair::ap_step(job,ptr,len,out.since,out.rate);
+    }
     match number {
         39 => { out.pid_calls=out.pid_calls.saturating_add(1); job.key.pid }
         1 if len==0 => 0,
@@ -406,11 +409,15 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let job=core::ptr::addr_of!(ELF_JOB).read()?;
         let actual_id=(__cpuid(1).ebx>>24) as u8;
         let old=paging::current_cr3();
+        let raw=if job.pair { crate::user::pair::AP_ELF } else { crate::elf::HELLO };
         if actual_id!=id || actual_id!=job.key.apic || old==job.key.root || index==0
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
-            || job.entry!=crate::elf::parse(crate::elf::HELLO)?.entry
+            || job.entry!=crate::elf::parse(raw)?.entry
             || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0 { return None; }
-        addr_of_mut!(ELF_OUTPUT).write(ElfOutput::new());
+        let mut output=ElfOutput::new();
+        output.since=crate::timer::tsc(); output.rate=crate::timer::calibrated_tsc_rate();
+        if job.pair && output.rate==0 { return None; }
+        addr_of_mut!(ELF_OUTPUT).write(output);
         let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
         record.write(Exit([0;8]));
         let top=cpu::ap_user_entry_top(index-1);
@@ -430,11 +437,18 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let progress=read_volatile((job.stack_phys+4080) as *const u64);
         if saved==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
-            || rip!=crate::elf::EXIT_RETURN || cs!=0x33 || rsp!=job.stack || ss!=0x2b
-            || handler!=top-40 || flags&0x3202!=2 || status!=job.key.pid || progress!=job.key.pid
-            || output.pid_calls!=1 || output.write_calls!=1 || output.len!=b"Hello from ELF64!\r\n".len()
-            || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
-        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:output.bytes[..output.len].try_into().ok()? })
+            || cs!=0x33 || rsp!=job.stack || ss!=0x2b || handler!=top-40 || flags&0x3202!=2
+            || status!=job.key.pid || progress!=job.key.pid || output.pid_calls!=1 { return None; }
+        let (progress,bytes)=if job.pair {
+            if rip!=crate::user::pair::AP_EXIT || output.write_calls!=0 || output.len!=0
+                || !crate::user::pair::ap_finished(job) { return None; }
+            (read_volatile((job.stack_phys+4064) as *const u64),[0;19])
+        } else {
+            if rip!=crate::elf::EXIT_RETURN || output.write_calls!=1 || output.len!=b"Hello from ELF64!\r\n".len()
+                || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
+            (progress,output.bytes[..output.len].try_into().ok()?)
+        };
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair })
     })();
     let ok=ack.is_some();
     addr_of_mut!(ELF_ACK).write(ack);
