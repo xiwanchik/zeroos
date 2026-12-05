@@ -3,13 +3,15 @@
 
 **P2.4e accepted; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
 
-Accepted intermediate checkpoints: A1, A2. B: direct ChatGPT candidate, host qualification PASS, **independent review pending**. No C authorization yet.
+Accepted intermediate checkpoints: A1, A2, B. C: work in progress on `chatgpt/p2.4-tasktable-c`; NOT qualified or accepted.
 
-Reviewed base: `16bf1037b721095ca213e9e06544298a728ce092`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6203654161.
+Reviewed base B: `3d9a03db19e6d22fd6e3a3b9cf3973a8fc8e2e82`; independent review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6205568651.
 
 B executes the existing HELLO ELF from one TaskTable entry on a non-BSP AP, validates exact lease identity and reclaims only after successful acknowledgement. Diagnostic-only, finite one-shot lane; no general AP scheduler, preemption, migration or fault isolation claimed.
 
-Host qualification: static/build/native/import, FAST 2/2, FULL 6/6; raw B UART evidence on diagnostic 2/4-vCPU profiles, absent in NORMAL and 1-vCPU. EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`. Evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`. These are host results, not independent acceptance. FCC/Claude retired from active development.
+Host qualification: static/build/native/import, FAST 2/2, FULL 6/6; raw B UART evidence on diagnostic 2/4-vCPU profiles, absent in NORMAL and 1-vCPU. EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`. Evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`. B was subsequently accepted by independent review. FCC/Claude retired from active development.
+
+C work in progress: reuse the existing AP ELF mailbox only after exact ACK consumption, AP idle, and a strictly newer generation. New `tests/check_ap_elf_reuse.py` plus six existing AP static/model/assembly checks passed locally using the B evidence sources over the project snapshot; Rust/QEMU not available in that environment. No claim of C VM qualification. Remaining: real two-ELF overlap, contained fault, survivor progress and exact lease/reclaim evidence in 2/4-vCPU diagnostics; NORMAL/1-vCPU and full regression matrix. Do not advance to later P2 work until independently accepted.
 
 Historical sections below do not override the current reviewed state.
 

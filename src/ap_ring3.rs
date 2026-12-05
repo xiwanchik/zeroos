@@ -275,8 +275,8 @@ unsafe fn run_one(index: usize, id: u8, job: &Job, state: &mut Progress, timed: 
     ok
 }
 
-// B: a separate one-shot lane for the existing finite HELLO ELF. The same
-// TaskTable owns its frames; this mailbox only borrows immutable metadata.
+// B/C: a separate bounded lane for a TaskTable-owned finite ELF. The
+// mailbox borrows immutable metadata; only BSP allocates or reclaims.
 // Do not use this lane for arbitrary code, preemption, migration or faults.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub root: u64 }
@@ -298,22 +298,32 @@ const ELF_CONSUMED: usize = 5;
 static ELF_STATE: AtomicUsize = AtomicUsize::new(ELF_IDLE);
 static ELF_TARGET: AtomicUsize = AtomicUsize::new(256);
 // Single BSP publication before READY, exactly one AP reader/writer until DONE.
-// BSP reads ACK only after DONE (Acquire). No reset/reuse on this diagnostic lane.
+// BSP reads ACK only after DONE (Acquire). Reuse requires consumption of the
+// exact previous ACK and a strictly newer lease generation; the SMP caller
+// additionally checks that the owner AP has returned to idle before publication.
 static mut ELF_JOB: Option<ElfJob> = None;
 static mut ELF_OUTPUT: ElfOutput = ElfOutput::new();
 static mut ELF_ACK: Option<ElfAck> = None;
 
 pub(crate) fn elf_busy() -> bool {
-    matches!(ELF_STATE.load(Ordering::Acquire), ELF_READY | ELF_RUNNING | ELF_DONE | ELF_FAILED)
+    !matches!(ELF_STATE.load(Ordering::Acquire), ELF_IDLE | ELF_CONSUMED)
 }
 pub(crate) fn elf_pending(id: u8) -> bool {
     ELF_STATE.load(Ordering::Acquire)==ELF_READY && ELF_TARGET.load(Ordering::Relaxed)==id as usize
 }
 // Caller is the sole BSP controller and has already claimed the real Task.
 pub(crate) unsafe fn publish_elf_job(job: ElfJob) -> bool {
-    if ELF_STATE.load(Ordering::Acquire)!=ELF_IDLE || job.key.generation==0 || job.key.pid==0
+    let state=ELF_STATE.load(Ordering::Acquire);
+    if !matches!(state, ELF_IDLE | ELF_CONSUMED) || job.key.generation==0 || job.key.pid==0
         || job.key.root==0 || job.key.root==paging::current_cr3()
         || job.key.apic==(__cpuid(1).ebx>>24) as u8 { return false; }
+    if state==ELF_CONSUMED {
+        let Some(previous)=core::ptr::addr_of!(ELF_JOB).read() else { return false; };
+        if job.key.generation<=previous.key.generation { return false; }
+    }
+    // The old AP completed before DONE and BSP consumed its exact ACK.
+    // No old reader remains; reset the completion before publishing READY.
+    addr_of_mut!(ELF_ACK).write(None);
     addr_of_mut!(ELF_JOB).write(Some(job));
     ELF_TARGET.store(job.key.apic as usize,Ordering::Relaxed);
     ELF_STATE.store(ELF_READY,Ordering::Release);
