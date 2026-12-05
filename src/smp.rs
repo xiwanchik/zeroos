@@ -453,6 +453,13 @@ fn runtime_worker(slot: &Slot, id: u8, mut wake_seen: u64, rate: u64) -> ! {
         unsafe { asm!("sti", options(nostack)); }
         let wakes = WAKE_HITS[id as usize].load(Ordering::Acquire);
         let cmd = slot.command.load(Ordering::Acquire);
+        if runtime_tlb_pending(id) {
+            if wakes != wake_seen + 1 || seq != RUNTIME_TAG || cmd != STOP
+                || slot.completed.load(Ordering::Acquire) != STOP
+                || !run_runtime_tlb(id) { park(); }
+            wake_seen = wakes;
+            continue;
+        }
         if crate::ap_ring3::elf_pending(id) {
             if wakes!=wake_seen+1 || seq!=RUNTIME_TAG || cmd!=STOP || slot.completed.load(Ordering::Acquire)!=STOP { park(); }
             let index=unsafe { (slot as *const Slot).offset_from(SLOTS.as_ptr()) as usize }+1;
@@ -983,4 +990,182 @@ pub(crate) fn post_elf(job:crate::ap_ring3::ElfJob) -> bool {
     fence(Ordering::SeqCst);
     if !unsafe { ipi(timer::MMIO_BASE,rate,job.key.apic,WAKE_VECTOR as u32) } { crate::halt(); }
     true
+}
+
+// One diagnostic runtime transaction, after the accepted ELF migration and
+// before other terminal work. The old/new frames are allocator-owned RAM,
+// not the permanently reserved boot shootdown frames. Only BSP and one AP
+// touch this supervisor alias. Other runtime jobs remain excluded by the
+// sole BSP terminal controller. This is not a general all-address-space
+// shootdown or an interrupt-time CPL3 invalidation handler.
+static TLB_REQUEST: AtomicU64 = AtomicU64::new(0);
+static TLB_ACK: AtomicU64 = AtomicU64::new(0);
+static TLB_TARGET: AtomicU64 = AtomicU64::new(256);
+static TLB_ROOT: AtomicU64 = AtomicU64::new(0);
+static TLB_VALUE: AtomicU64 = AtomicU64::new(0);
+const TLB_OLD_VALUE: u64 = 41;
+const TLB_NEW_VALUE: u64 = 73;
+
+fn runtime_tlb_pending(id: u8) -> bool {
+    let request = TLB_REQUEST.load(Ordering::Acquire);
+    request != TLB_ACK.load(Ordering::Acquire)
+        && TLB_TARGET.load(Ordering::Relaxed) == id as u64
+}
+
+// AP runtime mailbox handler, on the shared kernel root. The BSP never
+// accesses AP-local state. Request generation 1 primes a translation; 2
+// invalidates before reading the replacement; 3 invalidates the removal.
+// No read of an unmapped address and no AP allocator/serial access.
+fn run_runtime_tlb(id: u8) -> bool {
+    let request = TLB_REQUEST.load(Ordering::Acquire);
+    let previous = TLB_ACK.load(Ordering::Acquire);
+    if previous.checked_add(1) != Some(request) || TLB_TARGET.load(Ordering::Relaxed) != id as u64
+        || unsafe { paging::current_cr3() } != TLB_ROOT.load(Ordering::Relaxed) { return false; }
+    let Some(va) = paging::runtime_tlb_alias() else { return false; };
+    let value = match request {
+        1 => unsafe { read_volatile(va as *const u64) },
+        2 => unsafe { paging::invalidate_local(va); read_volatile(va as *const u64) },
+        3 => { unsafe { paging::invalidate_local(va); } 0 },
+        _ => return false,
+    };
+    TLB_VALUE.store(value, Ordering::Relaxed);
+    TLB_ACK.store(request, Ordering::Release);
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlbPhase { Prime, Hold, Flush, Unmap }
+
+pub(crate) struct RuntimeTlbProbe {
+    target: u8, root: u64, old: u64, new: u64,
+    free: u64, allocated: u64, rate: u64, since: u64, phase: TlbPhase,
+}
+
+impl RuntimeTlbProbe {
+    fn owner_ok(&self) -> bool {
+        (unsafe { paging::current_cr3() == self.root })
+            && (__cpuid(1).ebx >> 24) as u64 == BSP_ID.load(Ordering::Relaxed)
+            && RUNTIME_SEQ.load(Ordering::Acquire) == RUNTIME_TAG
+            && TLB_TARGET.load(Ordering::Relaxed) == self.target as u64
+            && TLB_ROOT.load(Ordering::Relaxed) == self.root
+    }
+
+    fn event(&self, name: &str, generation: u64, value: u64) {
+        serial::write("ZEROOS_P2_TLB "); serial::write(name);
+        for (label, n) in [(" APIC=", self.target as u64), (" GEN=", generation),
+            (" ROOT=", self.root), (" VALUE=", value)] {
+            serial::write(label); serial::number(n);
+        }
+        serial::line("");
+    }
+
+    fn publish(&self, generation: u64) -> bool {
+        if TLB_ACK.load(Ordering::Acquire).checked_add(1) != Some(generation)
+            || TLB_REQUEST.load(Ordering::Acquire).checked_add(1) != Some(generation)
+            || elf_target() != Some(self.target) { return false; }
+        TLB_REQUEST.store(generation, Ordering::Release);
+        true
+    }
+
+    fn wake(&self) -> bool {
+        if elf_target() != Some(self.target) { return false; }
+        fence(Ordering::SeqCst);
+        unsafe { ipi(timer::MMIO_BASE, self.rate, self.target, WAKE_VECTOR as u32) }
+    }
+
+    fn retained(&self, frames: &crate::allocator::Frames) -> bool {
+        self.free.checked_sub(2) == Some(frames.remaining())
+            && self.allocated.checked_add(2) == frames.audit_allocated()
+            && unsafe { read_volatile(self.old as *const u64) == TLB_OLD_VALUE
+                && read_volatile(self.new as *const u64) == TLB_NEW_VALUE }
+    }
+
+    fn arm(&mut self, phase: TlbPhase) {
+        self.phase = phase;
+        self.since = unsafe { timer::tsc() };
+    }
+
+    pub(crate) fn start(frames: &mut crate::allocator::Frames) -> Result<Option<Self>, ()> {
+        let Some(target) = elf_target() else { return Ok(None); };
+        let root = SHARED.root.load(Ordering::Acquire);
+        let rate = unsafe { timer::calibrated_tsc_rate() };
+        if rate == 0 || unsafe { paging::current_cr3() } != root
+            || (__cpuid(1).ebx >> 24) as u64 != BSP_ID.load(Ordering::Relaxed)
+            || TLB_REQUEST.load(Ordering::Acquire) != 0 || TLB_ACK.load(Ordering::Acquire) != 0
+            || TLB_TARGET.load(Ordering::Relaxed) != 256 { return Err(()); }
+        let free = frames.remaining();
+        let allocated = frames.audit_allocated().ok_or(())?;
+        let old = frames.allocate().ok_or(())?;
+        let new = frames.allocate().ok_or(())?;
+        if old == new { return Err(()); }
+        // Allocation failures or any uncertain mapping/ACK fail closed in
+        // the terminal; no release on an error path, even after unmapping.
+        unsafe {
+            if !paging::replace_runtime_tlb_alias(None, Some(old)) { return Err(()); }
+            write_volatile(old as *mut u64, TLB_OLD_VALUE);
+            if !paging::identity_writable(new) { return Err(()); }
+            write_volatile(new as *mut u64, TLB_NEW_VALUE);
+        }
+        TLB_ROOT.store(root, Ordering::Relaxed);
+        TLB_TARGET.store(target as u64, Ordering::Relaxed);
+        let probe = Self { target, root, old, new, free, allocated, rate,
+            since: unsafe { timer::tsc() }, phase: TlbPhase::Prime };
+        if !probe.retained(frames) || !probe.publish(1) || !probe.wake() { return Err(()); }
+        Ok(Some(probe))
+    }
+
+    pub(crate) fn poll(&mut self, frames: &mut crate::allocator::Frames) -> Result<bool, ()> {
+        let elapsed = (unsafe { timer::tsc() }).wrapping_sub(self.since);
+        if !self.owner_ok() || elapsed >= self.rate.saturating_mul(2) { return Err(()); }
+        let ack = TLB_ACK.load(Ordering::Acquire);
+        let va = paging::runtime_tlb_alias().ok_or(())?;
+        match self.phase {
+            TlbPhase::Prime => {
+                if ack == 0 { return Ok(false); }
+                if ack != 1 || TLB_VALUE.load(Ordering::Relaxed) != TLB_OLD_VALUE { return Err(()); }
+                if elf_target() != Some(self.target) { return Ok(false); }
+                if !self.retained(frames) || unsafe { read_volatile(va as *const u64) } != TLB_OLD_VALUE { return Err(()); }
+                self.event("PRIME", 1, TLB_OLD_VALUE);
+                if !unsafe { paging::replace_runtime_tlb_alias(Some(self.old), Some(self.new)) }
+                    || unsafe { read_volatile(va as *const u64) } != TLB_NEW_VALUE
+                    || !self.publish(2) { return Err(()); }
+                self.event("REMAP", 2, TLB_NEW_VALUE);
+                // Deliberately delay this doorbell. The previous real ACK is
+                // stale for request 2. A bounded deadline expires without a
+                // matching ACK; both frames must remain allocated. Then
+                // deliver the SAME request, not a new generation.
+                self.arm(TlbPhase::Hold);
+            }
+            TlbPhase::Hold => {
+                if ack != 1 || TLB_REQUEST.load(Ordering::Acquire) != 2 { return Err(()); }
+                if elapsed < (self.rate / 1000).max(1) { return Ok(false); }
+                if !self.retained(frames) { return Err(()); }
+                self.event("TIMEOUT_HELD", 2, 2);
+                if !self.wake() { return Err(()); }
+                self.arm(TlbPhase::Flush);
+            }
+            TlbPhase::Flush => {
+                if ack == 1 { return Ok(false); }
+                if ack != 2 || TLB_VALUE.load(Ordering::Relaxed) != TLB_NEW_VALUE { return Err(()); }
+                if elf_target() != Some(self.target) { return Ok(false); }
+                if !self.retained(frames) || unsafe { read_volatile(va as *const u64) } != TLB_NEW_VALUE { return Err(()); }
+                self.event("FLUSH_ACK", 2, TLB_NEW_VALUE);
+                if !unsafe { paging::replace_runtime_tlb_alias(Some(self.new), None) }
+                    || !self.publish(3) || !self.wake() { return Err(()); }
+                self.arm(TlbPhase::Unmap);
+            }
+            TlbPhase::Unmap => {
+                if ack == 2 { return Ok(false); }
+                if ack != 3 || TLB_VALUE.load(Ordering::Relaxed) != 0 || !self.retained(frames) { return Err(()); }
+                self.event("UNMAP_ACK", 3, 0);
+                // Neither CPU has a live reference through this alias now.
+                // Keep both frames through the final exact ACK, then audit.
+                if !unsafe { frames.release(self.old) && frames.release(self.new) }
+                    || frames.remaining() != self.free || frames.audit_allocated() != Some(self.allocated) { return Err(()); }
+                self.event("RECLAIM", 3, 2);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }

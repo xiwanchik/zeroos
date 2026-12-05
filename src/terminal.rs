@@ -198,6 +198,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut ap_pair_wait=None;
     let mut ap_migration=None;
     let mut ap_migration_wait=None;
+    let mut ap_tlb=None;
+    let mut ap_tlb_wait=None;
     serial::line("TERMINAL_READY");
     serial::line("ZEROOS_KERNEL_READY");
     console.write(PROMPT);
@@ -244,9 +246,26 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         }
         if let Some(probe)=ap_migration.as_ref() {
             match tasks.poll_migration(frames,probe) {
-                Ok(true)=>ap_migration=None,
+                Ok(true)=>{ ap_migration=None; ap_tlb_wait=Some(unsafe { crate::timer::tsc() }); },
                 Ok(false)=>{ idle.wait(); continue; },
                 Err(())=>{ serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(since)=ap_tlb_wait {
+            if (unsafe { crate::timer::tsc() }).wrapping_sub(since)>=(unsafe { crate::timer::calibrated_tsc_rate() }).saturating_mul(2) {
+                serial::line("RUNTIME_TLB_FAILED"); crate::halt();
+            }
+            match crate::smp::RuntimeTlbProbe::start(frames) {
+                Ok(Some(probe))=>{ ap_tlb=Some(probe); ap_tlb_wait=None; },
+                Ok(None)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("RUNTIME_TLB_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(probe)=ap_tlb.as_mut() {
+            match probe.poll(frames) {
+                Ok(true)=>ap_tlb=None,
+                Ok(false)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("RUNTIME_TLB_FAILED"); crate::halt(); },
             }
         }
         let mut incoming = None;

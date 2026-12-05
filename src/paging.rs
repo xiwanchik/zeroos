@@ -478,3 +478,40 @@ pub unsafe fn with_virtio_mmio(common: u64, notify: u64, f: impl FnOnce(&MmioPag
     if common == notify { return false; }
     with_mmio_page_mode(common, true, 3, |c| with_mmio_page_mode(notify, true, 4, |n| f(c,n)))
 }
+
+// Dedicated supervisor-only runtime RAM alias, disjoint from boot test
+// aliases (0/1), ECAM (2), and device windows (3/4). One BSP controller;
+// only its explicitly selected AP may access the alias. Caller owns the
+// physical frames and must not reclaim them until exact remote ACKs.
+const RUNTIME_TLB_SLOT: usize = 5;
+pub(crate) fn runtime_tlb_alias() -> Option<u64> {
+    let (base, _) = shared_test_page()?;
+    base.checked_add(RUNTIME_TLB_SLOT as u64 * 4096)
+}
+
+pub(crate) unsafe fn replace_runtime_tlb_alias(old: Option<u64>, new: Option<u64>) -> bool {
+    let Some(va) = runtime_tlb_alias() else { return false; };
+    let Some(pt) = REMAP_PTE.load(Ordering::Relaxed).checked_sub(8) else { return false; };
+    let root = current_cr3() & ADDR;
+    if pt == 0 || paging_policy() & (1 << 11) == 0 { return false; }
+    match old {
+        Some(p) if translate(root, va) == Some((p, true, 0)) => {},
+        None if get(pt, RUNTIME_TLB_SLOT) == 0 && translate(root, va).is_none() => {},
+        _ => return false,
+    }
+    let entry = match new {
+        Some(p) if p != 0 && p & !ADDR == 0
+            && translate(root, p) == Some((p, true, 0))
+            && translate(root, p + 4095) == Some((p + 4095, true, 0)) => p | PRESENT | WRITE | NX,
+        None => 0,
+        _ => return false,
+    };
+    // Aligned PTE store. AP is quiescent for this alias; publication of
+    // the next request and remote invalidation are the controller's job.
+    put(pt, RUNTIME_TLB_SLOT, entry);
+    flush(va);
+    match new {
+        Some(p) => translate(root, va) == Some((p, true, 0)),
+        None => get(pt, RUNTIME_TLB_SLOT) == 0 && translate(root, va).is_none(),
+    }
+}
