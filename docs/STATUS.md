@@ -1,17 +1,15 @@
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 
+**P2.4e accepted; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
 
+Accepted intermediate checkpoints: A1, A2. B: direct ChatGPT candidate, host qualification PASS, **independent review pending**. No C authorization yet.
 
-**P2.4e accepted by independent review; P2 remains OPEN.** Active task: P2.4 / TaskTable / AP (#2).
+Reviewed base: `16bf1037b721095ca213e9e06544298a728ce092`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6203654161.
 
-Accepted intermediate checkpoints: A1. Current increment: A2 — CPU-local execution state and entry/return context.
+B executes the existing HELLO ELF from one TaskTable entry on a non-BSP AP, validates exact lease identity and reclaims only after successful acknowledgement. Diagnostic-only, finite one-shot lane; no general AP scheduler, preemption, migration or fault isolation claimed.
 
-Reviewed base: `a5da7e1d83633c5734358b7ac7357c8f30a273cc`; review: https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6201994451.
-
-Original P2.4e source: `2c44bc6cff98b1af57160a4a1ee36464874678f0`; review 6199227152; FAST 2/2 and FULL 6/6 accepted. Rust default-layout verified in isolated profile; no actual default installation on host.
-
-Current increment: static/build/native/import, FAST 2/2 and FULL 6/6 PASS; EFI SHA256 `d3c258ea86347a3162b64abdd69acc541ac52ca3c2fec5e55e7de82c7a67af91`. Independent review pending. This is not acceptance of P2 or the entire TaskTable task.
+Host qualification: static/build/native/import, FAST 2/2, FULL 6/6; raw B UART evidence on diagnostic 2/4-vCPU profiles, absent in NORMAL and 1-vCPU. EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`. Evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`. These are host results, not independent acceptance. FCC/Claude retired from active development.
 
 Historical sections below do not override the current reviewed state.
 

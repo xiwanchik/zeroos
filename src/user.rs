@@ -1414,3 +1414,78 @@ pub unsafe fn graphics_demo(frames:&mut crate::allocator::Frames)->Option<crate:
     serial::line("GFX_RING3_EXECUTION_OK");serial::line("GFX_REQUEST_REJECTION_OK");serial::line("GFX_PROCESS_RECLAIM_OK");
     Some(batch)
 }
+
+// B uses the actual TaskTable entry and its existing ownership/reap contract.
+// Diagnostic PID 42 is reserved for the immutable HELLO fixture, whose ABI
+// explicitly checks that PID. The normal terminal's PID sequence is restored.
+pub(crate) struct ApElfProbe { lease: ExecutionLease, since: u64, rate: u64 }
+impl TaskTable {
+    pub(crate) fn start_ap_elf(&mut self, frames:&mut crate::allocator::Frames) -> Option<ApElfProbe> {
+        self.guard();
+        if self.slots.iter().any(Option::is_some) || self.next_pid!=1000 { return None; }
+        let apic=crate::smp::elf_target()?;
+        let rate=unsafe { crate::timer::calibrated_tsc_rate() };
+        if rate==0 { return None; }
+        let generation=self.next_execution;
+        let next=generation.checked_add(1)?;
+        let before=frames.remaining();
+        let saved_pid=self.next_pid;
+        self.next_pid=42;
+        let spawned=self.spawn_elf(frames,crate::elf::HELLO);
+        self.next_pid=saved_pid;
+        let pid=spawned?;
+        if pid!=42 || before.checked_sub(6)!=Some(frames.remaining()) { crate::halt(); }
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        if t.owner.is_some() || !t.elf_task || t.process.state!=ProcessState::Ready
+            || t.process.space.extra.iter().any(|&p|p!=0) || !t.process.space.nx
+            || t.process.space.code!=crate::elf::BASE || generation==0 { crate::halt(); }
+        let lease=ExecutionLease { apic_id:apic, generation, pid, root:t.process.space.root };
+        // BSP owns the lease, but must never read another CPU's live context slot.
+        t.owner=Some(lease);
+        t.process.state=ProcessState::Running;
+        self.next_execution=next;
+        let job=crate::ap_ring3::ElfJob { key:crate::ap_ring3::ElfKey { apic, pid, generation, root:lease.root },
+            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys };
+        serial::line("");
+        serial::line("TASKTABLE_B_BEGIN");
+        if !crate::smp::post_elf(job) {
+            // False is strictly pre-publication. Published IPI failure halts in post_elf.
+            t.owner=None;
+            t.process.state=ProcessState::Cancelled;
+            if self.reap(frames)!=1 || frames.remaining()!=before { crate::halt(); }
+            return None;
+        }
+        Some(ApElfProbe { lease, since:unsafe { crate::timer::tsc() }, rate })
+    }
+    pub(crate) fn poll_ap_elf(&mut self, frames:&mut crate::allocator::Frames, probe:&ApElfProbe) -> Result<bool,()> {
+        self.guard();
+        if (unsafe { crate::timer::tsc() }).wrapping_sub(probe.since)>=probe.rate.saturating_mul(2) { return Err(()); }
+        let Some(ack)=crate::ap_ring3::elf_ack()? else { return Ok(false); };
+        let lease=probe.lease;
+        let key=crate::ap_ring3::ElfKey { apic:lease.apic_id, pid:lease.pid, generation:lease.generation, root:lease.root };
+        if ack.key!=key || ack.status!=lease.pid || ack.progress!=lease.pid || ack.index!=1 || lease.apic_id==self.controller_apic { return Err(()); }
+        // One diagnostic task before terminal input. Match the exact retained owner.
+        if self.slots.iter().flatten().count()!=1 { return Err(()); }
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==lease.pid).ok_or(())?;
+        if t.owner!=Some(lease) || t.process.space.root!=lease.root || t.process.state!=ProcessState::Running
+            || !t.elf_task || !crate::ap_ring3::consume_elf_ack(key) { return Err(()); }
+        t.exit_status=Some(ack.status);
+        t.process.state=ProcessState::Exited;
+        t.owner=None;
+        serial::line("");
+        for byte in ack.output { serial::write_byte(byte); }
+        serial::write("TASKTABLE_B_APIC: "); serial::number(ack.key.apic as u64); serial::line("");
+        serial::write("TASKTABLE_B_BSP_APIC: "); serial::number(self.controller_apic as u64); serial::line("");
+        serial::write("TASKTABLE_B_PID: "); serial::number(ack.key.pid); serial::line("");
+        serial::write("TASKTABLE_B_GENERATION: "); serial::number(ack.key.generation); serial::line("");
+        serial::write("TASKTABLE_B_ROOT: "); serial::number(ack.key.root); serial::line("");
+        serial::write("TASKTABLE_B_PROGRESS: "); serial::number(ack.progress); serial::line("");
+        serial::write("TASKTABLE_B_EXIT: "); serial::number(ack.status); serial::line("");
+        serial::line("TASKTABLE_B_ACK_OK");
+        let before=frames.remaining();
+        if self.reap(frames)!=1 || before.checked_add(6)!=Some(frames.remaining()) { return Err(()); }
+        serial::line("TASKTABLE_B_RECLAIM_OK");
+        serial::line("TASKTABLE_B_END");
+        Ok(true)
+    }
+}

@@ -751,3 +751,10 @@ Rust recovery for source `2c44bc6cff98b1af57160a4a1ee36464874678f0`. Original FA
 Actual host default Rust installation: NOT_AVAILABLE. Actual explicit CARGO_HOME and fallback: PASS. Private profile default-layout test with copied real verified proxies and existing RUSTUP_HOME: PASS. This is supplementary functional evidence, NOT a host default-install PASS. Independent reviewer must decide if this satisfies the configuration criterion; no stage acceptance claimed.
 
 No phase is accepted by Bridge. Next: independent review of the evidence; do not advance to TaskTable without acceptance.
+
+### 2026-12-05 — P2.4 TaskTable B direct candidate (review pending)
+
+- Base `16bf1037b721095ca213e9e06544298a728ce092`, independent A2 review 6203654161. A1/A2 preserved; B not independently accepted.
+- Host evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`; static/build/native/import PASS; FAST 2/2 and FULL 6/6. B markers in diagnostic 2/4-vCPU runs show APIC 1, BSP 0, PID/progress/exit 42, exact ACK and reclaim. NORMAL and 1-vCPU exclude B.
+- Qualified EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`; native ELF SHA256 `073190e13b3d8da6f4d0b3840ed4fb59d6d0bca25338dce51a3d4b259683db30`. Only documentation differs from the qualified code tree.
+- B is a bounded one-shot HELLO execution; C overlap and fault containment and remaining P2 gates are open. No AI executor, no merge or automatic acceptance.

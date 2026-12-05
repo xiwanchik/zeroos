@@ -190,6 +190,10 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     console.line(if ps2 { "Keyboard ready. Type HELP or DESKTOP." } else { "Keyboard unavailable. Use COM1." });
     crate::boot_phase("TERMINAL", profile_start);
     if !crate::smp::runtime_ready() { serial::line("SMP_RUNTIME_READY_FAILED"); crate::halt(); }
+    let mut ap_elf=if diagnostic && crate::smp::has_runtime_ap() {
+        let Some(probe)=tasks.start_ap_elf(frames) else { serial::line("TASKTABLE_B_FAILED"); crate::halt(); };
+        Some(probe)
+    } else { None };
     serial::line("TERMINAL_READY");
     serial::line("ZEROOS_KERNEL_READY");
     console.write(PROMPT);
@@ -200,6 +204,13 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     loop {
         let scheduled = tasks.auto_slice();
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
+        if let Some(probe)=ap_elf.as_ref() {
+            match tasks.poll_ap_elf(frames,probe) {
+                Ok(true)=>ap_elf=None,
+                Ok(false)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("TASKTABLE_B_FAILED"); crate::halt(); },
+            }
+        }
         let mut incoming = None;
         let mut raw_input = false;
         if ps2 {

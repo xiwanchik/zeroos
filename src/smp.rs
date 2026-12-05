@@ -453,6 +453,15 @@ fn runtime_worker(slot: &Slot, id: u8, mut wake_seen: u64, rate: u64) -> ! {
         unsafe { asm!("sti", options(nostack)); }
         let wakes = WAKE_HITS[id as usize].load(Ordering::Acquire);
         let cmd = slot.command.load(Ordering::Acquire);
+        if crate::ap_ring3::elf_pending(id) {
+            if wakes!=wake_seen+1 || seq!=RUNTIME_TAG || cmd!=STOP || slot.completed.load(Ordering::Acquire)!=STOP { park(); }
+            let index=unsafe { (slot as *const Slot).offset_from(SLOTS.as_ptr()) as usize }+1;
+            unsafe { asm!("cli",options(nostack)); }
+            if !unsafe { crate::ap_ring3::run_elf_job(index,id) } { park(); }
+            wake_seen=wakes;
+            unsafe { asm!("sti",options(nostack)); }
+            continue;
+        }
         if wakes != wake_seen + 1 || seq.checked_add(1) != Some(cmd) || cmd == STOP { park(); }
         let start = slot.input.load(Ordering::Relaxed);
         let count = slot.count.load(Ordering::Relaxed);
@@ -525,7 +534,7 @@ impl RuntimeProbe {
         0x5100_0000 + (self.round*MAX_CPUS as u64+i as u64)*DEPTH as u64+j as u64
     }
     pub(crate) fn start(&mut self) -> bool {
-        if self.active() || !self.owner_ok() { return false; }
+        if self.active() || !self.owner_ok() || crate::ap_ring3::elf_busy() { return false; }
         self.cpus=RUNTIME_CPUS.load(Ordering::Acquire) as usize;
         self.rate=unsafe { timer::calibrated_tsc_rate() };
         if self.cpus==0 || self.cpus>MAX_CPUS || self.rate==0 { return false; }
@@ -950,5 +959,28 @@ unsafe fn unified_test(ap_count: usize,rate:u64,base:u64)->bool {
     serial::line("SMP_UNIFIED_IRQ_MIGRATION_SELF_TEST_OK");
     serial::line("SMP_UNIFIED_WEIGHT_SELF_TEST_OK");
     serial::line("SMP_UNIFIED_SELF_TEST_OK");
+    true
+}
+
+// B diagnostic only: select one already-idle non-BSP AP without changing the
+// legacy RuntimeProbe epoch or queue. No second allocator and no new scheduler.
+pub(crate) fn elf_target() -> Option<u8> {
+    if RUNTIME_CPUS.load(Ordering::Acquire)<2 || RUNTIME_SEQ.load(Ordering::Acquire)!=RUNTIME_TAG
+        || crate::ap_ring3::elf_busy() { return None; }
+    let slot=&SLOTS[0];
+    if slot.completed.load(Ordering::Acquire)!=STOP || slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) { return None; }
+    let id=slot.id.load(Ordering::Acquire);
+    (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
+}
+pub(crate) fn has_runtime_ap() -> bool { RUNTIME_CPUS.load(Ordering::Acquire)>1 }
+pub(crate) fn post_elf(job:crate::ap_ring3::ElfJob) -> bool {
+    if elf_target()!=Some(job.key.apic) || unsafe { paging::current_cr3() }!=SHARED.root.load(Ordering::Acquire)
+        || (__cpuid(1).ebx>>24) as u64!=BSP_ID.load(Ordering::Relaxed) { return false; }
+    let rate=unsafe { timer::calibrated_tsc_rate() };
+    if rate==0 { return false; }
+    if !unsafe { crate::ap_ring3::publish_elf_job(job) } { return false; }
+    // Once published, even IPI failure cannot release the task's pages.
+    fence(Ordering::SeqCst);
+    if !unsafe { ipi(timer::MMIO_BASE,rate,job.key.apic,WAKE_VECTOR as u32) } { crate::halt(); }
     true
 }

@@ -274,3 +274,160 @@ unsafe fn run_one(index: usize, id: u8, job: &Job, state: &mut Progress, timed: 
     if ok { state.done=true; if timed { job.slices.store(state.slices,Ordering::Release); } }
     ok
 }
+
+// B: a separate one-shot lane for the existing finite HELLO ELF. The same
+// TaskTable owns its frames; this mailbox only borrows immutable metadata.
+// Do not use this lane for arbitrary code, preemption, migration or faults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub root: u64 }
+#[derive(Clone, Copy)]
+pub(crate) struct ElfJob {
+    pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64,
+}
+#[derive(Clone, Copy)]
+struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64 }
+impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0 } } }
+#[derive(Clone, Copy)]
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19] }
+const ELF_IDLE: usize = 0;
+const ELF_READY: usize = 1;
+const ELF_RUNNING: usize = 2;
+const ELF_DONE: usize = 3;
+const ELF_FAILED: usize = 4;
+const ELF_CONSUMED: usize = 5;
+static ELF_STATE: AtomicUsize = AtomicUsize::new(ELF_IDLE);
+static ELF_TARGET: AtomicUsize = AtomicUsize::new(256);
+// Single BSP publication before READY, exactly one AP reader/writer until DONE.
+// BSP reads ACK only after DONE (Acquire). No reset/reuse on this diagnostic lane.
+static mut ELF_JOB: Option<ElfJob> = None;
+static mut ELF_OUTPUT: ElfOutput = ElfOutput::new();
+static mut ELF_ACK: Option<ElfAck> = None;
+
+pub(crate) fn elf_busy() -> bool {
+    matches!(ELF_STATE.load(Ordering::Acquire), ELF_READY | ELF_RUNNING | ELF_DONE | ELF_FAILED)
+}
+pub(crate) fn elf_pending(id: u8) -> bool {
+    ELF_STATE.load(Ordering::Acquire)==ELF_READY && ELF_TARGET.load(Ordering::Relaxed)==id as usize
+}
+// Caller is the sole BSP controller and has already claimed the real Task.
+pub(crate) unsafe fn publish_elf_job(job: ElfJob) -> bool {
+    if ELF_STATE.load(Ordering::Acquire)!=ELF_IDLE || job.key.generation==0 || job.key.pid==0
+        || job.key.root==0 || job.key.root==paging::current_cr3()
+        || job.key.apic==(__cpuid(1).ebx>>24) as u8 { return false; }
+    addr_of_mut!(ELF_JOB).write(Some(job));
+    ELF_TARGET.store(job.key.apic as usize,Ordering::Relaxed);
+    ELF_STATE.store(ELF_READY,Ordering::Release);
+    true
+}
+// Return None while in flight; never manufacture an acknowledgement on failure.
+pub(crate) fn elf_ack() -> Result<Option<ElfAck>,()> {
+    match ELF_STATE.load(Ordering::Acquire) {
+        ELF_READY | ELF_RUNNING => Ok(None),
+        ELF_DONE => unsafe { Ok(core::ptr::addr_of!(ELF_ACK).read()) },
+        _ => Err(()),
+    }
+}
+// BSP consumes only the exact completion, after matching Task.owner.
+pub(crate) fn consume_elf_ack(key: ElfKey) -> bool {
+    if ELF_STATE.load(Ordering::Acquire)!=ELF_DONE { return false; }
+    let Some(ack)=(unsafe { core::ptr::addr_of!(ELF_ACK).read() }) else { return false; };
+    if ack.key!=key { return false; }
+    ELF_STATE.store(ELF_CONSUMED,Ordering::Release);
+    true
+}
+
+// AP-only returning syscall path. All arguments remain untrusted. Only the
+// fixture's RX page and private stack are mapped for this one-segment image.
+fn elf_read_phys(job: ElfJob, ptr: u64) -> Option<u64> {
+    let delta=ptr.checked_sub(crate::elf::BASE)?;
+    let p=match delta/4096 { 0=>job.code_phys, 2=>job.stack_phys, _=>return None };
+    if p==0 { return None; }
+    p.checked_add(delta%4096)
+}
+unsafe extern "efiapi" fn elf_syscall(number:u64, ptr:u64, len:u64) -> u64 {
+    let Some(job)=core::ptr::addr_of!(ELF_JOB).read() else { return (-38i64) as u64; };
+    if ELF_STATE.load(Ordering::Acquire)!=ELF_RUNNING || job.key.apic!=(__cpuid(1).ebx>>24) as u8
+        || paging::current_cr3()!=job.key.root { return (-38i64) as u64; }
+    let out=&mut *addr_of_mut!(ELF_OUTPUT);
+    match number {
+        39 => { out.pid_calls=out.pid_calls.saturating_add(1); job.key.pid }
+        1 if len==0 => 0,
+        1 if len>128 => (-22i64) as u64,
+        1 => {
+            let Some(end)=ptr.checked_add(len) else { return (-14i64) as u64; };
+            if !(ptr..end).all(|p|elf_read_phys(job,p).is_some()) { return (-14i64) as u64; }
+            let Some(next)=out.len.checked_add(len as usize).filter(|&n|n<=out.bytes.len()) else { return (-22i64) as u64; };
+            for i in 0..len {
+                let Some(p)=elf_read_phys(job,ptr+i) else { return (-14i64) as u64; };
+                out.bytes[out.len+i as usize]=read_volatile(p as *const u8);
+            }
+            out.len=next;
+            out.write_calls=out.write_calls.saturating_add(1);
+            len
+        }
+        _ => (-38i64) as u64,
+    }
+}
+
+// Hardware frame is 40 bytes. 15 GPR pushes align RSP for FXSAVE and the EFI
+// ABI call (32-byte shadow space). Restore all user GPRs except return RAX.
+// Exit(60,RDX) uses the proven AP-local Exit record, not BSP syscall globals.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn elf_gate() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "cmp rax, 60", "jne 1f", "mov rax, rdx", "jmp {exit_gate}",
+        "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 512", "fxsave64 [rsp]", "cld", "sub rsp, 32", "mov rcx, rax", "call {syscall}",
+        "mov [rsp + 656], rax", "add rsp, 32", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
+        "9:", "cli", "8:", "hlt", "jmp 8b",
+        exit_gate=sym exit, syscall=sym elf_syscall,
+    );
+}
+
+// Owner AP only, IF=0. On successful return record actual identity, status,
+// progress and frame evidence AFTER restoring this AP's kernel state.
+pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
+    if !elf_pending(id) || ELF_STATE.compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() { return false; }
+    let ack=(|| -> Option<ElfAck> {
+        let job=core::ptr::addr_of!(ELF_JOB).read()?;
+        let actual_id=(__cpuid(1).ebx>>24) as u8;
+        let old=paging::current_cr3();
+        if actual_id!=id || actual_id!=job.key.apic || old==job.key.root || index==0
+            || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
+            || job.entry!=crate::elf::parse(crate::elf::HELLO)?.entry
+            || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0 { return None; }
+        addr_of_mut!(ELF_OUTPUT).write(ElfOutput::new());
+        let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
+        record.write(Exit([0;8]));
+        let top=cpu::ap_user_entry_top(index-1);
+        let before:u64;
+        asm!("mov {}, rsp",out(reg) before,options(nostack,preserves_flags));
+        cpu::set_ap_user_gate(index-1,Some(elf_gate));
+        paging::switch_test_root(job.key.root);
+        enter(job.entry,job.stack,record,0,2);
+        let actual_root=paging::current_cr3();
+        paging::switch_test_root(old);
+        cpu::set_ap_user_gate(index-1,None);
+        let after:u64;
+        asm!("mov {}, rsp",out(reg) after,options(nostack,preserves_flags));
+        let Exit([saved,status,rip,cs,rsp,ss,handler,flags])=record.read();
+        record.write(Exit([0;8]));
+        let output=core::ptr::addr_of!(ELF_OUTPUT).read();
+        let progress=read_volatile((job.stack_phys+4080) as *const u64);
+        if saved==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
+            || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
+            || rip!=crate::elf::EXIT_RETURN || cs!=0x33 || rsp!=job.stack || ss!=0x2b
+            || handler!=top-40 || flags&0x3202!=2 || status!=job.key.pid || progress!=job.key.pid
+            || output.pid_calls!=1 || output.write_calls!=1 || output.len!=b"Hello from ELF64!\r\n".len()
+            || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:output.bytes[..output.len].try_into().ok()? })
+    })();
+    let ok=ack.is_some();
+    addr_of_mut!(ELF_ACK).write(ack);
+    ELF_STATE.store(if ok { ELF_DONE } else { ELF_FAILED },Ordering::Release);
+    ok
+}
