@@ -165,8 +165,29 @@ unsafe extern "efiapi" fn resume(_record:*mut Exit, _saved:u64) {
 // A saved IRQ frame must not remain on the shared per-CPU RSP0 stack:
 // entering a different user job would overwrite it. These two aligned buffers
 // live on the owning AP's supervisor dispatcher stack, not in user memory.
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
-struct SavedFrame([u64; (SLICE_FRAME_BYTES/8) as usize]);
+pub(crate) struct SavedFrame([u64; (SLICE_FRAME_BYTES/8) as usize]);
+impl SavedFrame {
+    // BSP ResumeContext stores GPR/hardware frame first, FXSAVE second.
+    // AP resume consumes the same bytes in IRQ-stack order.
+    pub(crate) fn from_task_context(frame: &[u64;20], fx: &[u8;512]) -> Self {
+        let mut saved=Self([0; (SLICE_FRAME_BYTES/8) as usize]);
+        for (i,word) in fx.chunks_exact(8).enumerate() {
+            saved.0[i]=u64::from_le_bytes(word.try_into().unwrap());
+        }
+        saved.0[64..].copy_from_slice(frame);
+        saved
+    }
+    fn valid_migration(&self, job: &ElfJob) -> bool {
+        let f=&self.0[64..];
+        f[..14].iter().enumerate().all(|(i,&v)| v==job.key.pid+i as u64+1)
+            && f[14]==0 && f[15]==job.entry+crate::user::migration::YIELD_RETURN
+            && f[16]==0x33 && f[17]&0x3243==0x43
+            && f[18]==job.stack-8 && f[19]==0x2b
+            && self.0[20]==job.key.pid && self.0[50]==job.key.pid+1
+    }
+}
 struct Progress { frame: SavedFrame, slices: usize, count: u64, done: bool }
 impl Progress { const fn new() -> Self { Self { frame: SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]), slices:0, count:0, done:false } } }
 const _: () = assert!(core::mem::size_of::<SavedFrame>() == SLICE_FRAME_BYTES as usize);
@@ -277,18 +298,20 @@ unsafe fn run_one(index: usize, id: u8, job: &Job, state: &mut Progress, timed: 
 
 // B/C: a separate bounded lane for a TaskTable-owned finite ELF. The
 // mailbox borrows immutable metadata; only BSP allocates or reclaims.
-// Do not use this lane for arbitrary code, preemption, migration or faults.
+// Also accepts one exact saved context from the bounded migration probe.
+// This is not a general AP scheduler or arbitrary AP fault handling.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub root: u64 }
 #[derive(Clone, Copy)]
 pub(crate) struct ElfJob {
     pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64, pub pair: bool,
+    pub resume: Option<SavedFrame>,
 }
 #[derive(Clone, Copy)]
 struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
 impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0, since:0, rate:0 } } }
 #[derive(Clone, Copy)]
-pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool }
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
 const ELF_RUNNING: usize = 2;
@@ -410,10 +433,15 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let actual_id=(__cpuid(1).ebx>>24) as u8;
         let old=paging::current_cr3();
         let raw=if job.pair { crate::user::pair::AP_ELF } else { crate::elf::HELLO };
+        let migration=job.resume.is_some();
         if actual_id!=id || actual_id!=job.key.apic || old==job.key.root || index==0
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
-            || job.entry!=crate::elf::parse(raw)?.entry
+            || (!migration && job.entry!=crate::elf::parse(raw)?.entry)
             || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0 { return None; }
+        if let Some(saved)=job.resume.as_ref() {
+            if job.pair || job.key.pid!=crate::user::migration::PID || job.entry!=crate::elf::BASE
+                || !saved.valid_migration(&job) { return None; }
+        }
         let mut output=ElfOutput::new();
         output.since=crate::timer::tsc(); output.rate=crate::timer::calibrated_tsc_rate();
         if job.pair && output.rate==0 { return None; }
@@ -425,7 +453,11 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         asm!("mov {}, rsp",out(reg) before,options(nostack,preserves_flags));
         cpu::set_ap_user_gate(index-1,Some(elf_gate));
         paging::switch_test_root(job.key.root);
-        enter(job.entry,job.stack,record,0,2);
+        if let Some(saved)=job.resume.as_ref() {
+            resume(record,saved.0.as_ptr() as u64);
+        } else {
+            enter(job.entry,job.stack,record,0,2);
+        }
         let actual_root=paging::current_cr3();
         paging::switch_test_root(old);
         cpu::set_ap_user_gate(index-1,None);
@@ -438,8 +470,14 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         if saved==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
             || cs!=0x33 || rsp!=job.stack || ss!=0x2b || handler!=top-40 || flags&0x3202!=2
-            || status!=job.key.pid || progress!=job.key.pid || output.pid_calls!=1 { return None; }
-        let (progress,bytes)=if job.pair {
+            || status!=job.key.pid || progress!=job.key.pid || output.pid_calls!=(if migration {0} else {1}) { return None; }
+        let (progress,bytes)=if migration {
+            // The existing resume payload exits with PID only after checking
+            // saved GPRs, flags, both SSE registers, x87 and its private stack.
+            if rip!=job.entry+crate::user::migration::EXIT_RETURN
+                || output.write_calls!=0 || output.len!=0 { return None; }
+            (progress,[0;19])
+        } else if job.pair {
             if rip!=crate::user::pair::AP_EXIT || output.write_calls!=0 || output.len!=0
                 || !crate::user::pair::ap_finished(job) { return None; }
             (read_volatile((job.stack_phys+4064) as *const u64),[0;19])
@@ -448,7 +486,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
                 || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
             (progress,output.bytes[..output.len].try_into().ok()?)
         };
-        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair })
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration })
     })();
     let ok=ack.is_some();
     addr_of_mut!(ELF_ACK).write(ack);

@@ -1,3 +1,9 @@
+# P2-RUNTIME-2 — bounded BSP-to-AP ELF migration candidate, qualification pending
+
+Accepted P2-RUNTIME-1: 94252861775a3098efd5ff52676c4e07f88df046, review 6206707202, FAST 2/2 FULL 6/6. Candidate reuses the existing resume payload and HELLO program header to construct a sectionless ELF in memory, loads through TaskTable, validates real BSP yield/ACK, transfers immutable GPR/FX context to the AP and verifies actual exit and stack progress before exact ACK/reclaim. No page-table edits in this transfer; old root-switch flush and boot shootdown tests retained. No Rust build or QEMU result available in the authoring environment. Fresh Direct qualification and independent review required; P2 stays open.
+
+---
+
 # P2-RUNTIME-1 — single-CPU TaskTable affinity candidate, qualification pending
 
 Accepted C: 00901d64434e97bbf03abb7e568ad670d0365569, review 6206446492, FAST 2/2 FULL 6/6. Candidate changes only TaskTable affinity and actual B/C ownership paths plus status documentation. Static source checks: both constructors pin BSP; auto/manual selection checks affinity; claim and ACK enforce affinity; B and C pin before publication; C wrong-CPU claim is rejected before AP publish; new UART events are after checks and ACK/reclaim. No Rust/QEMU execution in authoring environment. Full original regressions and new gate required. Migration/TLB remain open.

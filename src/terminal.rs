@@ -196,6 +196,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     } else { None };
     let mut ap_pair=None;
     let mut ap_pair_wait=None;
+    let mut ap_migration=None;
+    let mut ap_migration_wait=None;
     serial::line("TERMINAL_READY");
     serial::line("ZEROOS_KERNEL_READY");
     console.write(PROMPT);
@@ -225,9 +227,26 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         }
         if let Some(probe)=ap_pair.as_mut() {
             match tasks.poll_ap_pair(frames,probe) {
-                Ok(true)=>ap_pair=None,
+                Ok(true)=>{ ap_pair=None; ap_migration_wait=Some(unsafe { crate::timer::tsc() }); },
                 Ok(false)=>{ idle.wait(); continue; },
                 Err(())=>{ serial::line("TASKTABLE_C_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(since)=ap_migration_wait {
+            if (unsafe { crate::timer::tsc() }).wrapping_sub(since)>=(unsafe { crate::timer::calibrated_tsc_rate() }).saturating_mul(2) {
+                serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt();
+            }
+            match tasks.start_migration(frames) {
+                Ok(Some(probe))=>{ ap_migration=Some(probe); ap_migration_wait=None; },
+                Ok(None)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt(); },
+            }
+        }
+        if let Some(probe)=ap_migration.as_ref() {
+            match tasks.poll_migration(frames,probe) {
+                Ok(true)=>ap_migration=None,
+                Ok(false)=>{ idle.wait(); continue; },
+                Err(())=>{ serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt(); },
             }
         }
         let mut incoming = None;

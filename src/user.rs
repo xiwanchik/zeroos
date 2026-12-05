@@ -5,6 +5,8 @@ use crate::{cpu, memory::EarlyAllocator, paging, serial};
 
 #[path = "tasktable_pair.rs"]
 pub(crate) mod pair;
+#[path = "tasktable_migration.rs"]
+pub(crate) mod migration;
 
 const PAYLOAD: &[u8] = include_bytes!("user_payload.bin");
 const EXIT_RETURN_OFFSET: u64 = 268;
@@ -1462,7 +1464,7 @@ impl TaskTable {
         t.process.state=ProcessState::Running;
         self.next_execution=next;
         let job=crate::ap_ring3::ElfJob { key:crate::ap_ring3::ElfKey { apic, pid, generation, root:lease.root },
-            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false };
+            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false, resume:None };
         serial::line("");
         serial::line("TASKTABLE_B_BEGIN");
         if !crate::smp::post_elf(job) {
@@ -1480,7 +1482,7 @@ impl TaskTable {
         let Some(ack)=crate::ap_ring3::elf_ack()? else { return Ok(false); };
         let lease=probe.lease;
         let key=crate::ap_ring3::ElfKey { apic:lease.apic_id, pid:lease.pid, generation:lease.generation, root:lease.root };
-        if ack.pair || ack.key!=key || ack.status!=lease.pid || ack.progress!=lease.pid || ack.index!=1 || lease.apic_id==self.controller_apic { return Err(()); }
+        if ack.pair || ack.key!=key || ack.resumed || ack.status!=lease.pid || ack.progress!=lease.pid || ack.index!=1 || lease.apic_id==self.controller_apic { return Err(()); }
         // One diagnostic task before terminal input. Match the exact retained owner.
         if self.slots.iter().flatten().count()!=1 { return Err(()); }
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==lease.pid).ok_or(())?;

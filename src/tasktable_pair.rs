@@ -125,7 +125,7 @@ impl TaskTable {
         let spec=Spec { ap:key(ap_lease), bsp:ElfKey { apic:self.controller_apic,pid:BSP_PID,generation:bsp_generation,root:bsp.process.space.root },
             ap_stack:ap.process.space.stack_phys,bsp_stack:bsp.process.space.stack_phys,since:unsafe { crate::timer::tsc() },rate };
         let job=ElfJob { key:spec.ap,entry:ap.process.entry,stack:ap.process.space.stack_top,
-            code_phys:ap.process.space.code_phys,stack_phys:spec.ap_stack,pair:true };
+            code_phys:ap.process.space.code_phys,stack_phys:spec.ap_stack,pair:true, resume:None };
         // The BSP task is explicitly dispatched only after the AP's first CPL3
         // progress. No automatic slice may run it before the handshake.
         let bsp=self.slots[bi].as_mut().ok_or(())?;
@@ -178,7 +178,7 @@ impl TaskTable {
         }
         let Some(ack)=crate::ap_ring3::elf_ack()? else { return Ok(false); };
         let ap=self.slots.iter_mut().flatten().find(|t|t.process.pid==spec.ap.pid).ok_or(())?;
-        if !ack.pair || ack.key!=spec.ap || ack.status!=spec.ap.pid || ack.progress!=spec.ap.pid+2 || ack.index!=1
+        if !ack.pair || ack.key!=spec.ap || ack.resumed || ack.status!=spec.ap.pid || ack.progress!=spec.ap.pid+2 || ack.index!=1
             || ap.owner!=Some(probe.ap_lease) || !ap.permits_cpu(ack.key.apic) || ap.process.state!=ProcessState::Running || ap.process.space.root!=spec.ap.root
             || PHASE.load(Ordering::Acquire)!=4 || !crate::ap_ring3::consume_elf_ack(spec.ap) { return Err(()); }
         // DONE is after restored AP root/gate/stack, with no remaining reader.
