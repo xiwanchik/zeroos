@@ -52,6 +52,8 @@ with tempfile.TemporaryDirectory() as tmp:
         ap_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=(\d+) PID=(101[23]) MODE=([12])\r?$',result)
         if len(ap_rows)!=2 or {row[1] for row in ap_rows}!={'1012','1013'} or len({row[0] for row in ap_rows})!=1 or any(row[0]=='0' or row[2]!='2' for row in ap_rows):
             raise RuntimeError('missing fair AP ELF timer progress')
+        if 'ZEROOS_P2_AP_REBALANCE ' in result:
+            raise RuntimeError('unexpected migration with only one AP')
         if 'ZEROOS_P2_AP_PARALLEL_OK' in result:
             raise RuntimeError('unexpected multi-AP overlap on 2 CPUs')
         for marker in ('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP PREEMPT: 1013','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012','TASK AP RECLAIM_OK PID=1013'):

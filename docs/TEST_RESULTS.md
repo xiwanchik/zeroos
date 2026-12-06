@@ -1,3 +1,9 @@
+# P2-RUNTIME-7b-2 — acknowledged idle-lane rebalance
+
+7b-1 accepted (e79c305), ZeroOS-logs-20261206-185827.zip: FULL 6/6, build 15.36 s, smoke 298.54 s, 10 productive worker rows and 14 reclaim markers, parallel AP scope overlap in both 4-vCPU profiles, six unchanged NVMe hashes. Candidate moves only acknowledged unleased Ready tasks to empty AP lanes with matching state format. New QMP test deliberately overloads one lane then vacates another; requires productive execution of the same task/root on destination with newer lease. Rust/QEMU pending.
+
+---
+
 # P2-RUNTIME-7b-1 — per-AP ELF lanes and least-loaded admission
 
 7a-fix2 accepted (505e133), ZeroOS-logs-20261206-184031(1).zip: FULL 6/6, build 15.62 s, smoke 286.31 s, four SMP ELF exit/preempt/cancel/reclaim sequences, two single CPU rejection passes, six unchanged NVMe hashes. Candidate per-AP immutable job/ACK/output, BSP least-loaded AP assignment, per-lane round-robin, and multi-worker QMP evidence. New Rust/QEMU qualification pending. No master roadmap changes.

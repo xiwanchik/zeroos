@@ -636,7 +636,8 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
-    owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool }
+    owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
+    last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease> }
 impl Task {
     // The controller owns affinity. A ready, unleased task may be pinned;
     // neither a running task nor a completed task can be reassigned.
@@ -742,7 +743,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None });
         self.next_pid = next;
         Some(pid)
     }
@@ -786,7 +787,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None });
         self.next_pid = next;
         Some(pid)
     }
@@ -1894,8 +1895,8 @@ impl TaskTable {
 }
 
 
-// P2-RUNTIME-7b-1: least-loaded AP admission and independent per-AP
-// round-robin leases. BSP retains all task/page ownership.
+// P2-RUNTIME-7b-2: least-loaded AP admission, independent round-robin
+// leases and idle-lane stealing of acknowledged contexts. BSP owns pages.
 impl TaskTable {
     pub(crate) fn ap_runtime_busy(&self)->bool {
         self.ap_flight.iter().any(Option::is_some) || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
@@ -1922,6 +1923,41 @@ impl TaskTable {
     pub(crate) fn request_ap_cancel(&mut self,pid:u64)->bool {
         self.guard();
         if let Some(f)=self.ap_flight.iter_mut().flatten().find(|f|f.lease.pid==pid) {f.cancel=true;true} else {false}
+    }
+    // Only steal from a lane with at least two live tasks into an empty,
+    // acknowledged lane. Never read or move an AP-owned context. The source
+    // has already restored its kernel root and consumed the exact ACK.
+    fn rebalance_ap_runtime(&mut self)->Result<bool,()> {
+        let mut loads=[0usize;crate::smp::MAX_CPUS];
+        for t in self.slots.iter().flatten().filter(|t|t.ap_runtime && !finished(t.process.state)) {
+            let i=crate::smp::runtime_ap_index(t.affinity_apic).ok_or(())?;
+            loads[i]+=1;
+        }
+        let mut worked=false;
+        for dst in 1..crate::smp::MAX_CPUS {
+            if loads[dst]!=0 || self.ap_flight[dst].is_some() {continue;}
+            let Some(target)=crate::smp::runtime_elf_target(dst) else {continue;};
+            let mode=crate::runtime_context::xstate_mode(dst);
+            let candidate=self.slots.iter().enumerate().filter_map(|(slot,t)| {
+                let t=t.as_ref()?;
+                if !t.ap_runtime || t.owner.is_some() || t.process.state!=ProcessState::Ready || t.ap_move.is_some() {return None;}
+                let old=t.last_ap_ack?;
+                let src=crate::smp::runtime_ap_index(t.affinity_apic)?;
+                let c=t.context.as_ref()?;
+                if loads[src]<2 || src==dst || old.apic_id!=t.affinity_apic || old.pid!=t.process.pid
+                    || old.root!=t.process.space.root || !c.timed || !c.valid(&t.process)
+                    || mode!=(if c.use_xsave {2} else {1}) {return None;}
+                Some((slot,src,old))
+            }).min_by_key(|(_,src,old)|(core::cmp::Reverse(loads[*src]),old.pid));
+            let Some((slot,src,old))=candidate else {continue;};
+            let t=self.slots[slot].as_mut().ok_or(())?;
+            if !t.pin_to(target) {return Err(());}
+            t.ap_move=Some(old);
+            loads[src]-=1;
+            loads[dst]+=1;
+            worked=true;
+        }
+        Ok(worked)
     }
     pub(crate) fn service_ap_runtime(&mut self)->Result<bool,()> {
         self.guard();
@@ -1952,6 +1988,7 @@ impl TaskTable {
             if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}
             self.ap_flight[index]=None;
             t.owner=None;
+            t.last_ap_ack=Some(f.lease);
             for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
             t.process.state=match reply.reason {
                 1|2 if f.cancel=>ProcessState::Cancelled,
@@ -1961,7 +1998,19 @@ impl TaskTable {
                 _=>return Err(()),
             };
             let pid=key.pid;
+            if finished(t.process.state) {t.ap_move=None;}
             if t.process.state==ProcessState::Ready && reply.reason==1 && unsafe {t.process.data()}>f.before {
+                if let Some(old)=t.ap_move.take() {
+                    if old.pid!=pid || old.root!=key.root || old.apic_id==key.apic
+                        || old.generation>=key.generation {return Err(());}
+                    serial::line("");serial::write("ZEROOS_P2_AP_REBALANCE PID=");serial::number(pid);
+                    serial::write(" FROM=");serial::number(old.apic_id as u64);
+                    serial::write(" TO=");serial::number(key.apic as u64);
+                    serial::write(" ROOT=");serial::number(key.root);
+                    serial::write(" OLD=");serial::number(old.generation);
+                    serial::write(" NEW=");serial::number(key.generation);
+                    serial::write(" MODE=");serial::number(if c.use_xsave {2} else {1});serial::line("");
+                }
                 t.progress_slices=t.progress_slices.saturating_add(1);
                 if reply.overlap && !self.ap_overlap_reported {
                     self.ap_overlap_reported=true;
@@ -1990,6 +2039,7 @@ impl TaskTable {
             }
             worked=true;
         }
+        worked |= self.rebalance_ap_runtime()?;
         for index in 1..crate::smp::MAX_CPUS {
         if self.ap_flight[index].is_some() {continue;}
         let Some(apic)=crate::smp::runtime_elf_target(index) else {continue;};

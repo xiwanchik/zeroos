@@ -65,8 +65,8 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($Cpus -eq 1) {
             if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF_UNAVAILABLE\r?$').Count -ne 1 -or $Data -match '(?m)^ZEROOS_P2_AP_ELF APIC=') {return $false}
         } else {
-            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=(101[234]) MODE=([12])\r?$'))
-            $workers=if ($Cpus -eq 4) {3} else {2}
+            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=(101[2345]) MODE=([12])\r?$'))
+            $workers=if ($Cpus -eq 4) {4} else {2}
             if ($apRows.Count -ne $workers) {return $false}
             $ids=@($apRows | ForEach-Object {[int]$_.Groups[1].Value} | Sort-Object -Unique)
             if ($ids.Count -ne ($Cpus-1) -or $ids -contains 0) {return $false}
@@ -78,6 +78,21 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
                     if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
                 }
             }
+            $moves=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_REBALANCE PID=(101[25]) FROM=([0-9]+) TO=([0-9]+) ROOT=([1-9][0-9]*) OLD=([1-9][0-9]*) NEW=([1-9][0-9]*) MODE=([12])\r?$'))
+            if ($Cpus -eq 4) {
+                if ($moves.Count -ne 1) {return $false}
+                $move=$moves[0]
+                $from=@($apRows | Where-Object {$_.Groups[2].Value -ceq $move.Groups[1].Value})
+                $vacated=@($apRows | Where-Object {$_.Groups[2].Value -ceq '1013'})
+                if ($from.Count -ne 1 -or $vacated.Count -ne 1 -or
+                    $from[0].Groups[1].Value -cne $move.Groups[2].Value -or
+                    $vacated[0].Groups[1].Value -cne $move.Groups[3].Value -or
+                    $move.Groups[2].Value -ceq $move.Groups[3].Value -or
+                    [uint64]$move.Groups[5].Value -ge [uint64]$move.Groups[6].Value -or
+                    $move.Groups[7].Value -cne $from[0].Groups[3].Value -or
+                    $Data.IndexOf('TASK 1013 CANCELLED') -lt 0 -or
+                    $Data.IndexOf('TASK 1013 CANCELLED') -ge $move.Index) {return $false}
+            } elseif ($Data -match '(?m)^ZEROOS_P2_AP_REBALANCE ') {return $false}
             foreach ($m in @('TASK AP EXIT: 1011 STATUS: 1','TASK AP RECLAIM_OK PID=1011')) {
                 if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
             }

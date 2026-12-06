@@ -73,8 +73,20 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
                 Wait-Guest "TASK AP SPAWN: $id"; Wait-Guest "TASK AP PREEMPT: $id"
             }
-            if ($last -eq 1014) {Wait-Guest 'ZEROOS_P2_AP_PARALLEL_OK'}
-            foreach ($id in 1012..$last) {
+            $remaining=1012..$last
+            if ($last -eq 1014) {
+                Wait-Guest 'ZEROOS_P2_AP_PARALLEL_OK'
+                # Reap the completed ELF to free the fourth real task slot,
+                # then overload one AP and vacate another by cancelling 1013.
+                Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK AP RECLAIM_OK PID=1011'
+                Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+                Wait-Guest 'TASK AP SPAWN: 1015'; Wait-Guest 'TASK AP PREEMPT: 1015'
+                Send-Keys @('k','i','l','l','spc','1','0','1','3','ret'); Wait-Guest 'TASK 1013 CANCELLED'
+                Wait-Guest 'ZEROOS_P2_AP_REBALANCE PID='
+                $last=1015
+                $remaining=@(1012,1014,1015)
+            }
+            foreach ($id in $remaining) {
                 Send-Keys (@('k','i','l','l','spc') + @($id.ToString().ToCharArray() | ForEach-Object { [string]$_ }) + @('ret'))
                 Wait-Guest "TASK $id CANCELLED"
             }

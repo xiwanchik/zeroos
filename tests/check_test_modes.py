@@ -159,6 +159,13 @@ assert 'RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel)' in ap and 'RUNTIME_ACTIVE
 assert 'ZEROOS_P2_AP_PARALLEL_OK' in user and 'ZEROOS_P2_AP_PARALLEL_OK' in s
 assert 'tasks.spawn_ap_runtime(frames' in (r/'src/terminal.rs').read_text()
 assert 'TASK AP PREEMPT: 1012' in s and 'TASK AP PREEMPT: 1012' in linux
+# Idle-lane migration requires an exact consumed ACK and no live owner.
+assert 'worked |= self.rebalance_ap_runtime()?' in user
+assert 't.last_ap_ack=Some(f.lease)' in user and 't.ap_move=Some(old)' in user
+assert 'loads[src]<2' in user and 't.owner.is_some()' in user
+assert 'old.generation>=key.generation' in user and 'old.root!=key.root' in user
+assert 'ZEROOS_P2_AP_REBALANCE' in user and 'ZEROOS_P2_AP_REBALANCE' in s and 'ZEROOS_P2_AP_REBALANCE' in linux
+assert "Wait-Guest 'TASK AP PREEMPT: 1015'" in q and "Wait-Guest 'ZEROOS_P2_AP_REBALANCE PID='" in q
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
