@@ -828,7 +828,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     cpu::set_ap_user_gate(index-1,Some(runtime_gate));
     for (vector,handler) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,Some(handler));}
     paging::switch_test_root(job.key.root);
-    let mut execute=|| {
+    let execute=|| {
         if !crate::timer::start_ap_user_slice(index,if extended {extended_slice_irq} else {slice_irq}) {return false;}
         if let Some(xs)=job.extended.as_ref() {resume_extended(record,saved.0.0.as_ptr() as u64,xs);}
         else {resume(record,saved.0.0.as_ptr() as u64);}
@@ -845,7 +845,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     let Exit([sp,value,rip,cs,_rsp,ss,handler,flags])=record.read();
     record.write(Exit([0;8]));
     if !ran || sp==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
-        || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0) {return None;}
+        || cpu::read_active_context_slot(id)!=Some(0) {return None;}
     let output=core::ptr::addr_of!(ELF_OUTPUT).read();
     let (reason,status,frame,xstate)=if cs==0 && handler==0 && (rip==0 || rip==1) && value==top-SLICE_FRAME_BYTES {
         let mut frame=MigrationFrame(SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]));
@@ -862,6 +862,9 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     } else if cs==0x33 && ss==0x2b && handler==top-56 && RUNTIME_FAULTS.iter().any(|(v,_)|*v as u64==value) {
         (4,value,None,None)
     } else {return None;};
+    // INT 0x54 uses this AP's RSP0 as IST3: it overwrites the top of
+    // the old hardware frame. Validate the CPU only after copying it.
+    if !cpu::runtime_entry_state(index) {return None;}
     Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
         runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len})})
 }

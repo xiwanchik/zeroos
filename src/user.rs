@@ -964,11 +964,12 @@ impl TaskTable {
             let before = frames.remaining();
             let t = slot.take().unwrap();
             let owned = 6 + t.process.space.extra.iter().filter(|&&p| p != 0).count() as u64;
+            let pid=t.process.pid;
             if !unsafe { t.process.destroy(frames) } || frames.remaining() != before + owned {
                 serial::line("TASK_TABLE_REAP_FAILED"); crate::halt();
             }
             if t.ap_runtime {
-                serial::line("");serial::write("TASK AP RECLAIM_OK PID=");serial::number(t.process.pid);serial::line("");
+                serial::line("");serial::write("TASK AP RECLAIM_OK PID=");serial::number(pid);serial::line("");
             }
             count += 1;
         }

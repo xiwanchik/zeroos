@@ -573,7 +573,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         else if let Some(pid)=pid.filter(|&pid|tasks.cancel(pid)) {console.write("TASK ");console.number(pid);console.line(" CANCELLED");}
                         else {console.line("TASK CANCEL: NOT ACTIVE OR INVALID PID");}
                     }
-                    Command::Reap => {console.write("TASK REAPED: ");console.number(tasks.reap(frames) as u64);console.line("");}
+                    Command::Reap => {let count=tasks.reap(frames);console.write("TASK REAPED: ");console.number(count as u64);console.line("");}
                     Command::Cat => {
                         let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
                         let path=line.get(4..).unwrap_or("");
