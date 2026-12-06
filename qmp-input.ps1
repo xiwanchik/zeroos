@@ -139,6 +139,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Start-Sleep -Milliseconds 60
             }
             Wait-Guest 'ZEROOS_P3_ASYNC_WORKERS_END'
+            Wait-Guest 'ZEROOS_P3_ASYNC_LIST_DONE COUNT=3'
             Start-Sleep -Milliseconds 800
             $data=Get-Content -LiteralPath $Log -Raw
             $reapCount=[regex]::Matches($data,("(?m)^TASK REAPED: $count\r?$")).Count

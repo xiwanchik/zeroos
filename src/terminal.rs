@@ -217,6 +217,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut idle = crate::timer::Idle::new();
     let idle_epoch=unsafe {crate::timer::tsc()};
     let mut smp_probe = crate::smp::RuntimeProbe::new();
+    // Fixture expectations belong to the caller, not the NVMe driver.
+    let mut io_check:Option<(usize,usize,u32)>=None;
     loop {
         let scheduled = tasks.auto_slice();
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
@@ -294,9 +296,35 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         let scheduled=scheduled || ap_scheduled;
         if storage.async_active() {
             match storage.poll_async() {
-                Ok(true)=>tasks.report_io_workers("END"),
-                Ok(false)=>{},
-                Err(())=>{serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();},
+                Ok(Some(sector))=>{
+                    let Some((count,index,mut hash))=io_check else {serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();};
+                    let lba=if count==32 {if index%2==0 {7} else {23}} else {[24,7,23][index]};
+                    if sector.index!=index || sector.lba!=lba || sector.last!=(index+1==count)
+                        || !sector.bytes.iter().enumerate().all(|(i,&v)|v==((lba*31+i as u64*17+((i as u64)>>8)*13) as u8)) {
+                        serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();
+                    }
+                    for b in sector.bytes {hash=(hash^u32::from(b)).wrapping_mul(16777619);}
+                    if !sector.last {io_check=Some((count,index+1,hash));}
+                    else if count==32 {
+                        if hash!=86269381 {serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();}
+                        serial::line("");
+                        serial::write("ZEROOS_P3_ASYNC_DONE COUNT=32 CID=");serial::number(sector.cid as u64);
+                        serial::write(" FNV32=");serial::number(hash as u64);serial::line("");
+                        tasks.report_io_workers("END");
+                        let start=storage.start_async(&[24,7,23]);
+                        if start!=Ok(sector.cid) {serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();}
+                        serial::write("ZEROOS_P3_ASYNC_LIST_BEGIN CID=");serial::number(sector.cid as u64);serial::line("");
+                        io_check=Some((3,0,2166136261));
+                    } else {
+                        if hash!=566966469 {serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();}
+                        serial::line("");
+                        serial::write("ZEROOS_P3_ASYNC_LIST_DONE COUNT=3 CID=");serial::number(sector.cid as u64);
+                        serial::write(" FNV32=");serial::number(hash as u64);serial::line("");
+                        io_check=None;
+                    }
+                },
+                Ok(None)=>{},
+                Err(_)=>{serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();},
             }
         }
         let mut incoming=None;
@@ -513,9 +541,26 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
                     Command::NvRead => {
+                        use crate::block::Error;
                         if storage.async_active() {console.line("NVMe busy.");}
-                        else if storage.start_async().is_ok() {tasks.report_io_workers("START");}
-                        else {console.line("NVMe async read unavailable.");}
+                        else {
+                            let mut lbas=[7u64;32];for i in (1..32).step_by(2) {lbas[i]=23;}
+                            if storage.start_async(&[])!=Err(Error::Range)
+                                || storage.start_async(&[7,crate::nvme::BLOCKS])!=Err(Error::Range)
+                                || storage.start_async(&[7;crate::nvme::ASYNC_MAX+1])!=Err(Error::TransferLimit)
+                                || storage.async_active() {
+                                serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();
+                            }
+                            if let Ok(start)=storage.start_async(&lbas) {
+                                if storage.start_async(&[24])!=Err(Error::Io) || !storage.async_active() {
+                                    serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();
+                                }
+                                serial::line("");serial::line("ZEROOS_P3_ASYNC_BOUNDS_OK");
+                                serial::write("ZEROOS_P3_ASYNC_BEGIN CID=");serial::number(start as u64);serial::line("");
+                                io_check=Some((32,0,2166136261));
+                                tasks.report_io_workers("START");
+                            } else {console.line("NVMe async read unavailable.");}
+                        }
                     }
                     Command::Perf => {
                         let elapsed=unsafe {crate::timer::tsc()}.wrapping_sub(idle_epoch);

@@ -257,12 +257,17 @@ for marker in ('ZEROOS_P3_NVME_ERROR SC=128 CID=1','ZEROOS_P3_NVME_RECOVERY_STOP
 assert s.count('-and $splitOk -and $recoveryOk')==2
 # P3.4a: actual pending DMA survives one scheduler iteration; mappings do not.
 assert 'async_read:Option<AsyncRead>' in nvme and 'fn poll_async(' in nvme
-assert 'self.async_read=Some(state);return Ok(false)' in nvme
+assert 'self.async_read=Some(state);return Ok(completed)' in nvme
 assert 'self.failed || self.async_active() || !self.owns_controller()' in nvme
-assert 'state.hash!=86269381' in nvme and 'const ASYNC_SECTORS:u32=32' in nvme
+assert 'const ASYNC_MAX:usize=32' in nvme and 'pub bytes:[u8;512]' in nvme
+assert 'lbas.iter().any(|&lba|lba>=BLOCKS)' in nvme and 'list[..lbas.len()].copy_from_slice(lbas)' in nvme
+assert 'let mut bytes=[0u8;512]' in nvme and '86269381' not in nvme
 terminal=(r/'src/terminal.rs').read_text()
 assert terminal.index('let scheduled=scheduled || ap_scheduled;')<terminal.index('storage.poll_async()')<terminal.index('events.pump(ps2,mouse_ready)')
-assert 'ZEROOS_P3_ASYNC_DONE COUNT=' in nvme and 'ZEROOS_P3_ASYNC_DONE COUNT=32' in s and 'ZEROOS_P3_ASYNC_DONE COUNT=32' in linux
+assert 'ZEROOS_P3_ASYNC_DONE COUNT=32' in terminal and 'ZEROOS_P3_ASYNC_DONE COUNT=32' in s and 'ZEROOS_P3_ASYNC_DONE COUNT=32' in linux
+for marker in ('ZEROOS_P3_ASYNC_BOUNDS_OK','ZEROOS_P3_ASYNC_LIST_BEGIN','ZEROOS_P3_ASYNC_LIST_DONE COUNT=3'):
+    assert marker in terminal and marker in s and marker in linux
+assert "Wait-Guest 'ZEROOS_P3_ASYNC_LIST_DONE COUNT=3'" in q
 assert "Wait-Guest 'ZEROOS_P3_ASYNC_WORKERS_END'" in q
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()

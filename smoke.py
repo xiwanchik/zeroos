@@ -104,6 +104,11 @@ with tempfile.TemporaryDirectory() as tmp:
             raise RuntimeError('missing asynchronous NVMe evidence')
         if not (beg[0].start()<bounds[0].start()<done[0].start()<bounds[1].start() and int(done[0][1])==(int(beg[0][1])+32)%65536):
             raise RuntimeError('invalid asynchronous NVMe boundaries')
+        bounds_ok=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_BOUNDS_OK\r?$',result))
+        list_begin=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_LIST_BEGIN CID=(\d+)\r?$',result))
+        list_done=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_LIST_DONE COUNT=3 CID=(\d+) FNV32=566966469\r?$',result))
+        if len(bounds_ok)!=1 or len(list_begin)!=1 or len(list_done)!=1 or not (bounds_ok[0].start()<beg[0].start() and bounds[1].start()<list_begin[0].start()<list_done[0].start() and int(list_begin[0][1])==int(done[0][1]) and int(list_done[0][1])==(int(list_begin[0][1])+3)%65536):
+            raise RuntimeError('invalid async request bounds or second list')
         for pid in (1018,1019):
             before=[m for m in workers if m[1]=='START' and int(m[2])==pid]
             after=[m for m in workers if m[1]=='END' and int(m[2])==pid]

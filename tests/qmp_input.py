@@ -274,6 +274,7 @@ def exercise(port, log):
                 call('input-send-event', {'events':[{'type':'rel','data':{'axis':'x','value':1 if i%2==0 else -1}}]})
                 time.sleep(.06)
             wait_guest('ZEROOS_P3_ASYNC_WORKERS_END')
+            wait_guest('ZEROOS_P3_ASYNC_LIST_DONE COUNT=3')
             time.sleep(.8)
             data=log.read_text(encoding='ascii',errors='replace').splitlines()
             reaps=data.count('TASK REAPED: 2')

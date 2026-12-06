@@ -1,3 +1,11 @@
+# P3.4b — bounded asynchronous read requests
+
+P3.4a accepted: 7d26071ba67fe7289afceee19dd78557c7907921, ZeroOS-logs-20261207-014714.zip SHA256 104a2b4bf40cc56e827cb60a0627b38108b3fececf5b762624d8e1d894da9bd7, CRC valid. FULL explicitly requested/effective 6/6 TCG, endurance=false, Rust release 18.33s, smoke 395.59s. All six actual 32-sector batches FNV32=86269381; normal CID436->468, diagnostic CID71->103. All 16 worker pairs increase both slice and private data counters; six final empty task tables. Six backing hashes identical (9A21AC9496DB61E4D84239925E5FEC2E0A248DFA8EB96C78260406FD553FF96E), six empty VM stderr, existing unused_unsafe warning, WHPX skipped prior FAIL_WARNINGS.
+
+P3.4b candidate — generic bounded kernel read list of 1..32 valid LBAs, copy request before starting, reject invalid/empty/oversized and busy admission without mutation. Driver returns actual acknowledged sector copy, index/LBA/CID/last; content and checksums move to terminal fixture consumer. Same reserved DMA buffer, one in-flight command, preserved queue and MMIO scope, no user pointer. Existing 32-sector worker overlap retained; second variable-length list [24,7,23] checks actual bytes and independently calculated FNV32=566966469, CID continuation and busy/invalid range guards in FULL. This is not a user-facing filesystem or task blocking API; those remain pending. No new Rust/QEMU results claimed. Short FULL, endurance opt-in.
+
+---
+
 # P3.4a — cooperative asynchronous read
 
 P3.3-fix1 accepted: eab057813a00f104fe476932ad518263a497b945, ZeroOS-logs-20261207-013537.zip SHA256 4eae0d158da80e28d175404d42efdaf3905cc06eae1a6192d83213380e5e5177, CRC valid. FULL 6/6 TCG, endurance=false, Rust release 17.11s, smoke 390.76s. All 12 extended migration records correctly framed across two SMP diagnostic profiles; all three diagnostic NVMe real SC128, 3000ms intentional deadline, reset/read recovery and split markers, 39 read session rows; all six NVMe backing hashes unchanged and VM stderr empty. WHPX skipped prior FAIL_WARNINGS; existing unused_unsafe. No new endurance claim.

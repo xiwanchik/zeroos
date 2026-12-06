@@ -3,7 +3,7 @@ use core::{arch::asm, ptr::{read_volatile, write_volatile}};
 use crate::{block::{Backend, Device, Error, Geometry, WriteBackend}, memory::EarlyAllocator,
     paging::{self, MmioPage}, pci, serial, timer, uefi::MemoryMap};
 const DEPTH: u32 = 4;
-const BLOCKS: u64 = 143905;
+pub(crate) const BLOCKS: u64 = 143905;
 const PAGE: u64 = 4096;
 const SCRATCH_LBA: u64 = 8190;
 const NOTE_LBA: u64 = 293;
@@ -333,14 +333,16 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
 /// Bus mastering stays enabled ONLY during a reserved-buffer async request.
 /// Writes/readback use independent reset sessions.
 pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead> }
-const ASYNC_SECTORS:u32=32;
-struct AsyncRead {io:Queue,start:u32,done:u32,hash:u32}
+pub(crate) const ASYNC_MAX:usize=32;
+pub(crate) struct AsyncSector {pub index:usize,pub lba:u64,pub cid:u32,pub bytes:[u8;512],pub last:bool}
+struct AsyncRead {io:Queue,start:u32,done:usize,count:usize,lbas:[u64;ASYNC_MAX]}
 impl AsyncRead {
-    fn lba(&self)->u64 {if self.done%2==0 {7} else {23}}
+    fn lba(&self)->u64 {self.lbas[self.done]}
     unsafe fn post(&mut self,regs:&MmioPage,db:&MmioPage,data:u64)->bool {
         if !self.io.quiescent() {return false;}
         for i in 0..PAGE {write_volatile((data+i) as *mut u8,0xa5);}
-        self.io.begin(regs,db,command(2,1,data,self.lba() as u32,0,0))
+        let lba=self.lba();
+        self.io.begin(regs,db,command(2,1,data,lba as u32,(lba>>32) as u32,0))
     }
 }
 impl Runtime {
@@ -357,15 +359,19 @@ impl Runtime {
             && io.head<DEPTH && io.quiescent() && io.phase<=1
     }
     pub(crate) fn async_active(&self)->bool {self.async_read.is_some()}
-    // Bounded fixture batch, no user pointer or general write permission.
-    // Initialization may be synchronous if the controller is stopped.
-    pub(crate) fn start_async(&mut self)->Result<(),()> {
-        if self.failed || self.async_active() || !self.owns_controller() {return Err(());}
+    // Kernel-owned bounded read list. Validate every LBA before changing
+    // controller/DMA state. Caller memory is copied, never used for DMA.
+    // Controller initialization can still be synchronous.
+    pub(crate) fn start_async(&mut self,lbas:&[u64])->Result<u32,Error> {
+        if lbas.is_empty() || lbas.iter().any(|&lba|lba>=BLOCKS) {return Err(Error::Range);}
+        if lbas.len()>ASYNC_MAX {return Err(Error::TransferLimit);}
+        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        let mut list=[0u64;ASYNC_MAX];list[..lbas.len()].copy_from_slice(lbas);
         let mut saved=self.read_queue.take();
         let mut request=None;
         let mapped=unsafe {
             if !pci::nvme_enable_dma(true) {
-                self.failed=true;let _=pci::nvme_enable_dma(false);return Err(());
+                self.failed=true;let _=pci::nvme_enable_dma(false);return Err(Error::Io);
             }
             paging::with_nvme_mmio(self.bar,|regs,db| {
                 let io=match saved.take() {
@@ -375,7 +381,7 @@ impl Runtime {
                 };
                 if let Some(io)=io {
                     let start=io.cid;
-                    let mut state=AsyncRead{io,start,done:0,hash:2166136261};
+                    let mut state=AsyncRead{io,start,done:0,count:lbas.len(),lbas:list};
                     if state.post(regs,db,self.pages[4]) {
                         request=Some(state);return true;
                     }
@@ -384,32 +390,33 @@ impl Runtime {
             })
         };
         if !mapped || request.is_none() {
-            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(());
+            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(Error::Io);
         }
         let state=request.unwrap();
-        serial::line("");
-        serial::write("ZEROOS_P3_ASYNC_BEGIN CID=");serial::number(state.start as u64);serial::line("");
+        let start=state.start;
         self.async_read=Some(state);
-        Ok(())
+        Ok(start)
     }
-    // Called after the scheduler runs. Observe one CQE, optionally submit
-    // the next read, release the MMIO aliases, and return to the event loop.
-    // All DMA addresses belong to the five permanently reserved frames.
-    pub(crate) fn poll_async(&mut self)->Result<bool,()> {
-        if !self.owns_controller() || self.failed {return Err(());}
-        let Some(mut state)=self.async_read.take() else {return Err(());};
+    // Return at most one acknowledged sector per scheduler iteration.
+    // The returned bytes are a kernel-owned copy, never a DMA alias.
+    pub(crate) fn poll_async(&mut self)->Result<Option<AsyncSector>,Error> {
+        if !self.owns_controller() || self.failed {return Err(Error::Io);}
+        let Some(mut state)=self.async_read.take() else {return Err(Error::Io);};
+        let mut completed=None;
         let mapped=unsafe {paging::with_nvme_mmio(self.bar,|regs,db| {
             let ok=match state.io.poll(regs,db) {
                 Ok(false)=>true,
                 Ok(true)=>{
                     let lba=state.lba();
                     let data=self.pages[4];
-                    if (0..512).any(|i|byte(data,i)!=((lba*31+i*17+(i>>8)*13) as u8))
-                        || (512..PAGE).any(|i|byte(data,i)!=0xa5) {false}
+                    if (512..PAGE).any(|i|byte(data,i)!=0xa5)
+                        || state.io.cid!=(state.start+state.done as u32+1)&0xffff {false}
                     else {
-                        for i in 0..512 {state.hash=(state.hash^u32::from(byte(data,i))).wrapping_mul(16777619);}
+                        let mut bytes=[0u8;512];
+                        for (i,b) in bytes.iter_mut().enumerate() {*b=byte(data,i as u64);}
+                        completed=Some(AsyncSector{index:state.done,lba,cid:state.io.cid,bytes,last:state.done+1==state.count});
                         state.done+=1;
-                        if state.done==ASYNC_SECTORS {state.io.quiescent()}
+                        if state.done==state.count {state.io.quiescent()}
                         else {state.post(regs,db,data)}
                     }
                 },
@@ -419,21 +426,13 @@ impl Runtime {
             ok
         })};
         if !mapped {
-            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(());
+            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(Error::Io);
         }
-        if state.done!=ASYNC_SECTORS {self.async_read=Some(state);return Ok(false);}
-        if !unsafe {pci::nvme_enable_dma(false)} {self.failed=true;return Err(());}
-        if state.hash!=86269381 || state.io.cid!=(state.start+ASYNC_SECTORS)&0xffff {
-            self.failed=true;return Err(());
-        }
-        serial::line("");
-        serial::write("ZEROOS_P3_ASYNC_DONE COUNT=");serial::number(state.done as u64);
-        serial::write(" CID=");serial::number(state.io.cid as u64);
-        serial::write(" FNV32=");serial::number(state.hash as u64);serial::line("");
+        if state.done!=state.count {self.async_read=Some(state);return Ok(completed);}
+        if !unsafe {pci::nvme_enable_dma(false)} {self.failed=true;return Err(Error::Io);}
         self.read_queue=Some(state.io);
-        Ok(true)
+        Ok(completed)
     }
-
     fn with_device<T>(&mut self, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         self.with_device_mode(u64::MAX,operation)
     }

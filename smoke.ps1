@@ -190,6 +190,14 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $beg[0].Index -le $lastProgress -or $startEnd[0].Index -le $beg[0].Index -or
             $done[0].Index -le $startEnd[0].Index -or $startEnd[1].Index -le $done[0].Index -or
             [int]$done[0].Groups[1].Value -ne (([int]$beg[0].Groups[1].Value+32)%65536)) {return $false}
+        $boundsOk=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_BOUNDS_OK\r?$'))
+        $listBegin=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_LIST_BEGIN CID=([0-9]+)\r?$'))
+        $listDone=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_LIST_DONE COUNT=3 CID=([0-9]+) FNV32=566966469\r?$'))
+        if ($boundsOk.Count -ne 1 -or $listBegin.Count -ne 1 -or $listDone.Count -ne 1 -or
+            $boundsOk[0].Index -le $lastProgress -or $boundsOk[0].Index -ge $beg[0].Index -or
+            $listBegin[0].Index -le $startEnd[1].Index -or $listDone[0].Index -le $listBegin[0].Index -or
+            [int]$listBegin[0].Groups[1].Value -ne [int]$done[0].Groups[1].Value -or
+            [int]$listDone[0].Groups[1].Value -ne (([int]$listBegin[0].Groups[1].Value+3)%65536)) {return $false}
         foreach ($id in $first..($first+$count-1)) {
             $before=@($workers|Where-Object {$_.Groups[1].Value -ceq 'START' -and [int]$_.Groups[2].Value -eq $id})
             $after=@($workers|Where-Object {$_.Groups[1].Value -ceq 'END' -and [int]$_.Groups[2].Value -eq $id})
