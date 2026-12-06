@@ -53,6 +53,11 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
     for ($i=0; $i -lt $xs.Count; $i++) {
         if ([int]$xs[$i].Groups[1].Value -ne ($i % $Cpus) -or $xs[$i].Groups[2].Value -cne $xsMode) { return $false }
     }
+    $switchRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_SWITCH CPU=([0-9]+)\r?$') | ForEach-Object { [int]$_.Groups[1].Value })
+    if ($xsMode -ceq '2') {
+        if ($switchRows.Count -ne 2*$Cpus) { return $false }
+        for ($i=0; $i -lt $switchRows.Count; $i++) { if ($switchRows[$i] -ne ($i % $Cpus)) { return $false } }
+    } elseif ($switchRows.Count -ne 0) { return $false }
     $expected = @{1='326839680,1247256920';2='1574096600,8166883406';4='9740980006,65210724254'}
     $rounds = @([regex]::Matches($Data,'(?m)^SMP RUNTIME ROUND CPUS: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })
     $sums = @([regex]::Matches($Data,'(?m)^SMP RUNTIME CHECKSUM: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })

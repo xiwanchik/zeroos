@@ -33,7 +33,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -48,6 +48,14 @@ assert 'let mut p=Probe' not in xs_source
 assert xs_source.index('"xsave64 [r10]"') < xs_source.index('"xrstor64 [r10]"')
 assert xs_source.index('"xrstor64 [r10]"') < xs_source.index('"mov eax, r8d", "xor edx, edx", "xor ecx, ecx", "xsetbv"')
 assert '-debugcon file:logs/$name.xstate.log' in s and 'isa-debugcon.iobase=0xe9' in linux
+# Real switch contract: keep fallback, require upper YMM across the actual stack switch.
+thread=(r/'src/thread.rs').read_text()
+runtime=(r/'src/runtime_context.rs').read_text()
+assert 'xsave64 [rcx + 640]' in thread and 'xrstor64 [r10 + 640]' in thread
+assert 'fxsave64 [rcx + 80]' in thread and 'fxrstor64 [rdx + 80]' in thread
+assert 'vinsertf128 ymm15' in thread and 'vextractf128 xmm0, ymm15, 1' in thread
+assert 'xstate_probe::with_extended(index,switch_round)' in runtime
+assert 'ZEROOS_P2_XSTATE_SWITCH CPU=' in s and 'ZEROOS_P2_XSTATE_SWITCH CPU=' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

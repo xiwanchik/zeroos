@@ -1,13 +1,19 @@
-//! BSP-only cooperative kernel threads. No interrupts or AVX in this test.
+//! Cooperative kernel threads, IF=0. Extended state only in a bounded runtime lane.
 //! Win64/EFI ABI: callee-saved GPRs, legacy FP/SIMD state, and independent RSP.
 use core::{arch::{asm, naked_asm, x86_64::__cpuid}, ptr::{addr_of_mut, read_volatile, write_volatile}, sync::atomic::{AtomicUsize, Ordering}};
 use crate::serial;
 
 pub(crate) const STACK_BYTES: usize = 32 * 1024;
-#[repr(C, align(16))]
-pub(crate) struct Context { regs: [u64; 10], fx: [u8; 512] }
-impl Context { pub(crate) const ZERO: Self = Self { regs: [0; 10], fx: [0; 512] }; }
-const _: () = { assert!(core::mem::offset_of!(Context, fx) == 80); assert!(core::mem::align_of::<Context>() == 16); };
+#[repr(C, align(64))]
+struct Extended([u8; 832]);
+#[repr(C, align(64))]
+pub(crate) struct Context { regs: [u64; 10], fx: [u8; 512], extended: Extended }
+impl Context { pub(crate) const ZERO: Self = Self { regs: [0; 10], fx: [0; 512], extended: Extended([0;832]) }; }
+const _: () = {
+    assert!(core::mem::offset_of!(Context, fx) == 80);
+    assert!(core::mem::offset_of!(Context, extended) == 640);
+    assert!(core::mem::align_of::<Context>() == 64);
+};
 #[repr(C, align(16))]
 pub(crate) struct Stack([u8; STACK_BYTES]);
 impl Stack { pub(crate) const ZERO: Self = Self([0; STACK_BYTES]); }
@@ -33,8 +39,13 @@ pub(crate) unsafe extern "efiapi" fn switch(_old: *mut Context, _new: *const Con
         "mov [rcx + 48], r13",
         "mov [rcx + 56], r14",
         "mov [rcx + 64], r15",
-        "fxsave64 [rcx + 80]",
-        "fxrstor64 [rdx + 80]",
+        // OSXSAVE is set only by the CPU-local validated mask-7 scope.
+        "mov rax, cr4", "test eax, 0x40000", "jz 2f",
+        "mov r10, rdx", "mov eax, 7", "xor edx, edx",
+        "xsave64 [rcx + 640]", "xrstor64 [r10 + 640]",
+        "mov rdx, r10", "jmp 3f",
+        "2:", "fxsave64 [rcx + 80]", "fxrstor64 [rdx + 80]",
+        "3:",
         "mov rbx, [rdx + 8]",
         "mov rbp, [rdx + 16]",
         "mov rdi, [rdx + 24]",
@@ -61,7 +72,7 @@ pub(crate) unsafe extern "efiapi" fn probe(_old: *mut Context, _new: *const Cont
         "push r13",
         "push r14",
         "push r15",
-        "sub rsp, 72",
+        "sub rsp, 104",
         "movdqu [rsp + 32], xmm6",
         "mov [rsp + 48], r8",
         "stmxcsr [rsp + 56]",
@@ -82,6 +93,10 @@ pub(crate) unsafe extern "efiapi" fn probe(_old: *mut Context, _new: *const Cont
         "mov r14, r8",
         "mov r15, r8",
         "movq xmm6, r8",
+        "mov rax, cr4", "test eax, 0x40000", "jz 4f",
+        "vmovdqu [rsp + 72], ymm15",
+        "vmovq xmm15, r8", "vinsertf128 ymm15, ymm15, xmm15, 1",
+        "4:",
         "call {switch}",
         "mov r10, [rsp + 48]",
         "cmp rbx, r10",
@@ -107,14 +122,21 @@ pub(crate) unsafe extern "efiapi" fn probe(_old: *mut Context, _new: *const Cont
         "mov eax, [rsp + 64]",
         "cmp eax, [rsp + 60]",
         "jne 2f",
+        "mov rax, cr4", "test eax, 0x40000", "jz 5f",
+        "movq rax, xmm15", "cmp rax, r10", "jne 2f",
+        "vextractf128 xmm0, ymm15, 1", "movq rax, xmm0", "cmp rax, r10", "jne 2f",
+        "5:",
         "mov eax, 1",
         "jmp 3f",
         "2:",
         "xor eax, eax",
         "3:",
+        "mov r10, cr4", "test r10d, 0x40000", "jz 6f",
+        "vmovdqu ymm15, [rsp + 72]",
+        "6:",
         "ldmxcsr [rsp + 56]",
         "movdqu xmm6, [rsp + 32]",
-        "add rsp, 72",
+        "add rsp, 104",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -136,8 +158,17 @@ pub(crate) unsafe fn prepare(context: *mut Context, stack: *mut Stack, entry: ex
     sp.write(entry as usize);
     sp.add(1).write(0);
     addr_of_mut!((*context).regs).cast::<u64>().write(sp as u64);
-    let fx = addr_of_mut!((*context).fx);
-    asm!("fxsave64 [{}]", in(reg) fx, options(nostack, preserves_flags));
+    let cr4:u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
+    if cr4 & (1<<18) != 0 {
+        let area=addr_of_mut!((*context).extended);
+        core::ptr::write_bytes(area,0,1);
+        asm!("xsave64 [{}]", in(reg) area, in("eax") 7u32, in("edx") 0u32,
+            options(nostack,preserves_flags));
+    } else {
+        let fx = addr_of_mut!((*context).fx);
+        asm!("fxsave64 [{}]", in(reg) fx, options(nostack, preserves_flags));
+    }
 }
 
 fn require(ok: bool) {

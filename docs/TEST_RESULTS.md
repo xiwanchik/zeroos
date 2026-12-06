@@ -1,3 +1,9 @@
+# P2-RUNTIME-4c — real cooperative extended context candidate
+
+Accepted manual 4b (456ca19): ZeroOS-logs-20261206-072352.zip, FULL 6/6, 14 MODE=2 and 14 MODE=1 CPU-round rows, Rust 17.15 s, smoke 283.63 s, six unchanged NVMe hashes. Candidate exercises XSAVE/XRSTOR inside existing kernel stack switch on each CPU under bounded mask 7, with YMM15 lower/upper tag checks and separate host evidence. Normal profile uses original legacy path; previous standalone probe retained. Ring 3, IRQs and user migration unchanged. New runtime evidence pending.
+
+---
+
 # P2-RUNTIME-4b-fix2 — QEMU OSXSAVE compatibility test
 
 Prior fc10d71 report ZeroOS-logs-20261206-071528.zip: Rust build 18.20 s; FULL 3/6 TCG; smoke 149.95 s; normal cases PASS; all three diagnostic cases FAIL at SMP_RUNTIME_PROBE_OK, trace abcdA. Six unchanged NVMe backing hashes. EFI SHA256 22FCC0B98BF4BE70BF00EC9C951A0B003BAB6E3B95EC02D40C8ACDA31EFAD080. QEMU issue #4750 describes erroneous CR4.OSXSAVE reserved mask when FEAT_XSAVE is zero and reports successful OSXSAVE with +xgetbv1. Dec 1 2026 proposed patch addresses pure XSAVE CPU. Hypothesis: pinned TCG has the same defect. Candidate adds only +xgetbv1 to diagnostic profiles, preserving mandatory MODE=2, all previous checks, guest source and SMART baseline. New qualification pending; no kernel phase closed.

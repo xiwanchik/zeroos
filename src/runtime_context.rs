@@ -70,17 +70,25 @@ pub(crate) unsafe fn run(index: usize, id: u8, epoch: u64) -> bool {
     lane.tag.store(tag,Ordering::Relaxed);
     lane.phase.store(0,Ordering::Relaxed);
     lane.xstate.store(0,Ordering::Relaxed);
-    lane.worker.get().write(Context::ZERO);
-    thread::prepare(lane.worker.get(),lane.stack.get(),worker);
-    for phase in 1..=3usize {
-        if thread::probe(lane.dispatcher.get(),lane.worker.get(),tag+phase as u64)!=1
-            || lane.phase.load(Ordering::Acquire)!=phase || cpu_id()!=id as usize
-            || paging::current_cr3()!=root || stack_pointer()!=before { return false; }
-    }
-    // Never release ownership until the last worker is suspended forever and
-    // the dispatcher is back on its original stack and address space.
-    if !cpu::runtime_entry_state(index) { return false; }
     let Some(mode)=xstate_probe::run(index,epoch) else { return false; };
+    let switch_round = || {
+        unsafe {
+            // Clear both images before the first save of the new round.
+            core::ptr::write_bytes(lane.dispatcher.get(),0,1);
+            core::ptr::write_bytes(lane.worker.get(),0,1);
+            thread::prepare(lane.worker.get(),lane.stack.get(),worker);
+            let dispatch_sp=stack_pointer();
+            for phase in 1..=3usize {
+                if thread::probe(lane.dispatcher.get(),lane.worker.get(),tag+phase as u64)!=1
+                    || lane.phase.load(Ordering::Acquire)!=phase || cpu_id()!=id as usize
+                    || paging::current_cr3()!=root || stack_pointer()!=dispatch_sp { return false; }
+            }
+        }
+        true
+    };
+    let switched=if mode==2 { xstate_probe::with_extended(index,switch_round) } else { switch_round() };
+    // Restore the bounded ABI before any ring-3 job or interrupt is allowed.
+    if !switched || stack_pointer()!=before || !cpu::runtime_entry_state(index) { return false; }
     lane.xstate.store(mode,Ordering::Release);
     lane.owner.store(0,Ordering::Release);
     true

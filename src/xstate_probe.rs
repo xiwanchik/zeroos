@@ -133,3 +133,37 @@ pub(super) unsafe fn run(index: usize, epoch: u64) -> Option<usize> {
     trace(index,b'\n');
     Some(2)
 }
+
+// Run the real cooperative switches with OSXSAVE enabled only on this CPU.
+// Standalone run() must have already validated the standard layout and mask.
+// No user code, interrupt enable, migration or allocator in the callback.
+pub(super) unsafe fn with_extended(index:usize, work:impl FnOnce()->bool)->bool {
+    let Some(workspace)=WORK.get(index) else { return false; };
+    let area=core::ptr::addr_of_mut!((*workspace.0.get()).original);
+    core::ptr::write_bytes(area,0,1);
+    let cr4:u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
+    if cr4 & (1<<18)!=0 { return false; }
+    asm!("mov cr4, {}", in(reg) cr4 | (1<<18), options(nostack,preserves_flags));
+    let lo:u32; let hi:u32;
+    asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nostack,preserves_flags));
+    if hi!=0 || !matches!(lo,1|3|7) {
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack,preserves_flags));
+        return false;
+    }
+    asm!("xsetbv", in("ecx") 0u32, in("eax") 7u32, in("edx") 0u32, options(nostack,preserves_flags));
+    asm!("xsave64 [{}]", in(reg) area, in("eax") 7u32, in("edx") 0u32, options(nostack,preserves_flags));
+    let ok=work();
+    // Restore all enabled components while XCR0=7. Declare every SIMD
+    // register clobber so LLVM cannot keep Rust locals across the restore.
+    asm!("mov eax, 7", "xor edx, edx", "xrstor64 [r10]",
+        "mov eax, r8d", "xor ecx, ecx", "xsetbv", "mov cr4, r9",
+        in("r10") area, in("r8") lo, in("r9") cr4,
+        out("eax") _, out("ecx") _, out("edx") _,
+        out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+        out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+        out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+        out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+        options(nostack));
+    ok && crate::cpu::user_abi_bounded()
+}
