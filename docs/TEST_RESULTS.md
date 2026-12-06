@@ -1,3 +1,9 @@
+# P2-RUNTIME-4k-fix1 — repair initial XSAVE ELF audit
+
+4k FAIL (6ab90bd), ZeroOS-logs-20261206-163818.zip: FULL 3/6, build 13.89 s, smoke 368.90 s. All normal PASS and six unchanged NVMe hashes; all AVX diagnostic VMs fail after mixed TaskTable success, before runtime ELF marker. Actual failing assertion not known. Candidate uses explicit initial XSAVE state, scalar comparison of all saved YMM qwords and FP control defaults, and actual return/fault tracing. Both assemblers produced identical 328 bytes and no relocations. No new Rust/QEMU results claimed. Retain all original gates.
+
+---
+
 # P2-RUNTIME-4k — bounded XSAVE audit
 
 Manual 4j accepted (4e9facf), ZeroOS-logs-20261206-162355.zip: FULL 6/6, three runtime ELF success markers, 36 mixed slices, 14 ALL_YMM rows, 266.83 s smoke, six unchanged NVMe hashes. Candidate validates local scope ownership and capability before touching workspace, validates incoming standard images, checks zero initial YMM state and negative nested/malformed cases. GNU as and Clang produced identical 246-byte payloads, correct offsets and no relocations. No new Rust/QEMU result claimed.

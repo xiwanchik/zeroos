@@ -95,7 +95,8 @@ assert 'ZEROOS_P2_XSTATE_MIGRATION_OK' in s and 'ZEROOS_P2_XSTATE_MIGRATION_OK' 
 assert 'if extended != context.as_ref().is_some_and(|c| c.use_xsave)' in user
 assert 'let executed = if c.use_xsave' in user
 assert 'with_user_extended(|| t.process.execute_inner(Some(c)))' in user
-assert 'context.use_xsave=extended' in migration
+assert 'context.select_xsave(extended)' in migration
+assert 'self.extended.0[512]=7' in user and 'self.extended.0.fill(0)' in user
 assert 'with_user_extended' not in migration
 assert 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in s and 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in linux
 # Disk/terminal ELF admission uses qualified CPU policy; legacy fixtures stay explicit.

@@ -79,7 +79,7 @@ impl TaskTable {
         // Exactly the same initial seed as the existing resume self-test.
         unsafe { write_volatile((bsp.process.space.stack_phys+4088) as *mut u64,pid); }
         let mut context=ResumeContext::new(bsp.process.entry,bsp.process.space.stack_top);
-        context.use_xsave=extended;
+        context.select_xsave(extended);
         bsp.context=Some(context);
         let root=bsp.process.space.root;
         let bsp_lease=ExecutionLease { apic_id:self.controller_apic,generation:bsp_gen,pid,root };
