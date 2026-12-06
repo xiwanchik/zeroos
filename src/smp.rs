@@ -90,6 +90,11 @@ const STOP: u64 = u64::MAX;
 // STOP ends the boot workload, not AP availability. The runtime protocol is
 // deliberately separate: bounded integer and trusted CPL3 work; allocator and drivers remain BSP-only.
 const RUNTIME_TAG: u64 = 1 << 63;
+// Boot STOP is the initial completed mailbox command. Later SMP probes
+// advance the sequence and leave their last command acknowledged on each AP.
+fn runtime_completed_command(seq:u64)->u64 {
+    if seq==RUNTIME_TAG {STOP} else {seq}
+}
 static RUNTIME_CPUS: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(RUNTIME_TAG);
 static RUNTIME_ARRIVED: AtomicU64 = AtomicU64::new(0);
@@ -461,7 +466,9 @@ fn runtime_worker(slot: &Slot, id: u8, mut wake_seen: u64, rate: u64) -> ! {
             continue;
         }
         if crate::ap_ring3::elf_pending(id) {
-            if wakes!=wake_seen+1 || seq!=RUNTIME_TAG || cmd!=STOP || slot.completed.load(Ordering::Acquire)!=STOP { park(); }
+            let completed=runtime_completed_command(seq);
+            if wakes!=wake_seen+1 || RUNTIME_SEQ.load(Ordering::Acquire)!=seq
+                || cmd!=completed || slot.completed.load(Ordering::Acquire)!=completed { park(); }
             let index=unsafe { (slot as *const Slot).offset_from(SLOTS.as_ptr()) as usize }+1;
             unsafe { asm!("cli",options(nostack)); }
             if !unsafe { crate::ap_ring3::run_elf_job(index,id) } { park(); }
@@ -576,7 +583,7 @@ impl RuntimeProbe {
         match self.phase {
             ProbePhase::Prepare => {
                 let previous=RUNTIME_SEQ.load(Ordering::Relaxed);
-                let expected_previous=if previous==RUNTIME_TAG { STOP } else { previous };
+                let expected_previous=runtime_completed_command(previous);
                 for slot in &SLOTS[..cpus-1] {
                     if slot.completed.load(Ordering::Acquire)!=expected_previous { return false; }
                     if slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) { return true; }
@@ -983,16 +990,21 @@ unsafe fn unified_test(ap_count: usize,rate:u64,base:u64)->bool {
 // B diagnostic only: select one already-idle non-BSP AP without changing the
 // legacy RuntimeProbe epoch or queue. No second allocator and no new scheduler.
 pub(crate) fn elf_target() -> Option<u8> {
-    if RUNTIME_CPUS.load(Ordering::Acquire)<2 || RUNTIME_SEQ.load(Ordering::Acquire)!=RUNTIME_TAG
-        || crate::ap_ring3::elf_busy() { return None; }
+    if crate::ap_ring3::elf_busy() {return None;}
+    let id=first_runtime_ap()?;
     let slot=&SLOTS[0];
-    if slot.completed.load(Ordering::Acquire)!=STOP || slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) { return None; }
-    let id=slot.id.load(Ordering::Acquire);
-    (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
+    if slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) {return None;}
+    Some(id)
 }
 pub(crate) fn first_runtime_ap()->Option<u8> {
-    if RUNTIME_CPUS.load(Ordering::Acquire)<2 || RUNTIME_SEQ.load(Ordering::Acquire)!=RUNTIME_TAG {return None;}
-    let id=SLOTS[0].id.load(Ordering::Acquire);
+    if RUNTIME_CPUS.load(Ordering::Acquire)<2 {return None;}
+    let completed=runtime_completed_command(RUNTIME_SEQ.load(Ordering::Acquire));
+    let slot=&SLOTS[0];
+    // Admission also works after a completed runtime probe, but never while
+    // a new probe command is outstanding. Publication separately requires HLT.
+    if slot.command.load(Ordering::Acquire)!=completed
+        || slot.completed.load(Ordering::Acquire)!=completed {return None;}
+    let id=slot.id.load(Ordering::Acquire);
     (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
 }
 pub(crate) fn has_runtime_ap() -> bool { RUNTIME_CPUS.load(Ordering::Acquire)>1 }

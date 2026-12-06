@@ -43,7 +43,9 @@ Manual P2-RUNTIME-7a candidate: explicit EXECAP path loads ordinary one-segment 
 
 Manual P2-RUNTIME-7a BUILD FAIL: 5ad510d8c055ef28bb2f0b1ff85147b983ea5c45, ZeroOS-logs-20261206-182105.zip, SHA256 11b487462f1c82721653e17a20759dd557a373d93a0233d8dc96b56b84dce249, CRC valid. Both build attempts report E0502 at src/user.rs:1927: mutable context borrow precedes whole-task permits_cpu check. No QEMU run or FULL result. Existing unused_unsafe warning.
 
-Manual P2-RUNTIME-7a-fix1 candidate: perform all whole-task and lease checks before mutably borrowing context, then verify XSAVE mode. All checks and runtime behavior retained; no feature additions. Rust build and FULL pending.
+Manual P2-RUNTIME-7a-fix1 FAIL: bc319121ea69478070980b256d1e9b15fc6749f9, ZeroOS-logs-20261206-182925.zip, SHA256 d52e9cb75c151db00b0e1bd2bb9fefc17caed41334a827baf1b46fb7d0bc8e91, CRC valid. SMART FULL 2/6 TCG, Rust release 14.11 s, smoke 316.59 s. Both 1-vCPU profiles PASS with explicit AP unavailable. All four SMP profiles fail at EXECAP /apps/hello.elf before publication, INVALID OR FULL and QMP timeout for SPAWN 1011. Six identical NVMe backing hashes and empty VM stderr. The earlier SMP probe completes two rounds and advances RUNTIME_SEQ beyond RUNTIME_TAG, whereas first_runtime_ap and elf_target require the original tag and AP worker requires boot STOP. This source-level mismatch explains the rejection.
+
+Manual P2-RUNTIME-7a-fix2 candidate: derive expected acknowledged mailbox command from actual runtime generation (STOP only for initial tag, otherwise current sequence). Check both command and completion before admission, HLT/idle and free mailbox before publication, and matching AP-local/global generation and wake count before execution. Preserve boot-only TLB qualification and all runtime/host gates. Split VFS, AP admission, ELF parsing and task allocation rejection diagnostics. No feature additions or new Rust/QEMU results claimed.
 
 Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
 <!-- zeroos-state-v1:end -->

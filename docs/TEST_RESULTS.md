@@ -1,3 +1,9 @@
+# P2-RUNTIME-7a-fix2 — runtime generation admission
+
+7a-fix1 (bc31912), ZeroOS-logs-20261206-182925.zip: FULL 2/6, build 14.11 s, smoke 316.59 s. Both single-CPU profiles pass; all SMP profiles reject EXECAP before publication after the two-round SMP probe. Six unchanged NVMe hashes, no VM stderr. Source inspection identifies boot-only generation checks on BSP/AP as inconsistent with the advanced runtime sequence. Candidate preserves exact command/completion, idle and wake checks using the current generation, with distinct rejection diagnostics. New build and runtime evidence pending.
+
+---
+
 # P2-RUNTIME-7a-fix1 — repair E0502
 
 7a (5ad510d) failed compilation twice in ZeroOS-logs-20261206-182105.zip. No runtime tests ran. Move whole-task validation before mutable context borrow, retaining exact lease/affinity/mode checks. New build and runtime evidence pending.

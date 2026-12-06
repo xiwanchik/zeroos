@@ -1901,9 +1901,15 @@ impl TaskTable {
     }
     pub(crate) fn spawn_ap_runtime(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64> {
         self.guard();
-        let apic=crate::smp::first_runtime_ap()?;
-        crate::elf::parse(raw)?; // bounded one-segment admission for 7a
-        let pid=self.spawn_runtime_elf(frames,raw)?;
+        let Some(apic)=crate::smp::first_runtime_ap() else {
+            serial::line("AP ELF REJECT: no acknowledged runtime AP");return None;
+        };
+        if crate::elf::parse(raw).is_none() {
+            serial::line("AP ELF REJECT: unsupported ELF image");return None;
+        }
+        let Some(pid)=self.spawn_runtime_elf(frames,raw) else {
+            serial::line("AP ELF REJECT: task allocation or CPU mode");return None;
+        };
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         if !t.pin_to(apic) {crate::halt();}
         t.ap_runtime=true;

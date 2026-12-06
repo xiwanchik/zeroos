@@ -155,6 +155,16 @@ assert 'if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}' in user
 assert 'self.ap_flight=Some(RuntimeFlight' in user and 'request_ap_cancel' in user
 assert 'tasks.spawn_ap_runtime(frames' in (r/'src/terminal.rs').read_text()
 assert 'TASK AP PREEMPT: 1012' in s and 'TASK AP PREEMPT: 1012' in linux
+# Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
+smp=(r/'src/smp.rs').read_text()
+assert 'fn runtime_completed_command(seq:u64)->u64' in smp
+assert 'if seq==RUNTIME_TAG {STOP} else {seq}' in smp
+assert 'runtime_completed_command(RUNTIME_SEQ.load(Ordering::Acquire))' in smp
+assert 'cmd!=completed || slot.completed.load(Ordering::Acquire)!=completed' in smp
+assert 'RUNTIME_SEQ.load(Ordering::Acquire)!=seq' in smp
+assert 'let id=first_runtime_ap()?' in smp
+assert 'slot.command.load(Ordering::Acquire)!=completed' in smp
+assert q.index("Wait-Guest 'SMP_RUNTIME_PROBE_OK'")<q.index("            Test-ApRuntime")
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

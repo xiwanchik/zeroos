@@ -553,9 +553,11 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             let path=line.get(7..).unwrap_or("");
                             let read=if path.starts_with("/apps/") {crate::vfs::read_boot_app(path,&mut read_buffer)}
                                 else {storage.read(path,&mut read_buffer)};
-                            if let Some(pid)=read.ok().and_then(|n|tasks.spawn_ap_runtime(frames,&read_buffer[..n])) {
-                                console.write("TASK AP SPAWN: ");console.number(pid);console.line("");
-                            } else {console.line("TASK AP SPAWN: INVALID OR FULL");}
+                            if let Ok(n)=read {
+                                if let Some(pid)=tasks.spawn_ap_runtime(frames,&read_buffer[..n]) {
+                                    console.write("TASK AP SPAWN: ");console.number(pid);console.line("");
+                                } else {console.line("TASK AP SPAWN: INVALID OR FULL");}
+                            } else {console.line("TASK AP SPAWN: VFS READ FAILED");}
                         }
                     }
                     Command::Ps => {
