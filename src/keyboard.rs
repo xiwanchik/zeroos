@@ -3,21 +3,17 @@ use core::{arch::{asm,naked_asm,x86_64::__cpuid},ptr::{addr_of,read_volatile,wri
 const IRQ_VECTOR:u8=0x55;
 const MOUSE_VECTOR:u8=0x56;
 const IOAPIC:u64=0xfec0_0000;
-const CAPACITY:u64=128;
-// Single producer (BSP IRQ1) and single consumer (BSP with IF=0).
+const CAPACITY:u64=256;
+// Both IRQ gates serialize on the same BSP (IF=0); one ordered FIFO and one BSP consumer.
 static HEAD:AtomicU64=AtomicU64::new(0);
 static TAIL:AtomicU64=AtomicU64::new(0);
 static DROPS:AtomicU64=AtomicU64::new(0);
 static USER_HITS:AtomicU64=AtomicU64::new(0);
-static mut RAW:[u16;128]=[0;128];
+static mut RAW:[u16;256]=[0;256];
 static mut LIVE_REPORTED:bool=false;
 static mut USER_REPORTED:bool=false;
-// Same BSP, separate raw queues until the decoded event layer (P2-RUNTIME-6).
-static AUX_HEAD:AtomicU64=AtomicU64::new(0);
-static AUX_TAIL:AtomicU64=AtomicU64::new(0);
-static AUX_DROPS:AtomicU64=AtomicU64::new(0);
+// Separate CPL3 accounting, shared FIFO. Bit 9 identifies the aux channel.
 static AUX_USER_HITS:AtomicU64=AtomicU64::new(0);
-static mut AUX_RAW:[u16;128]=[0;128];
 static mut AUX_LIVE_REPORTED:bool=false;
 static mut AUX_USER_REPORTED:bool=false;
 
@@ -33,7 +29,7 @@ unsafe extern "efiapi" fn keyboard_irq() {
         "mov dx,0x60","in al,dx","movzx ecx,al",
         "test r8b,0xc0","jz 1f","or ecx,0x100","1:",
         "mov rax,[rip + {head}]","mov r9,rax","sub r9,[rip + {tail}]",
-        "cmp r9,128","jae 3f","and eax,127",
+        "cmp r9,256","jae 3f","and eax,255",
         "lea r10,[rip + {raw}]","mov [r10 + rax*2],cx",
         "inc qword ptr [rip + {head}]",
         "test byte ptr [rsp + 56],3","jz 4f",
@@ -48,17 +44,17 @@ unsafe extern "efiapi" fn keyboard_irq() {
     );
 }
 
-// IRQ12 reads only auxiliary OBF. Separate vector and byte accounting.
+// IRQ12 reads only auxiliary OBF. Same FIFO, distinct source tag.
 #[unsafe(naked)]
 unsafe extern "efiapi" fn mouse_irq() {
     naked_asm!(
         "push rax","push rcx","push rdx","push r8","push r9","push r10",
         "mov dx,0x64","in al,dx","test al,1","jz 4f",
         "test al,0x20","jz 4f","mov r8b,al",
-        "mov dx,0x60","in al,dx","movzx ecx,al",
+        "mov dx,0x60","in al,dx","movzx ecx,al","or ecx,0x200",
         "test r8b,0xc0","jz 1f","or ecx,0x100","1:",
         "mov rax,[rip + {head}]","mov r9,rax","sub r9,[rip + {tail}]",
-        "cmp r9,128","jae 3f","and eax,127",
+        "cmp r9,256","jae 3f","and eax,255",
         "lea r10,[rip + {raw}]","mov [r10 + rax*2],cx",
         "inc qword ptr [rip + {head}]",
         "test byte ptr [rsp + 56],3","jz 4f",
@@ -68,7 +64,7 @@ unsafe extern "efiapi" fn mouse_irq() {
         "mov dword ptr [rax + 0xb0],0","jmp 6f",
         "5:","mov ecx,0x80b","xor eax,eax","xor edx,edx","wrmsr",
         "6:","pop r10","pop r9","pop r8","pop rdx","pop rcx","pop rax","iretq",
-        head=sym AUX_HEAD,tail=sym AUX_TAIL,raw=sym AUX_RAW,drops=sym AUX_DROPS,user=sym AUX_USER_HITS,
+        head=sym HEAD,tail=sym TAIL,raw=sym RAW,drops=sym DROPS,user=sym AUX_USER_HITS,
         base=sym crate::timer::MMIO_BASE,
     );
 }
@@ -202,18 +198,36 @@ fn irq_marker(marker:&str) {
     crate::serial::line("");
     crate::serial::line(marker);
 }
-pub fn dequeue_byte() -> Option<(bool,u8,bool)> {
+pub(crate) enum Raw {Byte{aux:bool,byte:u8,valid:bool},Reset}
+pub(crate) fn pending()->bool {
+    HEAD.load(Ordering::Acquire)!=TAIL.load(Ordering::Relaxed) || DROPS.load(Ordering::Relaxed)!=0
+}
+pub(crate) fn dequeue_byte()->Option<Raw> {
     unsafe {
         if DROPS.swap(0,Ordering::Relaxed)!=0 {
             TAIL.store(HEAD.load(Ordering::Acquire),Ordering::Release);
+            // Shared stream lost ordering: reset both decoders and queued events.
             irq_marker("ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW");
-            return Some((false,0,false));
+            irq_marker("ZEROOS_P2_MOUSE_IRQ_OVERFLOW");
+            return Some(Raw::Reset);
         }
         let tail=TAIL.load(Ordering::Relaxed);
-        if tail!=HEAD.load(Ordering::Acquire) {
-            let item=read_volatile(addr_of!(RAW).cast::<u16>().add((tail%CAPACITY) as usize));
-            TAIL.store(tail.wrapping_add(1),Ordering::Release);
-            if item&0x100==0 {
+        if tail==HEAD.load(Ordering::Acquire) {return None;}
+        let item=read_volatile(addr_of!(RAW).cast::<u16>().add((tail%CAPACITY) as usize));
+        TAIL.store(tail.wrapping_add(1),Ordering::Release);
+        let aux=item&0x200!=0;
+        let valid=item&0x100==0;
+        if valid {
+            if aux {
+                if !AUX_LIVE_REPORTED {
+                    AUX_LIVE_REPORTED=true;
+                    irq_marker("ZEROOS_P2_MOUSE_IRQ_LIVE_OK");
+                }
+                if !AUX_USER_REPORTED && AUX_USER_HITS.load(Ordering::Relaxed)!=0 {
+                    AUX_USER_REPORTED=true;
+                    irq_marker("ZEROOS_P2_MOUSE_IRQ_USER_OK");
+                }
+            } else {
                 if !LIVE_REPORTED {
                     LIVE_REPORTED=true;
                     irq_marker("ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK");
@@ -223,28 +237,8 @@ pub fn dequeue_byte() -> Option<(bool,u8,bool)> {
                     irq_marker("ZEROOS_P2_KEYBOARD_IRQ_USER_OK");
                 }
             }
-            return Some((false,item as u8,item&0x100==0));
         }
-        if AUX_DROPS.swap(0,Ordering::Relaxed)!=0 {
-            AUX_TAIL.store(AUX_HEAD.load(Ordering::Acquire),Ordering::Release);
-            irq_marker("ZEROOS_P2_MOUSE_IRQ_OVERFLOW");
-            return Some((true,0,false));
-        }
-        let tail=AUX_TAIL.load(Ordering::Relaxed);
-        if tail==AUX_HEAD.load(Ordering::Acquire) {return None;}
-        let item=read_volatile(addr_of!(AUX_RAW).cast::<u16>().add((tail%CAPACITY) as usize));
-        AUX_TAIL.store(tail.wrapping_add(1),Ordering::Release);
-        if item&0x100==0 {
-            if !AUX_LIVE_REPORTED {
-                AUX_LIVE_REPORTED=true;
-                irq_marker("ZEROOS_P2_MOUSE_IRQ_LIVE_OK");
-            }
-            if !AUX_USER_REPORTED && AUX_USER_HITS.load(Ordering::Relaxed)!=0 {
-                AUX_USER_REPORTED=true;
-                irq_marker("ZEROOS_P2_MOUSE_IRQ_USER_OK");
-            }
-        }
-        Some((true,item as u8,item&0x100==0))
+        Some(Raw::Byte{aux,byte:item as u8,valid})
     }
 }
 pub struct Decoder { shift: u8, caps: bool, extended: bool, pause: u8 }

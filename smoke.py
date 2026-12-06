@@ -49,6 +49,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 if p.poll() is not None: break
                 time.sleep(.1)
         print(result)
+        for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_MOUSE_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK'):
+            if result.splitlines().count(marker)!=1:
+                raise RuntimeError('missing input event qualification: '+marker)
         for marker in ('ZEROOS_P2_KEYBOARD_IRQ_READY','ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK','ZEROOS_P2_KEYBOARD_IRQ_USER_OK','ZEROOS_P2_MOUSE_IRQ_READY','ZEROOS_P2_MOUSE_IRQ_LIVE_OK','ZEROOS_P2_MOUSE_IRQ_USER_OK'):
             if result.splitlines().count(marker)!=1:
                 raise RuntimeError('missing hardware keyboard IRQ evidence: '+marker)

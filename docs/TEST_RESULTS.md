@@ -1,3 +1,9 @@
+# P2-RUNTIME-6 — ordered input event queue
+
+5b-fix1 accepted (5faa55e), ZeroOS-logs-20261206-174330.zip: FULL 6/6, build 17.76 s, smoke 271.29 s, exact keyboard and mouse READY/LIVE/USER in all six profiles, no overflow and empty VM stderr. Candidate combines raw IRQ order, bounded decoded FIFO, decoder reset, serial fallback and real HLT input wake evidence. No new runtime results claimed.
+
+---
+
 # P2-RUNTIME-5b-fix1 — IRQ evidence line framing
 
 5b FAIL (46e65ed), ZeroOS-logs-20261206-171512.zip: FULL 0/6; build 18.77 s, smoke 269.75 s. Both IRQ paths delivered bytes in all six VMs including CPL3, all QMP scenarios completed, no overflow, six unchanged NVMe hashes, no VM stderr. The exact mouse LIVE gate rejected the terminal-prefixed line in every profile. Candidate emits standalone lines for IRQ evidence and explicitly requires exact keyboard/mouse USER and mouse LIVE lines in FULL. No handler changes. New Rust/QEMU results pending.

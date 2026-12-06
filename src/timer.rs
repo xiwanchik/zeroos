@@ -283,9 +283,9 @@ pub(crate) unsafe fn stop_smp_preempt(index: usize) {
 /// a scheduler. IF is enabled only across HLT and restored to zero before
 /// touching any device, user context, or DMA mapping. The existing timer IRQ
 /// acknowledges the LAPIC and preserves all registers it modifies.
-pub(crate) struct Idle { pub wakes: u64, pub elapsed_tsc: u64 }
+pub(crate) struct Idle { pub wakes: u64, pub elapsed_tsc: u64, input_wake_reported:bool }
 impl Idle {
-    pub const fn new() -> Self { Self { wakes: 0, elapsed_tsc: 0 } }
+    pub const fn new() -> Self { Self { wakes: 0, elapsed_tsc: 0, input_wake_reported:false } }
     pub fn wait(&mut self) {
         unsafe {
             let reload = CAL_RELOAD;
@@ -300,11 +300,18 @@ impl Idle {
             let start = tsc();
             apic.write(LVT_TIMER, VECTOR as u32);
             apic.write(INITIAL, reload / 5);
+            let input_before=crate::keyboard::pending();
             // STI's interrupt shadow closes the interrupt-before-HLT race.
             asm!("sti", "hlt", "cli", options(nostack));
             apic.write(LVT_TIMER, MASK | VECTOR as u32);
             apic.write(INITIAL, 0);
             let elapsed = tsc().wrapping_sub(start);
+            if !self.input_wake_reported && !input_before && crate::keyboard::pending()
+                && TICKS.load(Ordering::Relaxed)==before {
+                self.input_wake_reported=true;
+                serial::line("");
+                serial::line("ZEROOS_P2_INPUT_IRQ_WAKE_OK");
+            }
             // A spurious/other interrupt may wake HLT; count only timer IRQs.
             if TICKS.load(Ordering::Relaxed) != before && elapsed != 0 {
                 self.wakes = self.wakes.saturating_add(1);

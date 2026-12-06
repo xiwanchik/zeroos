@@ -57,6 +57,10 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             }
         }
     }
+    foreach ($marker in @('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK')) {
+        if ([regex]::Matches($Data,('(?m)^'+$marker+'\r?$')).Count -ne 1) {return $false}
+    }
+    if ($effectiveMode -eq 'FULL' -and [regex]::Matches($Data,'(?m)^ZEROOS_P2_INPUT_MOUSE_OK\r?$').Count -ne 1) {return $false}
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

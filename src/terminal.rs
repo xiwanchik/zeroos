@@ -159,8 +159,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     if ps2 && !keyboard::enable_irq(mouse_ready) {
         serial::line("KEYBOARD_IRQ_SELF_TEST_FAILED");crate::halt();
     }
-    let mut keys = keyboard::Decoder::new();
-    let mut mouse_decoder = mouse::Decoder::new();
+    if !crate::input::self_test() {serial::line("INPUT_QUEUE_SELF_TEST_FAILED");crate::halt();}
+    let mut events=crate::input::Input::new();
     let mut console = Console::new(frame);
     let (width,height) = console.frame.map(|f| f.dimensions()).unwrap_or((640,480));
     let mut pointer = mouse::Pointer::new(width,height);
@@ -282,103 +282,95 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 Err(())=>{ serial::line("RUNTIME_TLB_FAILED"); crate::halt(); },
             }
         }
-        let mut incoming = None;
-        let mut raw_input = false;
-        if ps2 {
-            if let Some((aux,byte,valid)) = keyboard::dequeue_byte() {
-                raw_input = true;
-                if aux {
-                    if !valid { mouse_decoder.reset(); }
-                    else if mouse_ready {
-                        if let Some(p) = mouse_decoder.feed(byte) {
-                            let old = (pointer.x,pointer.y,pointer.buttons);
-                            if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
-                            pointer.apply_scaled(p,config.speed);
-                            if gfx_active { /* cursor only */ } else if settings_active {
-                                if old.2&1==0 && pointer.buttons&1!=0 {
-                                    if let (Some(f),Some(l))=(console.frame,settings_layout){
-                                        let action=l.hit(pointer.x,pointer.y);
-                                        if action!=settings::Action::None {let status=settings::input(&mut config,action,storage);if !l.draw(f,config,status){serial::line("SETTINGS_SELF_TEST_FAILED");crate::halt();}}
-                                    }
-                                }
-                            } else if files_active {
-                                if old.2&1==0 && pointer.buttons&1!=0 {
-                                    if let (Some(f),Some(l))=(console.frame,files_layout) {
-                                        if let Some(i)=l.hit(pointer.x,pointer.y,catalog.entries().len()) {
-                                            if !l.draw(f,catalog,Some(i)){serial::line("FILES_SELF_TEST_FAILED");crate::halt();}
-                                            serial::line(catalog.entries()[i].marker());
-                                        }
-                                    }
-                                }
-                            } else if apps_active {
-                                if old.2&1==0 && pointer.buttons&1!=0 {
-                                    if let (Some(f),Some(l))=(console.frame,apps_layout) {
-                                        match l.hit(pointer.x,pointer.y) {
-                                            applications::Action::Run=>{
-                                                if !registry.launch(frames,app) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
-                                                serial::line("APPS_LIVE_GUI_OK");
-                                            }
-                                            applications::Action::Back=>{apps_active=false;apps_resumed=true;console.restore();serial::line("APPS_LIVE_RETURN_OK");}
-                                            applications::Action::None=>{},
-                                        }
-                                    }
-                                }
-                            } else if let Some(manager) = wm.as_mut() {
-                                let before=*manager;
-                                let event=manager.input(pointer.x,pointer.y,old.2&1!=0,pointer.buttons&1!=0);
-                                if let (Some(f),Some(damage))=(console.frame,manager.damage(&before)) {
-                                    if !manager.draw(f.clipped(damage),frames.remaining()/256) {
-                                        serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();
-                                    }
-                                    if gpu.compositor_active(){
-                                        if gpu.update_compositor(manager,damage,frames.remaining()/256){
-                                            gpu_cursor(&pointer);serial::line("VIRTIO_GPU_COMPOSITOR_UPDATE_OK");
-                                        }else{serial::line("VIRTIO GPU COMPOSITOR UPDATE FAILED; GOP remains active");}
-                                    }
-                                    let exposed=manager.exposed_probe(&before,f,damage);
-                                    if exposed==Some(false) {serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();}
-                                    if !compositor_reported && event==windows::Event::Changed && exposed==Some(true) {
-                                        let full=width*height;
-                                        if damage.area()==0 || damage.area()>=full {serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();}
-                                        serial::write("COMPOSITOR DAMAGE PIXELS: ");serial::number(damage.area() as u64);serial::line("");
-                                        serial::write("COMPOSITOR SCREEN PIXELS: ");serial::number(full as u64);serial::line("");
-                                        serial::line("COMPOSITOR_LIVE_PARTIAL_SELF_TEST_OK");
-                                        compositor_reported=true;
-                                    }
-                                }
-                                if let Some(marker)=event.marker() {serial::line(marker);}
-                            } else if desktop_active && old.2 & 1 == 0 && pointer.buttons & 1 != 0 {
-                                if let (Some(f),Some(l)) = (console.frame,layout) {
-                                    match l.hit(pointer.x,pointer.y) {
-                                        desktop::Action::Info => {
-                                            if !l.draw(f,true,frames.remaining()/256) { serial::line("DESKTOP_SELF_TEST_FAILED"); crate::halt(); }
-                                            serial::line("DESKTOP_LIVE_INFO_OK");
-                                        }
-                                        desktop::Action::Terminal => {
-                                            desktop_active = false; resumed = true; console.restore();
-                                            serial::line("DESKTOP_LIVE_TERMINAL_OK");
-                                        }
-                                        desktop::Action::None => {},
-                                    }
-                                }
-                            }
-                            if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
-                            if !moved && (old.0,old.1) != (pointer.x,pointer.y) {
-                                moved = true; serial::line("MOUSE_LIVE_MOVE_OK");
-                            }
-                            if !pressed && old.2 & 1 == 0 && pointer.buttons & 1 != 0 {
-                                pressed = true; serial::line("MOUSE_LIVE_PRESS_OK");
-                            }
-                            if pressed && !released && old.2 & 1 != 0 && pointer.buttons & 1 == 0 {
-                                released = true; serial::line("MOUSE_LIVE_RELEASE_OK");
-                            }
+        let mut incoming=None;
+        let raw_input=events.pump(ps2,mouse_ready);
+        match events.next() {
+            Some(crate::input::Event::Key(byte,_))=>incoming=Some(byte),
+            Some(crate::input::Event::Pointer(p))=>{
+            let old = (pointer.x,pointer.y,pointer.buttons);
+            if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
+            pointer.apply_scaled(p,config.speed);
+            if gfx_active { /* cursor only */ } else if settings_active {
+                if old.2&1==0 && pointer.buttons&1!=0 {
+                    if let (Some(f),Some(l))=(console.frame,settings_layout){
+                        let action=l.hit(pointer.x,pointer.y);
+                        if action!=settings::Action::None {let status=settings::input(&mut config,action,storage);if !l.draw(f,config,status){serial::line("SETTINGS_SELF_TEST_FAILED");crate::halt();}}
+                    }
+                }
+            } else if files_active {
+                if old.2&1==0 && pointer.buttons&1!=0 {
+                    if let (Some(f),Some(l))=(console.frame,files_layout) {
+                        if let Some(i)=l.hit(pointer.x,pointer.y,catalog.entries().len()) {
+                            if !l.draw(f,catalog,Some(i)){serial::line("FILES_SELF_TEST_FAILED");crate::halt();}
+                            serial::line(catalog.entries()[i].marker());
                         }
                     }
-                } else if valid { incoming = keys.feed(byte); }
-                else { keys = keyboard::Decoder::new(); }
+                }
+            } else if apps_active {
+                if old.2&1==0 && pointer.buttons&1!=0 {
+                    if let (Some(f),Some(l))=(console.frame,apps_layout) {
+                        match l.hit(pointer.x,pointer.y) {
+                            applications::Action::Run=>{
+                                if !registry.launch(frames,app) || !l.draw(f,&registry) {serial::line("APPS_SELF_TEST_FAILED");crate::halt();}
+                                serial::line("APPS_LIVE_GUI_OK");
+                            }
+                            applications::Action::Back=>{apps_active=false;apps_resumed=true;console.restore();serial::line("APPS_LIVE_RETURN_OK");}
+                            applications::Action::None=>{},
+                        }
+                    }
+                }
+            } else if let Some(manager) = wm.as_mut() {
+                let before=*manager;
+                let event=manager.input(pointer.x,pointer.y,old.2&1!=0,pointer.buttons&1!=0);
+                if let (Some(f),Some(damage))=(console.frame,manager.damage(&before)) {
+                    if !manager.draw(f.clipped(damage),frames.remaining()/256) {
+                        serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();
+                    }
+                    if gpu.compositor_active(){
+                        if gpu.update_compositor(manager,damage,frames.remaining()/256){
+                            gpu_cursor(&pointer);serial::line("VIRTIO_GPU_COMPOSITOR_UPDATE_OK");
+                        }else{serial::line("VIRTIO GPU COMPOSITOR UPDATE FAILED; GOP remains active");}
+                    }
+                    let exposed=manager.exposed_probe(&before,f,damage);
+                    if exposed==Some(false) {serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();}
+                    if !compositor_reported && event==windows::Event::Changed && exposed==Some(true) {
+                        let full=width*height;
+                        if damage.area()==0 || damage.area()>=full {serial::line("COMPOSITOR_SELF_TEST_FAILED");crate::halt();}
+                        serial::write("COMPOSITOR DAMAGE PIXELS: ");serial::number(damage.area() as u64);serial::line("");
+                        serial::write("COMPOSITOR SCREEN PIXELS: ");serial::number(full as u64);serial::line("");
+                        serial::line("COMPOSITOR_LIVE_PARTIAL_SELF_TEST_OK");
+                        compositor_reported=true;
+                    }
+                }
+                if let Some(marker)=event.marker() {serial::line(marker);}
+            } else if desktop_active && old.2 & 1 == 0 && pointer.buttons & 1 != 0 {
+                if let (Some(f),Some(l)) = (console.frame,layout) {
+                    match l.hit(pointer.x,pointer.y) {
+                        desktop::Action::Info => {
+                            if !l.draw(f,true,frames.remaining()/256) { serial::line("DESKTOP_SELF_TEST_FAILED"); crate::halt(); }
+                            serial::line("DESKTOP_LIVE_INFO_OK");
+                        }
+                        desktop::Action::Terminal => {
+                            desktop_active = false; resumed = true; console.restore();
+                            serial::line("DESKTOP_LIVE_TERMINAL_OK");
+                        }
+                        desktop::Action::None => {},
+                    }
+                }
             }
+            if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
+            if !moved && (old.0,old.1) != (pointer.x,pointer.y) {
+                moved = true; serial::line("MOUSE_LIVE_MOVE_OK");
+            }
+            if !pressed && old.2 & 1 == 0 && pointer.buttons & 1 != 0 {
+                pressed = true; serial::line("MOUSE_LIVE_PRESS_OK");
+            }
+            if pressed && !released && old.2 & 1 != 0 && pointer.buttons & 1 == 0 {
+                released = true; serial::line("MOUSE_LIVE_RELEASE_OK");
+            }
+            },
+            None=>{},
         }
-        let incoming = incoming.or_else(serial::try_read);
         if let Some((mut phase,mut last,period,mut paused,mut count))=live {
             let now=unsafe{crate::timer::tsc()};
             let mut ok=true;

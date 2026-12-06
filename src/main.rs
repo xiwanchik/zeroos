@@ -35,6 +35,7 @@ mod terminal;
 mod applications;
 mod files;
 mod keyboard;
+mod input;
 mod mouse;
 mod desktop;
 mod windows;

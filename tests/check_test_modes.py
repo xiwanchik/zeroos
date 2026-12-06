@@ -31,9 +31,9 @@ def digest(path,blob):
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
-assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs"}
+assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -122,8 +122,10 @@ assert 'prepare_route(12,MOUSE_VECTOR,mouse_irq,destination)' in keyboard
 assert 'io_write(reg,io_read(reg)|(1<<16))' in keyboard
 assert 'io_write(reg+1,destination)' in keyboard
 assert keyboard.count('test byte ptr [rsp + 56],3')==2
-assert 'input(' not in keyboard.split('pub fn dequeue_byte()')[1].split('pub struct Decoder')[0]
-assert 'head=sym AUX_HEAD,tail=sym AUX_TAIL' in keyboard
+assert 'input(' not in keyboard.split('pub(crate) fn dequeue_byte()')[1].split('pub struct Decoder')[0]
+assert keyboard.count('head=sym HEAD,tail=sym TAIL,raw=sym RAW,drops=sym DROPS')==2
+assert '"or ecx,0x200"' in keyboard
+assert keyboard.count('"cmp r9,256","jae 3f","and eax,255"')==2
 assert 'keyboard::enable_irq(mouse_ready)' in (r/'src/terminal.rs').read_text()
 for device in ('KEYBOARD','MOUSE'):
     prefix='ZEROOS_P2_'+device+'_IRQ_'
@@ -138,6 +140,14 @@ for device in ('KEYBOARD','MOUSE'):
         assert f'irq_marker("ZEROOS_P2_{device}_IRQ_{suffix}");' in keyboard
 assert "IRQ qualification missing or duplicate: $marker" in s
 assert all('ZEROOS_P2_'+device+'_IRQ_USER_OK' in s for device in ('KEYBOARD','MOUSE'))
+# One ordered raw FIFO and a bounded decoded event queue; no silent overwrite.
+inp=(r/'src/input.rs').read_text()
+assert 'if self.len==CAPACITY {return false;}' in inp
+assert 'keyboard::Raw::Reset' in inp and 'serial::try_read()' in inp
+assert 'events.pump(ps2,mouse_ready)' in (r/'src/terminal.rs').read_text()
+assert 'TICKS.load(Ordering::Relaxed)==before' in (r/'src/timer.rs').read_text()
+for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_MOUSE_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK'):
+    assert marker in s and marker in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]
