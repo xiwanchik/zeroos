@@ -53,7 +53,19 @@ thread=(r/'src/thread.rs').read_text()
 runtime=(r/'src/runtime_context.rs').read_text()
 assert 'xsave64 [rcx + 640]' in thread and 'xrstor64 [r10 + 640]' in thread
 assert 'fxsave64 [rcx + 80]' in thread and 'fxrstor64 [rdx + 80]' in thread
-assert 'vinsertf128 ymm15' in thread and 'vextractf128 xmm0, ymm15, 1' in thread
+# All 64 qwords are assigned unique values, compared after the real switch,
+# and the caller's full register file is restored before returning.
+for i in range(16):
+    assert f'vmovdqu [rsp + {80+32*i}], ymm{i}' in thread
+    assert f'vmovdqu ymm{i}, [rsp + {592+32*i}]' in thread
+    assert f'vmovdqu [rsp + {592+32*i}], ymm{i}' in thread
+    assert f'vmovdqu ymm{i}, [rsp + {80+32*i}]' in thread
+assert 'cmp [rsp + 592 + r9 * 8], rax' in thread and thread.count('"cmp r9, 64"')==2
+assert 'ZEROOS_P2_XSTATE_ALL_YMM CPU=' in s and 'ZEROOS_P2_XSTATE_ALL_YMM CPU=' in linux
+for tag in (0x51ac000000000001,0xd1ac000000000001):
+    assert len({tag^i^24 for i in range(64)})==64
+    assert tag^24^24==tag
+assert 80+512==592 and 592+512<=1128 and 1128%16==8
 assert 'xstate_probe::with_extended(index,switch_round)' in runtime
 assert 'tag^phase as u64^0x8000_0000_0000_0000' in runtime
 assert all((tag+phase)!=(tag^phase^0x8000000000000000) for tag in (0x51ac000000000000,0x51ac000000010100) for phase in (1,2))

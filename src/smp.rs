@@ -673,7 +673,10 @@ impl RuntimeProbe {
                     if crate::runtime_context::xstate_mode(index)!=mode { return false; }
                     serial::write("ZEROOS_P2_XSTATE CPU="); serial::number(index as u64);
                     line(" MODE=",mode as u64);
-                    if mode==2 { line("ZEROOS_P2_XSTATE_SWITCH CPU=",index as u64); }
+                    if mode==2 {
+                        line("ZEROOS_P2_XSTATE_SWITCH CPU=",index as u64);
+                        line("ZEROOS_P2_XSTATE_ALL_YMM CPU=",index as u64);
+                    }
                 }
                 line("SMP RUNTIME CONTEXT CPUS: ",cpus as u64);
                 line("SMP RUNTIME CONTEXT SWITCHES: ",6*cpus as u64);

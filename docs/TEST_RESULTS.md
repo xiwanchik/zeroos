@@ -1,3 +1,9 @@
+# P2-RUNTIME-4h — all YMM registers in real cooperative switch
+
+Manual 4g accepted (7cc6c44), ZeroOS-logs-20261206-145806.zip: FULL 6/6, 8 productive AP timer slices after verified migration, Rust 14.24 s, smoke 264.05 s, six unchanged NVMe hashes. Candidate checks all 64 YMM qwords in the existing real cooperative switch probe and restores original registers. New instruction blocks assembled for COFF and ELF; new Rust/QEMU qualification pending. No broader state or phase closure claimed.
+
+---
+
 # P2-RUNTIME-4g — migrated AP extended timer candidate
 
 Manual 4f accepted (5fc7d4c), ZeroOS-logs-20261206-144831.zip: FULL 6/6, two verified migrations CPU0->CPU1, same root, six frames reclaimed each; Rust 22.70 s, smoke 270.52 s. Candidate extends PID46 with four productive real AP timer IRQ suspensions, verifies saved YMM15 and private progress, preserves exact migration ACK and reclaim. Payload Clang assembled, offsets 34/73/93, no relocations. No new Rust/QEMU results claimed.

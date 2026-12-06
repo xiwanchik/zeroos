@@ -58,6 +58,11 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($switchRows.Count -ne 2*$Cpus) { return $false }
         for ($i=0; $i -lt $switchRows.Count; $i++) { if ($switchRows[$i] -ne ($i % $Cpus)) { return $false } }
     } elseif ($switchRows.Count -ne 0) { return $false }
+    $ymmRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_ALL_YMM CPU=([0-9]+)\r?$') | ForEach-Object { [int]$_.Groups[1].Value })
+    if ($xsMode -ceq '2') {
+        if ($ymmRows.Count -ne 2*$Cpus) { return $false }
+        for ($i=0; $i -lt $ymmRows.Count; $i++) { if ($ymmRows[$i] -ne ($i % $Cpus)) { return $false } }
+    } elseif ($ymmRows.Count -ne 0) { return $false }
     $userXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_OK\r?$').Count
     $userTimerXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_TIMER_OK\r?$').Count
     $timerRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_TIMER PID=([0-9]+) SLICES=([0-9]+)\r?$'))

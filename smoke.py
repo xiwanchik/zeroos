@@ -72,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise RuntimeError('invalid per-CPU XSAVE/AVX evidence: MODE=2 required')
         if re.findall(r'(?m)^ZEROOS_P2_XSTATE_SWITCH CPU=(\d+)\r?$', result)!=['0','1','0','1']:
             raise RuntimeError('missing real extended context switch evidence')
+        if re.findall(r'(?m)^ZEROOS_P2_XSTATE_ALL_YMM CPU=(\d+)\r?$', result)!=['0','1','0','1']:
+            raise RuntimeError('missing all-register YMM context switch evidence')
         if result.splitlines().count('ZEROOS_P2_USER_XSTATE_OK')!=1:
             raise RuntimeError('missing scoped BSP user XSAVE evidence')
         timer_rows=re.findall(r'(?m)^ZEROOS_P2_USER_XSTATE_TIMER PID=(\d+) SLICES=(\d+)\r?$',result)
