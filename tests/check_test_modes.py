@@ -190,6 +190,15 @@ assert 'tasks.spawn_scheduled_elf(frames' in (r/'src/terminal.rs').read_text()
 assert 'Command::ExecBsp' in (r/'src/terminal.rs').read_text()
 assert 'ZEROOS_P2_EXEC_ADMIT PID=' in user and 'ZEROOS_P2_EXEC_ADMIT PID=' in s and 'ZEROOS_P2_EXEC_ADMIT PID=' in linux
 assert q.count('Test-AutoRuntime')==3
+# Measurement contracts: real successful dispatches and coherent local HLT snapshots.
+assert 'const PERF_SAMPLES:usize=64' in user
+assert 'self.perf[0].add(ready_since,dispatch_tsc)' in user
+assert 'self.perf[index].add(t.ready_since,dispatch_tsc)' in user
+assert 'ticks[..n].sort_unstable()' in user and '(n*p+99)/100-1' in user
+assert 'ZEROOS_P2_PERF_CPU CPU=' in user and 'ZEROOS_P2_PERF_CPU CPU=' in s and 'ZEROOS_P2_PERF_CPU CPU=' in linux
+assert 'RUNTIME_IDLE[index].store(timer::pack_idle' in (r/'src/smp.rs').read_text()
+assert 'self.hlt_tsc=self.hlt_tsc.saturating_add' in (r/'src/timer.rs').read_text()
+assert "Wait-Guest 'ZEROOS_P2_PERF_END'" in q
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

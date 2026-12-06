@@ -96,6 +96,15 @@ with tempfile.TemporaryDirectory() as tmp:
         tail=result[last_progress:]
         if any(len(re.findall(rf'(?m)^(?:zero> )?TASK {pid} CANCELLED\r?$',tail))!=1 for pid in (1018,1019)) or not re.search(r'TASK REAPED: 2\r?\n[\s\S]*TASK TABLE EMPTY',tail):
             raise RuntimeError('EXEC task table not drained')
+        clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
+        perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
+        ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))
+        if len(clocks)!=1 or len(ends)!=1 or len(perf)!=2:
+            raise RuntimeError('missing scheduler measurements')
+        for index,row in enumerate(perf):
+            cpu,apic,n,total,p50,p95,p99,elapsed,idle=map(int,row.groups())
+            if not (clocks[0].start()<row.start()<ends[0].start() and cpu==index and apic==int(bsp_rows[0] if index==0 else ap_rows[0][0]) and 16<=n==min(64,total) and 0<=p50<=p95<=p99 and p99>0 and elapsed>0 and 1<=idle<=1000):
+                raise RuntimeError('invalid scheduler measurements: '+row[0])
         if 'ZEROOS_P2_AP_REBALANCE ' in result:
             raise RuntimeError('unexpected migration with only one AP')
         if 'ZEROOS_P2_AP_PARALLEL_OK' in result:

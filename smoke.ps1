@@ -161,6 +161,24 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         }
         if ($tail -notmatch ("(?s)TASK REAPED: $count\r?\n.*TASK TABLE EMPTY")) {return $false}
     }
+    if ($effectiveMode -eq 'FULL') {
+        $clock=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9][0-9]*)\r?$'))
+        $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF_CPU CPU=([0-9]+) APIC=([0-9]+) N=([0-9]+) TOTAL=([0-9]+) P50_US=([0-9]+) P95_US=([0-9]+) P99_US=([0-9]+) ELAPSED_US=([0-9]+) IDLE_PERMILLE=([0-9]+)\r?$'))
+        $end=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF_END\r?$'))
+        if ($clock.Count -ne 1 -or $end.Count -ne 1 -or $rows.Count -ne $Cpus) {return $false}
+        $perfIds=@()
+        for ($i=0;$i -lt $Cpus;$i++) {
+            $r=$rows[$i]
+            $n=[uint64]$r.Groups[3].Value; $total=[uint64]$r.Groups[4].Value
+            $p50=[uint64]$r.Groups[5].Value; $p95=[uint64]$r.Groups[6].Value; $p99=[uint64]$r.Groups[7].Value
+            if ($r.Index -le $clock[0].Index -or $r.Index -ge $end[0].Index -or
+                [int]$r.Groups[1].Value -ne $i -or $n -lt 16 -or $n -ne [Math]::Min([uint64]64,$total) -or
+                $p50 -gt $p95 -or $p95 -gt $p99 -or $p99 -eq 0 -or
+                [uint64]$r.Groups[8].Value -eq 0 -or [int]$r.Groups[9].Value -lt 1 -or [int]$r.Groups[9].Value -gt 1000) {return $false}
+            $perfIds+=[int]$r.Groups[2].Value
+        }
+        if (@($perfIds|Sort-Object -Unique).Count -ne $Cpus -or $perfIds[0] -ne $bsp) {return $false}
+    }
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

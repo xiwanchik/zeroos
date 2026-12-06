@@ -130,6 +130,8 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 if ([int]$row.Groups[1].Value -eq $bsp) {Wait-Guest "TASK ELF PREEMPT: $id"}
                 else {$apPids+= $id; Wait-Guest "TASK AP PREEMPT: $id"}
             }
+            # Keep all ordinary workers runnable long enough for real samples.
+            Start-Sleep -Milliseconds 800
             $data=Get-Content -LiteralPath $Log -Raw
             $reapCount=[regex]::Matches($data,("(?m)^TASK REAPED: $count\r?$")).Count
             $emptyCount=[regex]::Matches($data,'(?m)^TASK TABLE EMPTY\r?$').Count
@@ -140,6 +142,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK REAPED: $count" ($reapCount+1)
             foreach ($id in $apPids) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
+            Send-Keys @('p','e','r','f','ret'); Wait-Guest 'ZEROOS_P2_PERF_END'
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"

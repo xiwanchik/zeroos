@@ -269,6 +269,7 @@ def exercise(port, log):
                 wait_guest(f'TASK ELF SPAWN: {pid}')
                 wait_guest(f'ZEROOS_P2_EXEC_ADMIT PID={pid} APIC=')
                 wait_guest(f'TASK {"ELF" if pid==1018 else "AP"} PREEMPT: {pid}')
+            time.sleep(.8)
             data=log.read_text(encoding='ascii',errors='replace').splitlines()
             reaps=data.count('TASK REAPED: 2')
             empty=data.count('TASK TABLE EMPTY')
@@ -277,6 +278,7 @@ def exercise(port, log):
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',reaps+1)
             wait_guest('TASK AP RECLAIM_OK PID=1019')
             keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
+            keyseq((*'perf','ret'));wait_guest('ZEROOS_P2_PERF_END')
 
 
 

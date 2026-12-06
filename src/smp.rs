@@ -175,6 +175,12 @@ impl Slot { const fn new() -> Self { Self { ready: AtomicU64::new(0), id: Atomic
 #[repr(C, align(64))]
 struct Shared { go: AtomicU64, total: AtomicU64, root: AtomicU64, pat: AtomicU64, policy: AtomicU64, alias: AtomicU64 }
 static SLOTS: [Slot; MAX_CPUS-1] = [const { Slot::new() }; MAX_CPUS-1];
+// Separate from the assembly-visible Slot layout. AP writes a coherent
+// packed snapshot after each completed HLT, measured on its own local TSC.
+static RUNTIME_IDLE:[AtomicU64;MAX_CPUS]=[const {AtomicU64::new(0)};MAX_CPUS];
+pub(crate) fn runtime_idle_snapshot(index:usize)->u64 {
+    RUNTIME_IDLE.get(index).map_or(0,|v|v.load(Ordering::Acquire))
+}
 static SHARED: Shared = Shared { go: AtomicU64::new(0), total: AtomicU64::new(0), root: AtomicU64::new(0), pat: AtomicU64::new(0), policy: AtomicU64::new(0), alias: AtomicU64::new(0) };
 #[repr(align(16))]
 struct Stacks([[u8; STACK_SIZE]; MAX_CPUS-1]);
@@ -447,12 +453,19 @@ fn rust_worker(slot: &Slot, base: u64, id: u8) -> ! {
 // STOP acknowledgement proves all boot jobs ended; runtime idle remains interruptible.
 fn runtime_worker(slot: &Slot, id: u8, mut wake_seen: u64, rate: u64) -> ! {
     let mut seq = RUNTIME_TAG;
+    let index=unsafe {(slot as *const Slot).offset_from(SLOTS.as_ptr()) as usize}+1;
+    let epoch=unsafe {timer::tsc()};
+    let mut hlt_ticks=0u64;
     loop {
         unsafe { asm!("cli", options(nostack)); }
         if WAKE_HITS[id as usize].load(Ordering::Acquire) == wake_seen {
+            let start=unsafe {timer::tsc()};
             slot.idle_entries.fetch_add(1, Ordering::Release);
             unsafe { asm!("sti", "hlt", options(nostack)); }
+            let end=unsafe {timer::tsc()};
             slot.idle_returns.fetch_add(1, Ordering::Release);
+            hlt_ticks=hlt_ticks.saturating_add(end.wrapping_sub(start));
+            RUNTIME_IDLE[index].store(timer::pack_idle(hlt_ticks,end.wrapping_sub(epoch),rate),Ordering::Release);
             continue;
         }
         unsafe { asm!("sti", options(nostack)); }

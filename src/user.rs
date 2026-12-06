@@ -655,7 +655,7 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
-    last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease> }
+    last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64 }
 impl Task {
     // The controller owns affinity. A ready, unleased task may be pinned;
     // neither a running task nor a completed task can be reassigned.
@@ -693,6 +693,26 @@ fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | Proces
 const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
 #[derive(Clone,Copy)]
 struct RuntimeFlight {lease:ExecutionLease,since:u64,rate:u64,before:u64,cancel:bool}
+// Bounded rolling sample window. All timestamps are taken on the BSP,
+// including AP publication; no assumption of synchronized AP TSC offsets.
+const PERF_SAMPLES:usize=64;
+#[derive(Clone,Copy)]
+struct PerfLane {total:u64,ticks:[u64;PERF_SAMPLES]}
+impl PerfLane {
+    const fn new()->Self {Self{total:0,ticks:[0;PERF_SAMPLES]}}
+    fn add(&mut self,ready:u64,dispatch:u64) {
+        self.ticks[(self.total%PERF_SAMPLES as u64) as usize]=dispatch.saturating_sub(ready);
+        self.total=self.total.saturating_add(1);
+    }
+    fn percentiles(&self,rate:u64)->(usize,u64,u64,u64) {
+        let n=self.total.min(PERF_SAMPLES as u64) as usize;
+        if n==0 || rate==0 {return (0,0,0,0);}
+        let mut ticks=self.ticks;
+        ticks[..n].sort_unstable();
+        let rank=|p:usize|crate::timer::ticks_us(ticks[(n*p+99)/100-1],rate);
+        (n,rank(50),rank(95),rank(99))
+    }
+}
 pub struct TaskTable {
     slots: [Option<Task>; TASK_CAPACITY],
     next_pid: u64,
@@ -702,6 +722,7 @@ pub struct TaskTable {
     next_execution: u64,
     ap_flight:[Option<RuntimeFlight>;crate::smp::MAX_CPUS], ap_last_pid:[u64;crate::smp::MAX_CPUS],
     ap_overlap_reported:bool,
+    perf:[PerfLane;crate::smp::MAX_CPUS],
 }
 impl ProcessState {
     fn name(self) -> &'static str {
@@ -713,7 +734,7 @@ impl TaskTable {
     pub fn new() -> Self {
         Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
             kernel_root: unsafe { paging::current_cr3() },
-            controller_apic: execution_apic_id(), next_execution: 1, ap_flight:[None;crate::smp::MAX_CPUS], ap_last_pid:[0;crate::smp::MAX_CPUS], ap_overlap_reported:false }
+            controller_apic: execution_apic_id(), next_execution: 1, ap_flight:[None;crate::smp::MAX_CPUS], ap_last_pid:[0;crate::smp::MAX_CPUS], ap_overlap_reported:false, perf:[PerfLane::new();crate::smp::MAX_CPUS] }
     }
     fn guard(&self) {
         let flags: u64;
@@ -761,7 +782,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()} });
         self.next_pid = next;
         Some(pid)
     }
@@ -805,7 +826,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()} });
         self.next_pid = next;
         Some(pid)
     }
@@ -828,6 +849,7 @@ impl TaskTable {
             if ready {
                 t.blocked = None;
                 t.process.state = ProcessState::Ready;
+                t.ready_since=now;
                 if t.ap_runtime {serial::line("");}
                 serial::write("TASK WAKE: "); serial::number(t.process.pid); serial::line("");
             }
@@ -860,6 +882,8 @@ impl TaskTable {
         let Some(lease) = t.claim_execution(self.controller_apic, generation) else { crate::halt(); };
         self.next_execution = next;
         let timed = t.context.as_ref().is_some_and(|c| c.timed);
+        let ready_since=t.ready_since;
+        let dispatch_tsc=unsafe {crate::timer::tsc()};
         let before = if timed && !t.elf_task { unsafe { t.process.data() } } else { 0 };
         let ok = unsafe { if let Some(c) = t.context.as_mut() {
             let expected = cpu::task_entry_stack_top(index) - 40;
@@ -951,6 +975,8 @@ impl TaskTable {
         if !t.acknowledge_execution(lease, self.kernel_root) {
             serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt();
         }
+        if timed {self.perf[0].add(ready_since,dispatch_tsc);}
+        if t.process.state==ProcessState::Ready {t.ready_since=unsafe {crate::timer::tsc()};}
         self.last_pid = t.process.pid;
         Some((t.process.pid, if t.process.state == ProcessState::Ready {
             if timed { "PREEMPTED" } else { "YIELDED" }
@@ -1905,6 +1931,33 @@ impl TaskTable {
 // P2-RUNTIME-7b-2: least-loaded AP admission, independent round-robin
 // leases and idle-lane stealing of acknowledged contexts. BSP owns pages.
 impl TaskTable {
+    // Serial-only report; quantiles are nearest-rank over the last 64
+    // successful timed dispatches on each CPU, not hardware-entry latency.
+    pub(crate) fn report_perf(&self,bsp_idle:u64) {
+        self.guard();
+        let rate=unsafe {crate::timer::calibrated_tsc_rate()};
+        if rate==0 {serial::line("PERF CLOCK UNAVAILABLE");return;}
+        serial::line("");
+        serial::write("ZEROOS_P2_PERF TSC_HZ=");serial::number(rate);serial::line("");
+        for index in 0..crate::smp::MAX_CPUS {
+            let (id,packed)=if index==0 {(self.controller_apic,bsp_idle)}
+                else {
+                    let Some(id)=crate::smp::runtime_ap_id(index) else {continue;};
+                    (id,crate::smp::runtime_idle_snapshot(index))
+                };
+            let (n,p50,p95,p99)=self.perf[index].percentiles(rate);
+            serial::write("ZEROOS_P2_PERF_CPU CPU=");serial::number(index as u64);
+            serial::write(" APIC=");serial::number(id as u64);
+            serial::write(" N=");serial::number(n as u64);
+            serial::write(" TOTAL=");serial::number(self.perf[index].total);
+            serial::write(" P50_US=");serial::number(p50);
+            serial::write(" P95_US=");serial::number(p95);
+            serial::write(" P99_US=");serial::number(p99);
+            serial::write(" ELAPSED_US=");serial::number(packed>>10);
+            serial::write(" IDLE_PERMILLE=");serial::number(packed&1023);serial::line("");
+        }
+        serial::line("ZEROOS_P2_PERF_END");
+    }
     pub(crate) fn ap_runtime_busy(&self)->bool {
         self.ap_flight.iter().any(Option::is_some) || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
     }
@@ -2044,6 +2097,7 @@ impl TaskTable {
                 4=>ProcessState::Faulted,
                 _=>return Err(()),
             };
+            if t.process.state==ProcessState::Ready {t.ready_since=unsafe {crate::timer::tsc()};}
             let pid=key.pid;
             if finished(t.process.state) {t.ap_move=None;}
             if t.process.state==ProcessState::Ready && reply.reason==1 && unsafe {t.process.data()}>f.before {
@@ -2119,10 +2173,12 @@ impl TaskTable {
         let before=unsafe {t.process.data()};
         t.owner=Some(lease);
         t.process.state=ProcessState::Running;
+        let dispatch_tsc=unsafe {crate::timer::tsc()};
         if !crate::smp::post_elf(job) {
             // post_elf false is strictly before publication.
             t.owner=None;t.process.state=ProcessState::Ready;continue;
         }
+        self.perf[index].add(t.ready_since,dispatch_tsc);
         self.next_execution=next;
         self.ap_last_pid[index]=lease.pid;
         self.ap_flight[index]=Some(RuntimeFlight{lease,since:unsafe {crate::timer::tsc()},rate,before,cancel:false});

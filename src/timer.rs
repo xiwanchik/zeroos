@@ -283,9 +283,9 @@ pub(crate) unsafe fn stop_smp_preempt(index: usize) {
 /// a scheduler. IF is enabled only across HLT and restored to zero before
 /// touching any device, user context, or DMA mapping. The existing timer IRQ
 /// acknowledges the LAPIC and preserves all registers it modifies.
-pub(crate) struct Idle { pub wakes: u64, pub elapsed_tsc: u64, input_wake_reported:bool }
+pub(crate) struct Idle { pub wakes: u64, pub elapsed_tsc: u64, pub hlt_tsc:u64, input_wake_reported:bool }
 impl Idle {
-    pub const fn new() -> Self { Self { wakes: 0, elapsed_tsc: 0, input_wake_reported:false } }
+    pub const fn new() -> Self { Self { wakes: 0, elapsed_tsc: 0, hlt_tsc:0, input_wake_reported:false } }
     pub fn wait(&mut self) {
         unsafe {
             let reload = CAL_RELOAD;
@@ -302,7 +302,9 @@ impl Idle {
             apic.write(INITIAL, reload / 5);
             let input_before=crate::keyboard::pending();
             // STI's interrupt shadow closes the interrupt-before-HLT race.
+            let hlt_start=tsc();
             asm!("sti", "hlt", "cli", options(nostack));
+            self.hlt_tsc=self.hlt_tsc.saturating_add(tsc().wrapping_sub(hlt_start));
             apic.write(LVT_TIMER, MASK | VECTOR as u32);
             apic.write(INITIAL, 0);
             let elapsed = tsc().wrapping_sub(start);
@@ -320,4 +322,19 @@ impl Idle {
             }
         }
     }
+}
+
+
+// Same calibrated guest TSC used throughout P2. The packed atomic idle
+// snapshot carries elapsed microseconds and idle per-mille together, so BSP
+// cannot observe a mixed AP sample. HLT duration includes IRQ return overhead.
+pub(crate) fn ticks_us(ticks:u64,rate:u64)->u64 {
+    if rate==0 {return 0;}
+    ((ticks as u128*1_000_000)/rate as u128).min(u64::MAX as u128) as u64
+}
+pub(crate) fn pack_idle(hlt:u64,elapsed:u64,rate:u64)->u64 {
+    if elapsed==0 || rate==0 || hlt>elapsed {return 0;}
+    let us=ticks_us(elapsed,rate).min(u64::MAX>>10);
+    let per_mille=(hlt as u128*1000/elapsed as u128) as u64;
+    (us<<10)|per_mille
 }
