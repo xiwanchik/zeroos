@@ -1,5 +1,5 @@
 # QEMU monitor is loopback-only, used solely for simulated guest input.
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
     # Real PS/2 input remains mandatory. Use the original pacing for troubleshooting.
     $keyHold = 30; $keyGap = 60
     if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
@@ -143,6 +143,120 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             foreach ($id in $apPids) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
             Send-Keys @('p','e','r','f','ret'); Wait-Guest 'ZEROOS_P2_PERF_END'
+        }
+        # A snapshot reads only BSP-owned metadata and the latest acknowledged
+        # private-stack counter; no concurrent AP stack reads.
+        function Get-StressSnapshot {
+            $data=Get-Content -LiteralPath $Log -Raw
+            $occ=[regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS_END\r?$').Count
+            Send-Keys @('s','t','r','e','s','s','s','t','a','t','ret') | Out-Null
+            Wait-Guest 'ZEROOS_P2_STRESS_END' ($occ+1) | Out-Null
+            $data=Get-Content -LiteralPath $Log -Raw
+            $headers=@([regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS TSC=([0-9]+) RATE=([1-9][0-9]*) FREE=([0-9]+) KEYS=([0-9]+) MOUSE=([0-9]+) TASKS=([0-4])\r?$'))
+            if ($headers.Count -ne ($occ+1)) {throw 'Stress snapshot header mismatch'}
+            $h=$headers[-1]
+            $tail=$data.Substring($h.Index)
+            $end=[regex]::Match($tail,'(?m)^ZEROOS_P2_STRESS_END\r?$')
+            if (-not $end.Success) {throw 'Stress snapshot incomplete'}
+            $rows=@{}
+            foreach ($m in [regex]::Matches($tail.Substring(0,$end.Index),'(?m)^ZEROOS_P2_STRESS_TASK PID=([0-9]+) STATE=(READY|RUNNING|BLOCKED|EXITED|FAULTED|CANCELLED) APIC=([0-9]+) SLICES=([0-9]+) DATA=([0-9]+)\r?$')) {
+                $id=[int]$m.Groups[1].Value
+                if ($rows.ContainsKey($id)) {throw 'Duplicate stress task'}
+                $rows[$id]=@{State=$m.Groups[2].Value;Apic=[int]$m.Groups[3].Value;Slices=[uint64]$m.Groups[4].Value;Data=[uint64]$m.Groups[5].Value}
+            }
+            if ($rows.Count -ne [int]$h.Groups[6].Value) {throw 'Stress task count mismatch'}
+            return @{Tsc=[uint64]$h.Groups[1].Value;Rate=[uint64]$h.Groups[2].Value;Free=[uint64]$h.Groups[3].Value;Keys=[uint64]$h.Groups[4].Value;Mouse=[uint64]$h.Groups[5].Value;Rows=$rows}
+        }
+        function Send-StressKill([int]$id) {
+            Send-Keys (@('k','i','l','l','spc') + @($id.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret')) | Out-Null
+            Wait-Guest "TASK $id CANCELLED" | Out-Null
+        }
+        function Send-StressReap([int]$count) {
+            $occ=[regex]::Matches((Get-Content -LiteralPath $Log -Raw),("(?m)^TASK REAPED: $count\r?$")).Count
+            Send-Keys @('r','e','a','p','ret') | Out-Null
+            Wait-Guest "TASK REAPED: $count" ($occ+1) | Out-Null
+        }
+        function Send-StressElf([string]$name,[int]$id,[bool]$ap) {
+            $prefix=if ($ap) {@('e','x','e','c','a','p')} else {@('e','x','e','c')}
+            Send-Keys (@($prefix)+@('spc','slash','a','p','p','s','slash')+@($name.ToCharArray() | ForEach-Object {[string]$_})+@('dot','e','l','f','ret')) | Out-Null
+            if ($ap) {Wait-Guest "TASK AP SPAWN: $id" | Out-Null}
+            else {Wait-Guest "TASK ELF SPAWN: $id" | Out-Null}
+        }
+        function Test-Endurance {
+            $data=Get-Content -LiteralPath $Log -Raw
+            $cpus=[int]([regex]::Match($data,'(?m)^SMP ONLINE CPUS: ([124])\r?$').Groups[1].Value)
+            if ($cpus -notin @(1,2,4)) {throw 'Stress CPU count invalid'}
+            $admissions=@([regex]::Matches($data,'(?m)^ZEROOS_P2_EXEC_ADMIT PID=([0-9]+) APIC=[0-9]+ MODE=[12]\r?$'))
+            if ($admissions.Count -lt 2) {throw 'Stress preceding admission evidence missing'}
+            $next=[int]$admissions[-1].Groups[1].Value+1
+            $base=Get-StressSnapshot
+            if ($base.Rows.Count -ne 0) {throw 'Stress initial task table not empty'}
+            $workerCount=[Math]::Min(3,$cpus)
+            $workers=@()
+            foreach ($i in 1..$workerCount) {
+                $id=$next; $next++
+                Send-StressElf 'a' $id $false
+                $workers+=$id
+                $prefix=if ($i -eq 1) {'ELF'} else {'AP'}
+                Wait-Guest "TASK $prefix PREEMPT: $id" | Out-Null
+            }
+            $loaded=Get-StressSnapshot
+            if ($loaded.Rows.Count -ne $workerCount -or $loaded.Free -ne ($base.Free-6*$workerCount)) {throw 'Stress initial allocation mismatch'}
+            $cpuIds=@()
+            foreach ($id in $workers) {
+                if (-not $loaded.Rows.ContainsKey($id) -or $loaded.Rows[$id].State -notin @('READY','RUNNING') -or $loaded.Rows[$id].Data -eq 0) {throw 'Stress worker not running'}
+                $cpuIds+=$loaded.Rows[$id].Apic
+            }
+            if (@($cpuIds | Sort-Object -Unique).Count -ne $workerCount) {throw 'Stress initial placement mismatch'}
+            $previous=$loaded
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            $cycles=0
+            $guestSeconds=0.0
+            $onAp=($cpus -gt 1)
+            while ($clock.Elapsed.TotalSeconds -lt 1800 -or $guestSeconds -lt 1800 -or $cycles -lt 30) {
+                if ($clock.Elapsed.TotalSeconds -ge 2400) {throw 'Stress bounded duration exceeded'}
+                $sleepId=$next; $next++
+                Send-StressElf 'b' $sleepId $onAp
+                Wait-Guest "TASK BLOCK: $sleepId" | Out-Null
+                Wait-Guest "TASK WAKE: $sleepId" | Out-Null
+                $prefix=if ($onAp) {'AP'} else {'ELF'}
+                Wait-Guest "TASK $prefix PREEMPT: $sleepId" | Out-Null
+                Send-StressKill $sleepId
+                Send-StressReap 1
+                $faultId=$next; $next++
+                Send-StressElf 'fault' $faultId $onAp
+                if ($onAp) {Wait-Guest "TASK AP FAULT: $faultId VECTOR: 6" | Out-Null}
+                Send-Keys @('p','s','ret') | Out-Null
+                Wait-Guest "TASK $faultId FAULTED" | Out-Null
+                Send-StressReap 1
+                $exitId=$next; $next++
+                Send-StressElf 'hello' $exitId $onAp
+                Wait-Guest "TASK $prefix EXIT: $exitId STATUS: 1" | Out-Null
+                # With three persistent workers, free each transient slot
+                # before admitting the next one (the task table has 4 slots).
+                $dx=if ($cycles%2 -eq 0) {1} else {-1}
+                Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}} | Out-Null
+                Send-StressReap 1
+                $snap=Get-StressSnapshot
+                if ($snap.Rate -ne $loaded.Rate -or $snap.Tsc -le $previous.Tsc -or
+                    $snap.Free -ne $loaded.Free -or $snap.Rows.Count -ne $workerCount -or
+                    $snap.Keys -le $previous.Keys -or $snap.Mouse -le $previous.Mouse) {throw 'Stress clock/input/memory invariant failed'}
+                foreach ($id in $workers) {
+                    if (-not $snap.Rows.ContainsKey($id) -or $snap.Rows[$id].State -notin @('READY','RUNNING') -or
+                        $snap.Rows[$id].Slices -le $previous.Rows[$id].Slices -or
+                        $snap.Rows[$id].Data -le $previous.Rows[$id].Data) {throw "Stress worker stalled or faulted: $id"}
+                }
+                $previous=$snap
+                $cycles++
+                $guestSeconds=($snap.Tsc-$loaded.Tsc)/[double]$loaded.Rate
+                if ($cycles%10 -eq 0) {Write-Host ("P2 ENDURANCE CPU={0} cycles={1} host_s={2:F1} guest_s={3:F1}" -f $cpus,$cycles,$clock.Elapsed.TotalSeconds,$guestSeconds)}
+            }
+            $hostSeconds=$clock.Elapsed.TotalSeconds
+            foreach ($id in $workers) {Send-StressKill $id}
+            Send-StressReap $workerCount
+            $final=Get-StressSnapshot
+            if ($final.Rows.Count -ne 0 -or $final.Free -ne $base.Free) {throw 'Stress final memory/table mismatch'}
+            Write-Host ("ZEROOS_HOST_ENDURANCE_OK CPUS={0} CYCLES={1} HOST_MS={2} GUEST_MS={3} FREE={4}" -f $cpus,$cycles,[uint64]($hostSeconds*1000),[uint64]($guestSeconds*1000),$final.Free)
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"
@@ -308,6 +422,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Test-ApRuntime
             Test-AutoRuntime
             End-Stage 'normal_runtime'
+            if ($Endurance) {Test-Endurance; End-Stage 'endurance'}
             return
         }
         if ($BenchmarkOnly) {

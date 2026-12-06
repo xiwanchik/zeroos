@@ -199,6 +199,15 @@ assert 'ZEROOS_P2_PERF_CPU CPU=' in user and 'ZEROOS_P2_PERF_CPU CPU=' in s and 
 assert 'RUNTIME_IDLE[index].store(timer::pack_idle' in (r/'src/smp.rs').read_text()
 assert 'self.hlt_tsc=self.hlt_tsc.saturating_add' in (r/'src/timer.rs').read_text()
 assert "Wait-Guest 'ZEROOS_P2_PERF_END'" in q
+# Endurance is required for the Windows normal FULL matrix, not FAST/WHPX.
+assert 'stress_progress=unsafe {t.process.data()}' in user
+assert user.index('t.last_ap_ack=Some(f.lease)')<user.index('t.stress_progress=unsafe {t.process.data()}',user.index('t.last_ap_ack=Some(f.lease)'))
+assert 'ZEROOS_P2_STRESS_TASK PID=' in user and 'ZEROOS_P2_STRESS_END' in user
+assert 'key_count=self.key_count.saturating_add(1)' in (r/'src/input.rs').read_text()
+assert 'mouse_count=self.mouse_count.saturating_add(1)' in (r/'src/input.rs').read_text()
+assert 'while ($clock.Elapsed.TotalSeconds -lt 1800 -or $guestSeconds -lt 1800 -or $cycles -lt 30)' in q
+assert 'ZEROOS_HOST_ENDURANCE_OK' in q and '$final.Free -ne $base.Free' in q
+assert '-Endurance:($effectiveMode -eq \'FULL\')' in s and '$guestSeconds -ge 1800' in s
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

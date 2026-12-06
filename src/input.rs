@@ -24,11 +24,12 @@ impl Queue {
 pub(crate) struct Input {
     queue:Queue, keys:keyboard::Decoder, mouse:mouse::Decoder,
     key_reported:bool,mouse_reported:bool,
+    key_count:u64,mouse_count:u64,
 }
 impl Input {
     pub(crate) const fn new()->Self {
         Self{queue:Queue::new(),keys:keyboard::Decoder::new(),mouse:mouse::Decoder::new(),
-            key_reported:false,mouse_reported:false}
+            key_reported:false,mouse_reported:false,key_count:0,mouse_count:0}
     }
     fn enqueue(&mut self,event:Event) {
         if !self.queue.push(event) {serial::line("INPUT_QUEUE_SELF_TEST_FAILED");crate::halt();}
@@ -71,8 +72,14 @@ impl Input {
         }
         active
     }
+    pub(crate) fn counts(&self)->(u64,u64) {(self.key_count,self.mouse_count)}
     pub(crate) fn next(&mut self)->Option<Event> {
         let event=self.queue.pop()?;
+        match event {
+            Event::Key(_,true)=>self.key_count=self.key_count.saturating_add(1),
+            Event::Pointer(p) if p.dx!=0 || p.dy!=0=>self.mouse_count=self.mouse_count.saturating_add(1),
+            _=>{},
+        }
         match event {
             Event::Key(_,true) if !self.key_reported=>{
                 self.key_reported=true;

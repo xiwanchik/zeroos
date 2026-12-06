@@ -369,7 +369,7 @@ foreach ($case in $cases) {
                     if ($missingNormal.Count -or $unexpected.Count -or $data -notmatch ("(?m)^SMP ONLINE CPUS: " + $case.Cpu + "\r?$")) { $reason = "Normal boot invalid: missing=$missingNormal unexpected=$unexpected"; break }
                     try {
                         if ($case.Whpx) { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly -VerifyWhpx }
-                        else { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly }
+                        else { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly -Endurance:($effectiveMode -eq 'FULL') }
                     }
                     catch { $reason = 'Normal runtime input: ' + $_.Exception.Message; break }
                     $data = [string](Get-Content -LiteralPath $log -Raw)
@@ -380,6 +380,18 @@ foreach ($case in $cases) {
                         $pass = ($pass -and [regex]::Matches($data,"(?m)^BOOT PROFILE $phase TSC: [1-9][0-9]*\r?$").Count -eq 1)
                     }
                     $pass = ($pass -and [regex]::Matches($data,'(?m)^BOOT PROFILE TSC HZ: [1-9][0-9]*\r?$').Count -eq 1)
+                    if ($effectiveMode -eq 'FULL' -and -not $case.Whpx) {
+                        $stress=@([regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS TSC=([0-9]+) RATE=([1-9][0-9]*) FREE=([0-9]+) KEYS=([0-9]+) MOUSE=([0-9]+) TASKS=([0-4])\r?$'))
+                        $ends=@([regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS_END\r?$'))
+                        $stressOk=$stress.Count -ge 33 -and $stress.Count -eq $ends.Count
+                        if ($stressOk) {
+                            $first=$stress[0];$loaded=$stress[1];$last=$stress[-2];$final=$stress[-1]
+                            $guestSeconds=([uint64]$last.Groups[1].Value-[uint64]$loaded.Groups[1].Value)/[double]$loaded.Groups[2].Value
+                            $stressOk=($guestSeconds -ge 1800 -and $first.Groups[6].Value -eq '0' -and $final.Groups[6].Value -eq '0' -and
+                                $first.Groups[3].Value -eq $final.Groups[3].Value -and $loaded.Groups[3].Value -eq $last.Groups[3].Value)
+                        }
+                        $pass=$pass -and $stressOk
+                    }
                     $reason = "Normal runtime/profile verification failed; unexpected=$unexpected"
                     ("{0} boot={1:F2}s qmp={2:F2}s" -f $name,$bootSeconds,$inputElapsed.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
                     break

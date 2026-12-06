@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -16,6 +16,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"mem") { Command::Memory }
     else if line.eq_ignore_ascii_case(b"idle") { Command::Idle }
     else if line.eq_ignore_ascii_case(b"perf") { Command::Perf }
+    else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
     else if line.eq_ignore_ascii_case(b"run") || (line.len()>4 && line[..4].eq_ignore_ascii_case(b"run ") && applications::Registry::contains(&line[4..])) { Command::Run }
@@ -507,6 +508,10 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         let elapsed=unsafe {crate::timer::tsc()}.wrapping_sub(idle_epoch);
                         let rate=unsafe {crate::timer::calibrated_tsc_rate()};
                         tasks.report_perf(crate::timer::pack_idle(idle.hlt_tsc,elapsed,rate));
+                    }
+                    Command::StressStat => {
+                        let (keys,mouse)=events.counts();
+                        tasks.report_stress(frames.remaining(),keys,mouse);
                     }
                     Command::Smp => {
                         if smp_probe.active() || tasks.ap_runtime_busy() { console.line("SMP runtime busy."); }

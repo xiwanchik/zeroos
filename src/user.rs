@@ -655,7 +655,7 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
-    last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64 }
+    last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
     // The controller owns affinity. A ready, unleased task may be pinned;
     // neither a running task nor a completed task can be reassigned.
@@ -782,7 +782,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()} });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -826,7 +826,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()} });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -976,6 +976,7 @@ impl TaskTable {
             serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt();
         }
         if timed {self.perf[0].add(ready_since,dispatch_tsc);}
+        if t.elf_task {t.stress_progress=unsafe {t.process.data()};}
         if t.process.state==ProcessState::Ready {t.ready_since=unsafe {crate::timer::tsc()};}
         self.last_pid = t.process.pid;
         Some((t.process.pid, if t.process.state == ProcessState::Ready {
@@ -1933,6 +1934,24 @@ impl TaskTable {
 impl TaskTable {
     // Serial-only report; quantiles are nearest-rank over the last 64
     // successful timed dispatches on each CPU, not hardware-entry latency.
+    pub(crate) fn report_stress(&self,free:u64,keys:u64,mouse:u64) {
+        self.guard();
+        serial::line("");
+        serial::write("ZEROOS_P2_STRESS TSC=");serial::number(unsafe {crate::timer::tsc()});
+        serial::write(" RATE=");serial::number(unsafe {crate::timer::calibrated_tsc_rate()});
+        serial::write(" FREE=");serial::number(free);
+        serial::write(" KEYS=");serial::number(keys);
+        serial::write(" MOUSE=");serial::number(mouse);
+        serial::write(" TASKS=");serial::number(self.slots.iter().flatten().count() as u64);serial::line("");
+        for t in self.slots.iter().flatten() {
+            serial::write("ZEROOS_P2_STRESS_TASK PID=");serial::number(t.process.pid);
+            serial::write(" STATE=");serial::write(t.process.state.name());
+            serial::write(" APIC=");serial::number(t.affinity_apic as u64);
+            serial::write(" SLICES=");serial::number(t.progress_slices);
+            serial::write(" DATA=");serial::number(t.stress_progress);serial::line("");
+        }
+        serial::line("ZEROOS_P2_STRESS_END");
+    }
     pub(crate) fn report_perf(&self,bsp_idle:u64) {
         self.guard();
         let rate=unsafe {crate::timer::calibrated_tsc_rate()};
@@ -2077,6 +2096,9 @@ impl TaskTable {
             self.ap_flight[index]=None;
             t.owner=None;
             t.last_ap_ack=Some(f.lease);
+            // AP has restored its kernel root and released this exact lease.
+            // Never inspect the private stack while the AP owns it.
+            t.stress_progress=unsafe {t.process.data()};
             for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
             t.process.state=match reply.reason {
                 1|2|5|6 if f.cancel=>ProcessState::Cancelled,
