@@ -208,6 +208,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit('FAIL: block counts mismatch')
         if re.findall(r'(?m)^APPS LIVE LAUNCHES: ([0-9]+)\r?$',result)!=['1','2'] or len(re.findall(r'(?m)^Hello from NVMe FAT16!\r?$',result))!=3 or len(re.findall(r'(?m)^APPS_LIVE_RECLAIM_OK\r?$',result))!=2 or 'APPS_SELF_TEST_FAILED' in result or 'FILES_SELF_TEST_FAILED' in result:
             raise SystemExit('FAIL: application launch accounting')
+        if result.splitlines().count('ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1')!=1:
+            raise SystemExit('FAIL: real split NVMe read')
         read_rows=re.findall(r'(?m)^ZEROOS_P3_NVME_READ_QUEUE REUSED=([01]) START_CID=(\d+) END_CID=(\d+) CMDS=(\d+) HEAD=(\d+) PHASE=([01])\r?$',result)
         expected=[0,1,1,1,1,0,1,0]
         if len(read_rows)!=len(expected) or result.splitlines().count('ZEROOS_P3_NVME_READ_QUIESCENT')!=len(expected):

@@ -226,12 +226,20 @@ assert 'Stress GUI worker stalled' in q and 'Stress GUI coverage incomplete' in 
 # P3.1: actual saved queue continuity across scoped read sessions.
 nvme=(r/'src/nvme.rs').read_text()
 assert 'read_queue:Option<Queue>' in nvme and 'self.read_queue.take()' in nvme
-assert 'self.read_queue=next_queue' in nvme and 'io.head==io.tail' in nvme
+assert 'self.read_queue=next_queue' in nvme and 'io.quiescent()' in nvme
 assert 'persistent && target!=u64::MAX' in nvme
 assert nvme.count('self.with_read_device(|disk|')==2
 assert 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in nvme and 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in s and 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in linux
 assert 'Test-PersistentNvme $data $true' in s and 'Test-PersistentNvme $data $false' in s
 assert "Wait-Guest 'ZEROOS_P3_NVME_READ_QUIESCENT'" in q
+# P3.2: bounded single-command completion state machine; real split read.
+assert 'pending:Option<Pending>' in nvme
+assert 'unsafe fn begin(' in nvme and 'unsafe fn poll(' in nvme
+assert 'if !self.quiescent() {return false;}' in nvme
+assert 'self.pending=None;' in nvme and 'self.failed=true;serial::line("NVME COMMAND TIMEOUT")' in nvme
+assert nvme.index('self.pending=Some(Pending')<nvme.index('if !db.write32(self.id as usize*8,self.tail)')
+assert 'self.begin(regs,db,cmd) && self.wait(regs,db)' in nvme
+assert 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in nvme and 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in s and 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

@@ -14,34 +14,71 @@ unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset)
 unsafe fn byte(base: u64, offset: u64) -> u8 { read_volatile((base+offset) as *const u8) }
 unsafe fn clear(base: u64) { for i in 0..PAGE/4 { store(base, i*4, 0); } }
 unsafe fn fence() { asm!("mfence", options(nostack, preserves_flags)); }
-struct Queue { sq: u64, cq: u64, id: u32, tail: u32, head: u32, phase: u32, cid: u32 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct Pending {cid:u32,tail:u32,start:u64,timeout:u64}
+struct Queue { sq: u64, cq: u64, id: u32, tail: u32, head: u32, phase: u32, cid: u32,
+    pending:Option<Pending>, failed:bool }
 impl Queue {
-    fn new(sq: u64, cq: u64, id: u32) -> Self { Self { sq, cq, id, tail:0, head:0, phase:1, cid:0 } }
-    unsafe fn submit(&mut self, regs: &MmioPage, db: &MmioPage, mut cmd: [u32;16]) -> bool {
-        self.cid = (self.cid + 1) & 0xffff;
-        cmd[0] |= self.cid << 16;
-        for (i,v) in cmd.iter().enumerate() { store(self.sq, u64::from(self.tail)*64+i as u64*4, *v); }
-        fence();
-        self.tail = (self.tail+1)%DEPTH;
-        if !db.write32(self.id as usize*8, self.tail) { return false; }
-        let start = timer::tsc(); let rate = timer::calibrated_tsc_rate();
-        if rate == 0 { return false; }
-        let cqe = u64::from(self.head)*16;
-        while timer::tsc().wrapping_sub(start) < rate.saturating_mul(3) {
-            if regs.read32(0x1c).unwrap_or(2) & 2 != 0 { return false; }
-            let status = load(self.cq, cqe+12);
-            if (status >> 16)&1 == self.phase {
-                fence(); let sq = load(self.cq,cqe+8);
-                let valid = status & 0xffff == self.cid && (status >> 17)&0x7ff == 0
-                    && sq >> 16 == self.id && sq & 0xffff == self.tail;
-                if !valid { log("NVME CQ STATUS: ", status as u64); log("NVME CQ SQ: ", sq as u64); return false; }
-                self.head = (self.head+1)%DEPTH;
-                if self.head == 0 { self.phase ^= 1; }
-                return db.write32(self.id as usize*8+4, self.head);
-            }
-            core::hint::spin_loop();
+    fn new(sq:u64,cq:u64,id:u32)->Self {
+        Self{sq,cq,id,tail:0,head:0,phase:1,cid:0,pending:None,failed:false}
+    }
+    fn quiescent(&self)->bool { !self.failed && self.pending.is_none() && self.head==self.tail }
+    // A single reserved DMA buffer still limits this queue to one command.
+    // Publish the ownership token before ringing SQ; duplicate begin is inert.
+    unsafe fn begin(&mut self,regs:&MmioPage,db:&MmioPage,mut cmd:[u32;16])->bool {
+        if !self.quiescent() {return false;}
+        let rate=timer::calibrated_tsc_rate();
+        if rate==0 || !regs.read32(0x1c).is_some_and(|s|s&3==1) {
+            self.failed=true;return false;
         }
-        serial::line("NVME COMMAND TIMEOUT"); false
+        self.cid=(self.cid+1)&0xffff;
+        cmd[0]|=self.cid<<16;
+        for (i,v) in cmd.iter().enumerate() {store(self.sq,u64::from(self.tail)*64+i as u64*4,*v);}
+        fence();
+        self.tail=(self.tail+1)%DEPTH;
+        self.pending=Some(Pending{cid:self.cid,tail:self.tail,start:timer::tsc(),timeout:rate.saturating_mul(3)});
+        if !db.write32(self.id as usize*8,self.tail) {self.failed=true;return false;}
+        true
+    }
+    // One bounded observation; no busy wait here. A failed token is retained
+    // until controller reset, so uncertain DMA ownership cannot be reused.
+    unsafe fn poll(&mut self,regs:&MmioPage,db:&MmioPage)->Result<bool,()> {
+        if self.failed {return Err(());}
+        let Some(p)=self.pending else {return Err(());};
+        if !regs.read32(0x1c).is_some_and(|s|s&3==1) {self.failed=true;return Err(());}
+        if timer::tsc().wrapping_sub(p.start)>=p.timeout {
+            self.failed=true;serial::line("NVME COMMAND TIMEOUT");return Err(());
+        }
+        let cqe=u64::from(self.head)*16;
+        let status=load(self.cq,cqe+12);
+        if (status>>16)&1!=self.phase {return Ok(false);}
+        fence();
+        let sq=load(self.cq,cqe+8);
+        if status&0xffff!=p.cid || (status>>17)&0x7ff!=0 || sq>>16!=self.id || sq&0xffff!=p.tail
+            || self.cid!=p.cid || self.tail!=p.tail {
+            self.failed=true;
+            log("NVME CQ STATUS: ",status as u64);log("NVME CQ SQ: ",sq as u64);
+            return Err(());
+        }
+        let head=(self.head+1)%DEPTH;
+        if !db.write32(self.id as usize*8+4,head) {self.failed=true;return Err(());}
+        self.head=head;
+        if self.head==0 {self.phase^=1;}
+        self.pending=None;
+        Ok(true)
+    }
+    unsafe fn wait(&mut self,regs:&MmioPage,db:&MmioPage)->bool {
+        loop {
+            match self.poll(regs,db) {
+                Ok(true)=>return true,
+                Ok(false)=>core::hint::spin_loop(),
+                Err(())=>return false,
+            }
+        }
+    }
+    // Compatibility adapter until the terminal and task I/O paths can yield.
+    unsafe fn submit(&mut self,regs:&MmioPage,db:&MmioPage,cmd:[u32;16])->bool {
+        self.begin(regs,db,cmd) && self.wait(regs,db)
     }
 }
 fn command(op: u32, nsid: u32, prp: u64, dw10: u32, dw11: u32, dw12: u32) -> [u32;16] {
@@ -148,11 +185,29 @@ unsafe fn open<'a>(regs:&'a MmioPage,db:&'a MmioPage,p:[u64;5])->Option<Nvme<'a>
 }
 #[inline(never)]
 unsafe fn run(regs:&MmioPage,db:&MmioPage,p:[u64;5], app:&mut [u8], app_len:&mut usize,catalog:&mut crate::files::Catalog)->bool {
-    let Some(backend)=open(regs,db,p) else {return false;};
+    let Some(mut backend)=open(regs,db,p) else {return false;};
+    // Exercise the real split API on the first existing fixture read.
+    // A second begin must not overwrite the outstanding command or DMA.
+    for i in 0..PAGE {write_volatile((backend.data+i) as *mut u8,0xa5);}
+    if !backend.io.begin(regs,db,command(2,1,backend.data,7,0,0)) {return false;}
+    backend.commands+=1;
+    let token=backend.io.pending;
+    if token.is_none() || backend.io.begin(regs,db,command(2,1,backend.data,23,0,0))
+        || backend.io.pending!=token || backend.io.cid!=1 || backend.io.tail!=1 || backend.io.head!=0 {return false;}
+    match backend.io.poll(regs,db) {
+        Ok(true)=>{},
+        Ok(false)=>{if !backend.io.wait(regs,db) {return false;}},
+        Err(())=>return false,
+    }
+    if !backend.io.quiescent() || backend.io.head!=1 || backend.io.phase!=1
+        || backend.io.poll(regs,db)!=Err(()) || !backend.io.quiescent()
+        || (0..512).any(|i|byte(backend.data,i)!=((7*31+i*17+(i>>8)*13) as u8))
+        || (512..PAGE).any(|i|byte(backend.data,i)!=0xa5) {return false;}
+    serial::line("ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1");
     let Ok(mut dev)=Device::new(backend) else {return false;};
     let mut out=[0u8;1024]; let mut scratch=[0u8;512];
     if dev.capacity()!=Ok(73679360) { return false; }
-    for lba in [7u64,23,7,24,7] {
+    for lba in [23u64,7,24,7] {
         let count=if lba==23 {2} else {1}; let bytes=count as usize*512;
         if dev.read_blocks(lba,count,&mut out[..bytes]).is_err() { return false; }
         if !out[..bytes].iter().enumerate().all(|(i,&v)| v==((lba+i as u64/512)*31+(i as u64%512)*17+((i as u64%512)>>8)*13) as u8) { return false; }
@@ -163,7 +218,7 @@ unsafe fn run(regs:&MmioPage,db:&MmioPage,p:[u64;5], app:&mut [u8], app_len:&mut
     let backend=dev.into_inner();
     log("NVME READ COMMANDS: ",backend.commands as u64);
     log("NVME IO CQ HEAD: ",backend.io.head as u64);
-    if backend.commands!=7 || backend.io.head!=3 || backend.io.phase!=0 { return false; }
+    if backend.commands!=7 || !backend.io.quiescent() || backend.io.head!=3 || backend.io.phase!=0 { return false; }
     serial::line("NVME_READ_SELF_TEST_OK"); serial::line("NVME_QUEUE_WRAP_SELF_TEST_OK"); serial::line("NVME_BLOCK_SELF_TEST_OK");
     let Ok(mut dev)=Device::new(backend) else {return false;};
     if !crate::fat16::self_test(&mut dev) {serial::line("FAT16_SELF_TEST_FAILED");return false;}
@@ -248,7 +303,7 @@ impl Runtime {
                     if regs.read32(0x14)==Some(0x0046_0001)
                         && regs.read32(0x1c).is_some_and(|s|s&3==1)
                         && io.id==1 && io.sq==self.pages[2] && io.cq==self.pages[3]
-                        && io.head<DEPTH && io.head==io.tail && io.phase<=1 {
+                        && io.head<DEPTH && io.quiescent() && io.phase<=1 {
                         Some(Nvme{regs,db,io,data:self.pages[4],commands:0,failed:false,write_target:u64::MAX})
                     } else {None}
                 } else {open(regs,db,self.pages)};
@@ -258,7 +313,7 @@ impl Runtime {
                     if let Ok(mut dev)=Device::new(backend) {
                         result=operation(&mut dev);
                         let backend=dev.into_inner();
-                        transport_ok=!backend.failed && backend.commands>0 && backend.io.head==backend.io.tail
+                        transport_ok=!backend.failed && backend.commands>0 && backend.io.quiescent()
                             && regs.read32(0x1c).is_some_and(|s|s&3==1);
                         log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);
                         if persistent && transport_ok {

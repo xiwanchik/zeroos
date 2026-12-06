@@ -1,4 +1,4 @@
-# Active phase — P3.1 persistent NVMe read queues
+# Active phase — P3.2 NVMe submission/completion
 
 P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Below is historical roadmap content, not current priorities.
 
