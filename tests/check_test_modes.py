@@ -64,6 +64,11 @@ assert 'xrstor64 [rsi + 704]' in user and 'xsave64 [rdi + 704]' in user
 assert 'vxorps ymm15, ymm15, ymm15' in user and 'xrstor64 [rsp + 32]' in user
 assert 'c.extended.0[816..824]' in user and 'with_user_extended' in runtime
 assert 'ZEROOS_P2_USER_XSTATE_OK' in s and 'ZEROOS_P2_USER_XSTATE_OK' in linux
+# Timed BSP probe uses existing real IRQ gate, not voluntary yield.
+assert 'extended_timed_probe: bool' in user and 'ResumeContext::timed(a.entry,a.space.stack_top)' in user
+assert 'read_volatile(addr_of!(CONTEXT_YIELDED))!=2' in user
+assert 'counts[0]<4 || counts[1]<4' in user
+assert 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in s and 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

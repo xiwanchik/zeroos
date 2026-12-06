@@ -126,7 +126,7 @@ unsafe extern "efiapi" fn user_pf() {
 #[repr(C, align(64))]
 struct UserExtended([u8;832]);
 #[repr(C, align(16))]
-struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool, extended: UserExtended }
+struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool, extended_timed_probe: bool, extended: UserExtended }
 const _: () = {
     assert!(core::mem::offset_of!(ResumeContext,fx)==160);
     assert!(core::mem::offset_of!(ResumeContext,extended)==704);
@@ -136,7 +136,7 @@ static mut CONTEXT_YIELDED: u64 = 0;
 static mut CONTEXT_ENTRY_SP: u64 = 0;
 impl ResumeContext {
     fn new(entry: u64, stack: u64) -> Self {
-        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false, extended:UserExtended([0;832]) };
+        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false, extended_timed_probe: false, extended:UserExtended([0;832]) };
         c.frame[15..].copy_from_slice(&[entry, 0x33, 2, stack, 0x2b]);
         c.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         c.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -163,7 +163,7 @@ unsafe extern "efiapi" fn resume_enter(_context: *mut ResumeContext) {
         "push r12", "push r13", "push r14", "push r15",
         "sub rsp, 512", "fxsave64 [rsp]", "mov [rip + {saved}], rsp",
         "mov rsi, rcx",
-        // OSXSAVE is live only in the bounded, non-timed BSP probe. Keep the
+        // OSXSAVE is live only in the bounded BSP probes. Keep the
         // legacy saved RSP; place an aligned standard image immediately below.
         "mov rax, cr4", "test eax, 0x40000", "jz 2f",
         "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
@@ -458,9 +458,11 @@ impl Process {
         if context.as_ref().is_some_and(|c| !c.valid(self)) { return false; }
         let cr4:u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
-        // No non-resumable or timer-driven entry while extended user ABI is
-        // temporarily enabled. All normal tasks retain the existing ABI.
-        if cr4 & (1<<18)!=0 && !context.as_ref().is_some_and(|c| !c.timed) { return false; }
+        // A timed extended entry is allowed only for the explicit BSP
+        // qualification contexts. Ordinary TaskTable entries stay legacy.
+        let extended=cr4 & (1<<18)!=0;
+        if extended && !context.as_ref().is_some_and(|c| !c.timed || c.extended_timed_probe) { return false; }
+        if !extended && context.as_ref().is_some_and(|c| c.extended_timed_probe) { return false; }
         let old = paging::current_cr3();
         let flags: u64;
         asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
@@ -1066,6 +1068,85 @@ unsafe fn extended_resume_self_test(frames:&mut crate::allocator::Frames)->bool 
         || frames.remaining()!=before || paging::current_cr3()!=kernel
         || read_active_context_slot(execution_apic_id())!=Some(0) { return false; }
     serial::line("ZEROOS_P2_USER_XSTATE_OK");
+    extended_timer_self_test(frames)
+}
+
+// CPU-bound, no syscall or voluntary yield; the actual one-shot LAPIC IRQ
+// must return to the dispatcher. Both halves of YMM15 contain distinct tags.
+const USER_XSTATE_TIMER_PAYLOAD: &[u8] = &[0x48,0x8b,0x5c,0x24,0xf8,0x48,0x89,0xda,0x48,0xf7,0xd2,0xc4,0x61,0xf9,0x6e,0xfb,0xc4,0xe1,0xf9,0x6e,0xc2,0xc4,0x63,0x05,0x18,0xf8,0x01,0xc4,0x61,0xf9,0x7e,0xf8,0x48,0x39,0xd8,0x75,0x17,0xc4,0x63,0x7d,0x19,0xf8,0x01,0xc4,0xe1,0xf9,0x7e,0xc0,0x48,0x39,0xd0,0x75,0x07,0x48,0xff,0x44,0x24,0xf0,0xeb,0xdf,0x0f,0x0b];
+const XSTATE_TIMER_LOOP:u64=27;
+const XSTATE_TIMER_FAIL:u64=60;
+unsafe fn extended_timer_self_test(frames:&mut crate::allocator::Frames)->bool {
+    let before=frames.remaining();
+    let kernel=paging::current_cr3();
+    let Some(mut a)=Process::create_payload(frames,83,USER_XSTATE_TIMER_PAYLOAD) else { return false; };
+    let Some(mut b)=Process::create_payload(frames,101,USER_XSTATE_TIMER_PAYLOAD) else { return false; };
+    if frames.remaining()!=before-12 || a.space.root==b.space.root
+        || a.space.pages.iter().any(|p|b.space.pages.contains(p)) { return false; }
+    let mut xa=ResumeContext::timed(a.entry,a.space.stack_top);
+    let mut xb=ResumeContext::timed(b.entry,b.space.stack_top);
+    xa.extended_timed_probe=true;
+    xb.extended_timed_probe=true;
+    let ok=crate::runtime_context::with_user_extended(|| {
+        // Every counted slice must come from the hardware timer, execute
+        // the loop without resetting RIP, and advance its private counter.
+        // A bounded warm-up handles an IRQ arriving during initialization.
+        let slice=|p:&mut Process,c:&mut ResumeContext| -> Option<bool> {
+            unsafe {
+                let progress=p.data();
+                if !p.execute_inner(Some(c)) || p.state!=ProcessState::Ready || !c.valid(p)
+                    || read_volatile(addr_of!(CONTEXT_YIELDED))!=2
+                    || read_volatile(addr_of!(CALLS))!=[0;5]
+                    || read_volatile(addr_of!(PROCESS_FAULT))[0]!=255
+                    || read_volatile(addr_of!(RETURN_FRAME))!=[0;6]
+                    || read_active_context_slot(execution_apic_id())!=Some(0)
+                    || paging::current_cr3()!=kernel
+                    || !cpu::default_entry_stack_selected()
+                    || !cpu::on_ring0_entry_stack(read_volatile(addr_of!(CONTEXT_ENTRY_SP)))
+                    || c.frame[18]!=p.space.stack_top { return None; }
+                let now=p.data();
+                if now<progress { return None; }
+                if now==progress { return Some(false); }
+                if c.frame[15]<p.space.code+XSTATE_TIMER_LOOP
+                    || c.frame[15]>=p.space.code+XSTATE_TIMER_FAIL
+                    || c.extended.0[512]&6!=6
+                    || c.extended.0[400..408]!=p.pid.to_le_bytes()
+                    || c.extended.0[408..416]!=[0;8]
+                    || c.extended.0[816..824]!=(!p.pid).to_le_bytes()
+                    || c.extended.0[824..832]!=[0;8]
+                    || read_volatile((p.space.stack_phys+4088) as *const u64)!=p.pid { return None; }
+                Some(true)
+            }
+        };
+        let mut counts=[0usize;2];
+        for _ in 0..8 {
+            let b_before=unsafe { b.data() };
+            let Some(pa)=slice(&mut a,&mut xa) else { return false; };
+            if unsafe { b.data() }!=b_before { return false; }
+            let a_before=unsafe { a.data() };
+            let Some(pb)=slice(&mut b,&mut xb) else { return false; };
+            if unsafe { a.data() }!=a_before { return false; }
+            counts[0]+=pa as usize;
+            counts[1]+=pb as usize;
+            if counts[0]>=4 && counts[1]>=4 { break; }
+        }
+        if counts[0]<4 || counts[1]<4 { return false; }
+        // Both contexts are suspended with acknowledged timer return, not
+        // live on any CPU. Record measured progress, then cancel/reclaim.
+        serial::write("ZEROOS_P2_USER_XSTATE_TIMER PID=83 SLICES=");
+        serial::number(counts[0] as u64); serial::line("");
+        serial::write("ZEROOS_P2_USER_XSTATE_TIMER PID=101 SLICES=");
+        serial::number(counts[1] as u64); serial::line("");
+        true
+    });
+    if !ok || !cpu::user_abi_bounded() || a.state!=ProcessState::Ready
+        || b.state!=ProcessState::Ready || paging::current_cr3()!=kernel
+        || read_active_context_slot(execution_apic_id())!=Some(0)
+        || !cpu::default_entry_stack_selected() { return false; }
+    a.state=ProcessState::Cancelled;
+    b.state=ProcessState::Cancelled;
+    if !a.destroy(frames) || !b.destroy(frames) || frames.remaining()!=before { return false; }
+    serial::line("ZEROOS_P2_USER_XSTATE_TIMER_OK");
     true
 }
 

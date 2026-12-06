@@ -59,9 +59,16 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         for ($i=0; $i -lt $switchRows.Count; $i++) { if ($switchRows[$i] -ne ($i % $Cpus)) { return $false } }
     } elseif ($switchRows.Count -ne 0) { return $false }
     $userXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_OK\r?$').Count
+    $userTimerXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_TIMER_OK\r?$').Count
+    $timerRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_USER_XSTATE_TIMER PID=([0-9]+) SLICES=([0-9]+)\r?$'))
     if ($ExpectedXstateMode -ceq '2') {
-        if ($userXs -ne 1) { return $false }
-    } elseif ($userXs -ne 0) { return $false }
+        if ($userXs -ne 1 -or $userTimerXs -ne 1 -or $timerRows.Count -ne 2) { return $false }
+        if ($timerRows[0].Groups[1].Value -cne '83' -or $timerRows[1].Groups[1].Value -cne '101') { return $false }
+        foreach ($row in $timerRows) {
+            $count = [int]$row.Groups[2].Value
+            if ($count -lt 4 -or $count -gt 8) { return $false }
+        }
+    } elseif ($userXs -ne 0 -or $userTimerXs -ne 0 -or $timerRows.Count -ne 0) { return $false }
     $expected = @{1='326839680,1247256920';2='1574096600,8166883406';4='9740980006,65210724254'}
     $rounds = @([regex]::Matches($Data,'(?m)^SMP RUNTIME ROUND CPUS: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })
     $sums = @([regex]::Matches($Data,'(?m)^SMP RUNTIME CHECKSUM: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })
