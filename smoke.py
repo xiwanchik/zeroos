@@ -49,10 +49,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 if p.poll() is not None: break
                 time.sleep(.1)
         print(result)
-        for marker in ('ZEROOS_P2_KEYBOARD_IRQ_READY','ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK','ZEROOS_P2_KEYBOARD_IRQ_USER_OK'):
+        for marker in ('ZEROOS_P2_KEYBOARD_IRQ_READY','ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK','ZEROOS_P2_KEYBOARD_IRQ_USER_OK','ZEROOS_P2_MOUSE_IRQ_READY','ZEROOS_P2_MOUSE_IRQ_LIVE_OK','ZEROOS_P2_MOUSE_IRQ_USER_OK'):
             if result.splitlines().count(marker)!=1:
                 raise RuntimeError('missing hardware keyboard IRQ evidence: '+marker)
-        if 'ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW' in result:
+        if 'ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW' in result or 'ZEROOS_P2_MOUSE_IRQ_OVERFLOW' in result:
             raise RuntimeError('keyboard IRQ queue overflow')
         if result.count("BOOT_MODE_DIAGNOSTIC") != 1 or "BOOT_MODE_NORMAL" in result or "BOOT_DIAGNOSTICS_COMPLETE" not in result:
             raise SystemExit("FAIL: wrong diagnostic boot profile")

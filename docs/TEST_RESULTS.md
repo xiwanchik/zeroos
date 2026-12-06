@@ -1,3 +1,9 @@
+# P2-RUNTIME-5b — hardware mouse IRQ
+
+5a accepted (27e6435), ZeroOS-logs-20261206-170552.zip, FULL 6/6, 14.45 s build, 267.78 s smoke, IRQ1 ready/live/CPL3 in all six profiles, no overflow, unchanged NVMe hashes. Candidate enables IRQ12 with a separate bounded byte queue and removes live data-port polling. QMP exercises actual mouse IRQ while CPU-bound tasks run. Rust/QEMU qualification pending.
+
+---
+
 # P2-RUNTIME-5a — hardware keyboard IRQ candidate
 
 4k-fix1 accepted (a1b65a7), ZeroOS-logs-20261206-165126.zip, FULL 6/6, 14.81 s build, 267.10 s smoke, three XSAVE audit passes, six initial ELF validations and unchanged NVMe hashes. Candidate routes Q35 GSI1 through IOAPIC to BSP, IRQ handler queues raw bytes and acknowledges LAPIC without SIMD, mouse retains polling. QMP requires real IRQ delivery during timed user execution; no overflow allowed. Rust/QEMU qualification pending. P2 remains open.

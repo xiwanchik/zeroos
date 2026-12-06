@@ -156,7 +156,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     serial::line(if ps2 { "TERMINAL_PS2_READY" } else { "TERMINAL_PS2_UNAVAILABLE" });
     let mouse_ready = ps2 && keyboard::init_mouse();
     serial::line(if mouse_ready { "MOUSE_PS2_READY" } else { "MOUSE_PS2_UNAVAILABLE" });
-    if ps2 && !keyboard::enable_irq() {
+    if ps2 && !keyboard::enable_irq(mouse_ready) {
         serial::line("KEYBOARD_IRQ_SELF_TEST_FAILED");crate::halt();
     }
     let mut keys = keyboard::Decoder::new();
@@ -285,7 +285,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         let mut incoming = None;
         let mut raw_input = false;
         if ps2 {
-            if let Some((aux,byte,valid)) = keyboard::poll_byte() {
+            if let Some((aux,byte,valid)) = keyboard::dequeue_byte() {
                 raw_input = true;
                 if aux {
                     if !valid { mouse_decoder.reset(); }

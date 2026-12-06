@@ -211,6 +211,11 @@ def exercise(port, log):
             keyseq((*'ps','ret'))
             for pid in (1004,1005):wait_guest(f'TASK {pid} READY')
             wait_guest('ZEROOS_P2_KEYBOARD_IRQ_USER_OK')
+            for attempt in range(12):
+                call('input-send-event', {'events':[{'type':'rel','data':{'axis':'x','value':1 if attempt%2==0 else -1}}]})
+                time.sleep(.06)
+            wait_guest('ZEROOS_P2_MOUSE_IRQ_LIVE_OK')
+            wait_guest('ZEROOS_P2_MOUSE_IRQ_USER_OK')
             for pid in (1004,1005):
                 keyseq((*'kill','spc',*str(pid),'ret'));wait_guest(f'TASK {pid} CANCELLED')
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',3)

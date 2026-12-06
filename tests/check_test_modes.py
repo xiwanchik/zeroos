@@ -115,17 +115,21 @@ assert 'image[512]&!7!=0' in xs_source and 'image[513..576]' in xs_source
 assert 'valid_xsave_image(&self.extended.0)' in user
 assert 'valid_xsave_image(&xs.0)' in ap and 'valid_xsave_image(&image.0)' in ap
 assert 'ZEROOS_P2_XSTATE_AUDIT_OK' in s and 'ZEROOS_P2_XSTATE_AUDIT_OK' in linux
-# Hardware keyboard path has exactly one live keyboard consumer.
+# Both hardware IRQ paths have a single consumer and no live port polling.
 keyboard=(r/'src/keyboard.rs').read_text()
-assert 'io_write(0x12,(1<<16)|IRQ_VECTOR as u32)' in keyboard
-assert 'io_write(0x13,destination)' in keyboard
-assert 'io_write(0x12,IRQ_VECTOR as u32)' in keyboard
-assert 'test byte ptr [rsp + 56],3' in keyboard
-assert 'if status&0x21!=0x21 {return None;}' in keyboard
-assert 'keyboard::enable_irq()' in (r/'src/terminal.rs').read_text()
-assert 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK' in q and 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK' in (r/'tests/qmp_input.py').read_text()
-for marker in ('ZEROOS_P2_KEYBOARD_IRQ_READY','ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK','ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW'):
-    assert marker in s and marker in linux
+assert 'prepare_route(1,IRQ_VECTOR,keyboard_irq,destination)' in keyboard
+assert 'prepare_route(12,MOUSE_VECTOR,mouse_irq,destination)' in keyboard
+assert 'io_write(reg,io_read(reg)|(1<<16))' in keyboard
+assert 'io_write(reg+1,destination)' in keyboard
+assert keyboard.count('test byte ptr [rsp + 56],3')==2
+assert 'input(' not in keyboard.split('pub fn dequeue_byte()')[1].split('pub struct Decoder')[0]
+assert 'head=sym AUX_HEAD,tail=sym AUX_TAIL' in keyboard
+assert 'keyboard::enable_irq(mouse_ready)' in (r/'src/terminal.rs').read_text()
+for device in ('KEYBOARD','MOUSE'):
+    prefix='ZEROOS_P2_'+device+'_IRQ_'
+    assert prefix+'USER_OK' in q and prefix+'USER_OK' in (r/'tests/qmp_input.py').read_text()
+    for suffix in ('READY','LIVE_OK','OVERFLOW'):
+        assert prefix+suffix in s and prefix+suffix in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

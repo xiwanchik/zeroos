@@ -74,6 +74,15 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest "TASK TIMER PROGRESS: $First"; Wait-Guest "TASK TIMER PROGRESS: $Second"
             Send-Keys @('p','s','ret'); Wait-Guest "TASK $First READY"; Wait-Guest "TASK $Second READY"
             Wait-Guest 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK'
+            # Inject relative mouse movement while both CPU-bound tasks remain Ready.
+            # Alternate direction to preserve the cursor position for later UI checks.
+            for ($attempt=0; $attempt -lt 12; $attempt++) {
+                $dx = if ($attempt % 2 -eq 0) {1} else {-1}
+                Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}}
+                Start-Sleep -Milliseconds 60
+            }
+            Wait-Guest 'ZEROOS_P2_MOUSE_IRQ_LIVE_OK'
+            Wait-Guest 'ZEROOS_P2_MOUSE_IRQ_USER_OK'
             foreach ($pidToKill in @($First,$Second)) {
                 $keys = @('k','i','l','l','spc') + @(([string]$pidToKill).ToCharArray() | ForEach-Object { [string]$_ }) + @('ret')
                 Send-Keys $keys; Wait-Guest "TASK $pidToKill CANCELLED"
