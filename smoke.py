@@ -84,6 +84,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise RuntimeError('missing mixed TaskTable XSAVE/FXSAVE qualification')
         if result.splitlines().count('ZEROOS_P2_XSTATE_RUNTIME_ELF_OK')!=1:
             raise RuntimeError('missing runtime ELF XSAVE exit/fault qualification')
+        if result.splitlines().count('ZEROOS_P2_XSTATE_AUDIT_OK')!=1:
+            raise RuntimeError('missing final bounded XSAVE audit')
         migration_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=(\d+) PID=46 GEN=(\d+) ROOT=(\d+) VALUE=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_XSTATE_MIGRATION_OK')!=1 or len(migration_rows)!=6:
             raise RuntimeError('missing extended migration evidence')

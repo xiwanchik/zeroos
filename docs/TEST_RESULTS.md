@@ -1,3 +1,9 @@
+# P2-RUNTIME-4k — bounded XSAVE audit
+
+Manual 4j accepted (4e9facf), ZeroOS-logs-20261206-162355.zip: FULL 6/6, three runtime ELF success markers, 36 mixed slices, 14 ALL_YMM rows, 266.83 s smoke, six unchanged NVMe hashes. Candidate validates local scope ownership and capability before touching workspace, validates incoming standard images, checks zero initial YMM state and negative nested/malformed cases. GNU as and Clang produced identical 246-byte payloads, correct offsets and no relocations. No new Rust/QEMU result claimed.
+
+---
+
 # P2-RUNTIME-4j — runtime ELF XSAVE admission and exit/fault
 
 Manual 4i accepted (613faaf): ZeroOS-logs-20261206-161131.zip, FULL 6/6, 36 productive mixed TaskTable slices, 16.54 s build, 270.91 s smoke, six unchanged NVMe hashes. Candidate connects terminal ELF admission to qualified mask-7 scope and tests actual ELF yield/resume, returning syscall, exit, expected fault and exact reclaim. Local assembly verified; new Rust/QEMU results pending.

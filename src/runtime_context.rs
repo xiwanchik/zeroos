@@ -112,3 +112,28 @@ pub(crate) unsafe fn with_user_extended(work:impl FnOnce()->bool)->bool {
 pub(crate) unsafe fn with_ap_extended(index:usize, work:impl FnOnce()->bool)->bool {
     index!=0 && xstate_probe::run(index,0)==Some(2) && xstate_probe::with_extended(index,work)
 }
+
+// All incoming user/migration images must be standard mask-7 snapshots.
+pub(crate) fn valid_xsave_image(image:&[u8;832])->bool {
+    xstate_probe::valid_image(image)
+}
+
+// Exercise fail-closed paths on the BSP before running new ELF images.
+pub(crate) unsafe fn xstate_audit()->bool {
+    let mut image=[0u8;832];
+    if !valid_xsave_image(&image) {return false;}
+    for (offset,byte) in [(512,8),(513,1),(520,1),(527,128),(528,1),(575,1),(27,128)] {
+        image[offset]=byte;
+        if valid_xsave_image(&image) {return false;}
+        image[offset]=0;
+    }
+    if xstate_probe::with_extended(MAX_CPUS,|| true) {return false;}
+    let mut nested=false;
+    let ok=with_user_extended(|| {
+        // OSXSAVE is already live; neither probe nor nested scope may
+        // clear the CPU's original saved image or invoke the callback.
+        user_probe_mode().is_none()
+            && !with_user_extended(|| {nested=true;true})
+    });
+    ok && !nested && cpu::user_abi_bounded()
+}

@@ -244,7 +244,7 @@ impl MigrationFrame {
                 && f[11]==job.key.pid && f[12]==!job.key.pid && f[14]==0
                 && f[15]==job.entry+crate::user::migration::EXTENDED_YIELD
                 && f[16]==0x33 && f[17]&0x3202==2 && f[18]==job.stack && f[19]==0x2b
-                && xs.0[512]&6==6 && xs.0[513..576].iter().all(|&b|b==0)
+                && crate::runtime_context::valid_xsave_image(&xs.0) && xs.0[512]&6==6
                 && xs.0[400..408]==job.key.pid.to_le_bytes() && xs.0[408..416]==[0;8]
                 && xs.0[816..824]==(!job.key.pid).to_le_bytes() && xs.0[824..832]==[0;8];
         }
@@ -521,7 +521,7 @@ unsafe fn extended_migration_slices(index:usize, job:&ElfJob, record:*mut Exit,
         if f[11]!=pid || f[12]!=!pid || f[15]<job.entry+crate::user::migration::EXTENDED_YIELD
             || f[15]>=job.entry+crate::user::migration::EXTENDED_LOOP_END
             || f[16]!=0x33 || f[17]&0x3202!=0x202 || f[18]!=job.stack || f[19]!=0x2b
-            || image.0[512]&6!=6 || image.0[513..576].iter().any(|&v|v!=0)
+            || !crate::runtime_context::valid_xsave_image(&image.0) || image.0[512]&6!=6
             || image.0[400..408]!=pid.to_le_bytes() || image.0[408..416]!=[0;8]
             || image.0[816..824]!=(!pid).to_le_bytes() || image.0[824..832]!=[0;8]
             || read_volatile(stop)!=0 || read_volatile((job.stack_phys+4080) as *const u64)!=0 {return None;}

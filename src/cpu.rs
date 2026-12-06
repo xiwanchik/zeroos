@@ -361,6 +361,18 @@ pub unsafe fn ap_init(index: usize, _stack_top: u64) -> bool {
 /// Owner CPU only, IF=0 and no user slice active. Verify the loaded tables,
 /// RSP0 and a real IST3 entry/return on the reserved local entry stack.
 /// IST3 is a DPL0 probe, not a user-callable gate.
+// Validate CPU-local descriptor ownership even when BSP selected a task RSP0.
+// Unlike runtime_entry_state, this does not require the default entry stack.
+pub(crate) unsafe fn owns_runtime_idt(index:usize)->bool {
+    let expected=if index==0 {addr_of!(IDT.0) as u64} else {
+        if index>AP_MAX {return false;}
+        let local=addr_of!(AP_LOCALS).cast::<ApLocal>().add(index-1);
+        addr_of!((*local).idt.0) as u64
+    };
+    let mut idtr=TablePtr {limit:0,base:0};
+    asm!("sidt [{}]",in(reg) &mut idtr,options(nostack,preserves_flags));
+    idtr.limit==4095 && idtr.base==expected
+}
 pub(crate) unsafe fn runtime_entry_state(index: usize) -> bool {
     let (gdt, idt, tss, top) = if index == 0 {
         (addr_of!(GDT.0) as u64, addr_of!(IDT.0) as u64,

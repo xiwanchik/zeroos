@@ -104,6 +104,16 @@ assert 'self.spawn_elf_mode(frames,raw,use_xsave)' in user
 assert 'tasks.spawn_runtime_elf(frames, &read_buffer[..n])' in (r/'src/terminal.rs').read_text()
 assert 'f[0]!=6 || f[2]!=t.process.entry+RUNTIME_XSTATE_EXIT_GATE' in user
 assert 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in s and 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in linux
+# Scope admission happens before touching the live CPU workspace; all
+# incoming user and migrated images use the same local-mask validation.
+scope=xs_source.split('fn with_extended(')[1]
+assert scope.index('supported_mode(index)!=Some(2)')<scope.index('write_bytes(area,0,1)')
+assert 'current_lo!=7 || current_hi!=0' in scope and 'state.ebx!=BYTES as u32' in scope
+assert 'owns_runtime_idt(index)' in xs_source
+assert 'image[512]&!7!=0' in xs_source and 'image[513..576]' in xs_source
+assert 'valid_xsave_image(&self.extended.0)' in user
+assert 'valid_xsave_image(&xs.0)' in ap and 'valid_xsave_image(&image.0)' in ap
+assert 'ZEROOS_P2_XSTATE_AUDIT_OK' in s and 'ZEROOS_P2_XSTATE_AUDIT_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

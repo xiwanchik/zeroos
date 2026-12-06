@@ -1,4 +1,4 @@
-//! Bounded CPL0 XSAVE/AVX capability and isolation probe. Ring 3 stays legacy.
+//! CPU-local capability and bounded standard XSAVE/AVX scopes for kernel and native tasks.
 use core::{arch::{asm, naked_asm, x86_64::{__cpuid, __cpuid_count}}, cell::UnsafeCell};
 
 const BYTES: usize = 832;
@@ -94,24 +94,52 @@ unsafe extern "efiapi" fn exercise(_p: *mut Probe, _index: usize) -> u32 {
     );
 }
 
-/// 1: genuine legacy fallback (XSAVE or AVX absent); 2: AVX isolation proven.
-/// None: unsafe/inconsistent capability, layout, state or restore; fail closed.
-/// Safety: calling runtime lane must own index with interrupts disabled.
-pub(super) unsafe fn run(index: usize, epoch: u64) -> Option<usize> {
-    let (flags, cr0, cr4): (u64,u64,u64);
+// This kernel only enables x87, SSE and AVX (XCR0=7). Other advertised
+// components are intentionally disabled; never size an image using the
+// maximum CPUID size for components the OS does not enable.
+unsafe fn supported_mode(index:usize)->Option<usize> {
+    let (flags,cr0,cr4):(u64,u64,u64);
     asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
     asm!("mov {}, cr0", out(reg) cr0, options(nostack,preserves_flags));
     asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
-    if flags & (1<<9)!=0 || cr0 & 12!=0 || cr4 & (1<<9)==0
-        || !crate::cpu::user_abi_bounded() { return None; }
+    if flags & 0x200!=0 || cr0 & 12!=0 || cr4 & (1<<9)==0
+        || !crate::cpu::user_abi_bounded() || !crate::cpu::owns_runtime_idt(index) {return None;}
     let leaf=__cpuid(1);
-    if leaf.ecx & ((1<<26)|(1<<28)) != ((1<<26)|(1<<28)) { return Some(1); }
-    trace(index,b'a');
-    if __cpuid(0).eax<13 { return None; }
+    let xsave=leaf.ecx & (1<<26)!=0;
+    let avx=leaf.ecx & (1<<28)!=0;
+    if avx && !xsave {return None;}
+    if !avx {return Some(1);}
+    if __cpuid(0).eax<13 {return None;}
     let state=__cpuid_count(13,0);
     let ymm=__cpuid_count(13,2);
     if state.eax & 7!=7 || ymm.eax!=256 || ymm.ebx!=576 || ymm.ecx & 1!=0
-        || state.ecx<BYTES as u32 { trace(index,b'x'); return None; }
+        || state.ecx<BYTES as u32 {return None;}
+    Some(2)
+}
+
+// Standard (not compacted) image; reject unsupported XSTATE_BV, XCOMP_BV,
+// reserved header and MXCSR bits before restoring an owned user image.
+// FXSAVE reports the *local* hardware's MXCSR_MASK (zero means default mask).
+#[repr(C,align(16))]
+struct LegacyImage([u8;512]);
+pub(super) fn valid_image(image:&[u8;832])->bool {
+    if image[512]&!7!=0 || image[513..576].iter().any(|&v|v!=0) {return false;}
+    let mut local=LegacyImage([0;512]);
+    unsafe {asm!("fxsave64 [{}]",in(reg) local.0.as_mut_ptr(),options(nostack,preserves_flags));}
+    let mask=u32::from_le_bytes(local.0[28..32].try_into().unwrap());
+    let mask=if mask==0 {0xffbf} else {mask & 0xffff};
+    u32::from_le_bytes(image[24..28].try_into().unwrap()) & !mask==0
+}
+
+/// 1: genuine legacy fallback (AVX absent); 2: AVX isolation proven.
+/// None: unsafe/inconsistent capability, layout, state or restore; fail closed.
+/// Safety: calling runtime lane must own index with interrupts disabled.
+pub(super) unsafe fn run(index: usize, epoch: u64) -> Option<usize> {
+    let mode=supported_mode(index)?;
+    if mode==1 {return Some(1);}
+    let cr4:u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
+    trace(index,b'a');
     trace(index,b'b');
     let ptr=WORK.get(index)?.0.get();
     if ptr as usize & 63 != 0 { return None; }
@@ -134,16 +162,17 @@ pub(super) unsafe fn run(index: usize, epoch: u64) -> Option<usize> {
     Some(2)
 }
 
-// Run the real cooperative switches with OSXSAVE enabled only on this CPU.
-// Standalone run() must have already validated the standard layout and mask.
-// No user code, interrupt enable, migration or allocator in the callback.
+// Bounded CPU-local scope. Prior run() proves the instruction path; each
+// entry independently validates the capability and standard image size.
+// Timed user entry may enable IF in Ring 3; return must have IF=0.
 pub(super) unsafe fn with_extended(index:usize, work:impl FnOnce()->bool)->bool {
+    // Reject nested scopes, IF=1 and the wrong CPU before touching WORK.
+    if supported_mode(index)!=Some(2) {return false;}
     let Some(workspace)=WORK.get(index) else { return false; };
     let area=core::ptr::addr_of_mut!((*workspace.0.get()).original);
     core::ptr::write_bytes(area,0,1);
     let cr4:u64;
     asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
-    if cr4 & (1<<18)!=0 { return false; }
     asm!("mov cr4, {}", in(reg) cr4 | (1<<18), options(nostack,preserves_flags));
     let lo:u32; let hi:u32;
     asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nostack,preserves_flags));
@@ -152,8 +181,18 @@ pub(super) unsafe fn with_extended(index:usize, work:impl FnOnce()->bool)->bool 
         return false;
     }
     asm!("xsetbv", in("ecx") 0u32, in("eax") 7u32, in("edx") 0u32, options(nostack,preserves_flags));
+    let state=__cpuid_count(13,0);
+    let current_lo:u32; let current_hi:u32;
+    asm!("xgetbv",in("ecx") 0u32,out("eax") current_lo,out("edx") current_hi,options(nostack,preserves_flags));
+    if state.ebx!=BYTES as u32 || current_lo!=7 || current_hi!=0 {
+        asm!("xsetbv",in("ecx") 0u32,in("eax") lo,in("edx") 0u32,options(nostack,preserves_flags));
+        asm!("mov cr4, {}",in(reg) cr4,options(nostack,preserves_flags));
+        return false;
+    }
     asm!("xsave64 [{}]", in(reg) area, in("eax") 7u32, in("edx") 0u32, options(nostack,preserves_flags));
     let ok=work();
+    let returned_flags:u64;
+    asm!("pushfq","pop {}","cli",out(reg) returned_flags);
     // Restore all enabled components while XCR0=7. Declare every SIMD
     // register clobber so LLVM cannot keep Rust locals across the restore.
     asm!("mov eax, 7", "xor edx, edx", "xrstor64 [r10]",
@@ -165,5 +204,6 @@ pub(super) unsafe fn with_extended(index:usize, work:impl FnOnce()->bool)->bool 
         out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
         out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
         options(nostack));
-    ok && crate::cpu::user_abi_bounded()
+    ok && returned_flags & 0x200==0 && crate::cpu::user_abi_bounded()
+        && crate::cpu::owns_runtime_idt(index)
 }
