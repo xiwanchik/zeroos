@@ -130,6 +130,14 @@ for device in ('KEYBOARD','MOUSE'):
     assert prefix+'USER_OK' in q and prefix+'USER_OK' in (r/'tests/qmp_input.py').read_text()
     for suffix in ('READY','LIVE_OK','OVERFLOW'):
         assert prefix+suffix in s and prefix+suffix in linux
+# Markers emitted while the terminal prompt is open must have their own line.
+assert 'fn irq_marker(marker:&str)' in keyboard
+assert 'crate::serial::line("");\n    crate::serial::line(marker);' in keyboard
+for device in ('KEYBOARD','MOUSE'):
+    for suffix in ('LIVE_OK','USER_OK','OVERFLOW'):
+        assert f'irq_marker("ZEROOS_P2_{device}_IRQ_{suffix}");' in keyboard
+assert "IRQ qualification missing or duplicate: $marker" in s
+assert all('ZEROOS_P2_'+device+'_IRQ_USER_OK' in s for device in ('KEYBOARD','MOUSE'))
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

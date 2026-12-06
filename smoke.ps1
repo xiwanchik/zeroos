@@ -47,9 +47,16 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         [regex]::Matches($Data,'(?m)^ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK\r?$').Count -ne 1 -or
         $Data -match 'ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW|ZEROOS_P2_MOUSE_IRQ_OVERFLOW') {return $false}
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_MOUSE_IRQ_READY\r?$').Count -ne 1) {return $false}
-    # FAST does not inject mouse events. FULL must prove both live delivery and CPL3 delivery.
-    if ($Data -match '(?m)^MOUSE_LIVE_MOVE_OK\r?$' -and
-        [regex]::Matches($Data,'(?m)^ZEROOS_P2_MOUSE_IRQ_LIVE_OK\r?$').Count -ne 1) {return $false}
+    # FAST only exercises keyboard. FULL requires exact standalone live and
+    # CPL3 markers for both devices, not merely a QMP substring match.
+    if ($effectiveMode -eq 'FULL') {
+        foreach ($marker in @('ZEROOS_P2_KEYBOARD_IRQ_USER_OK','ZEROOS_P2_MOUSE_IRQ_LIVE_OK','ZEROOS_P2_MOUSE_IRQ_USER_OK')) {
+            if ([regex]::Matches($Data,('(?m)^'+$marker+'\r?$')).Count -ne 1) {
+                Write-Host "IRQ qualification missing or duplicate: $marker"
+                return $false
+            }
+        }
+    }
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

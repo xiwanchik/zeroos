@@ -1,3 +1,9 @@
+# P2-RUNTIME-5b-fix1 — IRQ evidence line framing
+
+5b FAIL (46e65ed), ZeroOS-logs-20261206-171512.zip: FULL 0/6; build 18.77 s, smoke 269.75 s. Both IRQ paths delivered bytes in all six VMs including CPL3, all QMP scenarios completed, no overflow, six unchanged NVMe hashes, no VM stderr. The exact mouse LIVE gate rejected the terminal-prefixed line in every profile. Candidate emits standalone lines for IRQ evidence and explicitly requires exact keyboard/mouse USER and mouse LIVE lines in FULL. No handler changes. New Rust/QEMU results pending.
+
+---
+
 # P2-RUNTIME-5b — hardware mouse IRQ
 
 5a accepted (27e6435), ZeroOS-logs-20261206-170552.zip, FULL 6/6, 14.45 s build, 267.78 s smoke, IRQ1 ready/live/CPL3 in all six profiles, no overflow, unchanged NVMe hashes. Candidate enables IRQ12 with a separate bounded byte queue and removes live data-port polling. QMP exercises actual mouse IRQ while CPU-bound tasks run. Rust/QEMU qualification pending.

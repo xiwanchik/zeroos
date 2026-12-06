@@ -196,11 +196,17 @@ pub fn init_mouse() -> bool {
     }
 }
 // BSP with IF=0. Live bytes are dequeued only; no i8042 data-port polling.
+// Terminal output can leave COM1 at "zero> ". Qualification markers must
+// begin on a fresh line. Called only from the BSP consumer, never the IRQ.
+fn irq_marker(marker:&str) {
+    crate::serial::line("");
+    crate::serial::line(marker);
+}
 pub fn dequeue_byte() -> Option<(bool,u8,bool)> {
     unsafe {
         if DROPS.swap(0,Ordering::Relaxed)!=0 {
             TAIL.store(HEAD.load(Ordering::Acquire),Ordering::Release);
-            crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW");
+            irq_marker("ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW");
             return Some((false,0,false));
         }
         let tail=TAIL.load(Ordering::Relaxed);
@@ -210,18 +216,18 @@ pub fn dequeue_byte() -> Option<(bool,u8,bool)> {
             if item&0x100==0 {
                 if !LIVE_REPORTED {
                     LIVE_REPORTED=true;
-                    crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK");
+                    irq_marker("ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK");
                 }
                 if !USER_REPORTED && USER_HITS.load(Ordering::Relaxed)!=0 {
                     USER_REPORTED=true;
-                    crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_USER_OK");
+                    irq_marker("ZEROOS_P2_KEYBOARD_IRQ_USER_OK");
                 }
             }
             return Some((false,item as u8,item&0x100==0));
         }
         if AUX_DROPS.swap(0,Ordering::Relaxed)!=0 {
             AUX_TAIL.store(AUX_HEAD.load(Ordering::Acquire),Ordering::Release);
-            crate::serial::line("ZEROOS_P2_MOUSE_IRQ_OVERFLOW");
+            irq_marker("ZEROOS_P2_MOUSE_IRQ_OVERFLOW");
             return Some((true,0,false));
         }
         let tail=AUX_TAIL.load(Ordering::Relaxed);
@@ -231,11 +237,11 @@ pub fn dequeue_byte() -> Option<(bool,u8,bool)> {
         if item&0x100==0 {
             if !AUX_LIVE_REPORTED {
                 AUX_LIVE_REPORTED=true;
-                crate::serial::line("ZEROOS_P2_MOUSE_IRQ_LIVE_OK");
+                irq_marker("ZEROOS_P2_MOUSE_IRQ_LIVE_OK");
             }
             if !AUX_USER_REPORTED && AUX_USER_HITS.load(Ordering::Relaxed)!=0 {
                 AUX_USER_REPORTED=true;
-                crate::serial::line("ZEROOS_P2_MOUSE_IRQ_USER_OK");
+                irq_marker("ZEROOS_P2_MOUSE_IRQ_USER_OK");
             }
         }
         Some((true,item as u8,item&0x100==0))
