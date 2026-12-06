@@ -55,6 +55,8 @@ assert 'xsave64 [rcx + 640]' in thread and 'xrstor64 [r10 + 640]' in thread
 assert 'fxsave64 [rcx + 80]' in thread and 'fxrstor64 [rdx + 80]' in thread
 assert 'vinsertf128 ymm15' in thread and 'vextractf128 xmm0, ymm15, 1' in thread
 assert 'xstate_probe::with_extended(index,switch_round)' in runtime
+assert 'tag^phase as u64^0x8000_0000_0000_0000' in runtime
+assert all((tag+phase)!=(tag^phase^0x8000000000000000) for tag in (0x51ac000000000000,0x51ac000000010100) for phase in (1,2))
 assert 'ZEROOS_P2_XSTATE_SWITCH CPU=' in s and 'ZEROOS_P2_XSTATE_SWITCH CPU=' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):

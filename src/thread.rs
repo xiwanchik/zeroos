@@ -59,7 +59,8 @@ pub(crate) unsafe extern "efiapi" fn switch(_old: *mut Context, _new: *const Con
     );
 }
 
-// Exercise the real switch with all eight nonvolatile GPRs, XMM6 and MXCSR.
+// Exercise all eight nonvolatile GPRs, XMM6, MXCSR and, in the scoped
+// AVX path, both halves of YMM15 with distinct dispatcher/worker tags.
 // Preserve the caller's original values even when the probe fails.
 #[unsafe(naked)]
 pub(crate) unsafe extern "efiapi" fn probe(_old: *mut Context, _new: *const Context, _tag: u64) -> u32 {

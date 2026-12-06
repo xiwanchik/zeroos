@@ -53,7 +53,7 @@ extern "efiapi" fn worker() -> ! {
             || unsafe { read_volatile(ptr) } != tag+phase as u64-1 { finish(lane,usize::MAX); }
         unsafe { write_volatile(ptr,tag+phase as u64); }
         lane.phase.store(phase,Ordering::Release);
-        if unsafe { thread::probe(lane.worker.get(),lane.dispatcher.get(),tag^phase as u64) } != 1 { finish(lane,usize::MAX); }
+        if unsafe { thread::probe(lane.worker.get(),lane.dispatcher.get(),tag^phase as u64^0x8000_0000_0000_0000) } != 1 { finish(lane,usize::MAX); }
     }
     if unsafe { read_volatile(ptr) } != tag+2 || cpu_id()+1 != id { finish(lane,usize::MAX); }
     finish(lane,3)
