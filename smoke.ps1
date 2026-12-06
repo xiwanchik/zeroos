@@ -212,6 +212,34 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ([regex]::Matches($tail,("(?m)^(?:zero> )?TASK $id CANCELLED\r?$")).Count -ne 1) {return $false}
         }
         if ($tail -notmatch ("(?s)TASK REAPED: $count\r?\n.*TASK TABLE EMPTY")) {return $false}
+        $peer=$first+$count; $waiter=$peer+1
+        $ioSpawn=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_SPAWN PID=$waiter\r?$"))
+        $ioBlock=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_BLOCK PID=$waiter TOKEN=([1-9][0-9]*) SLICES=([0-9]+)\r?$"))
+        $ioSubmit=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_SUBMIT PID=$waiter TOKEN=([1-9][0-9]*) CID=([0-9]+)\r?$"))
+        $ioDone=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_COMPLETE PID=$waiter TOKEN=([1-9][0-9]*) CID=([0-9]+) FNV32=86269381\r?$"))
+        $ioWake=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_WAKE PID=$waiter TOKEN=([1-9][0-9]*) RESULT=86269381 SLICES=([0-9]+)\r?$"))
+        $ioExit=@([regex]::Matches($Data,"(?m)^TASK ELF EXIT: $waiter STATUS: 86269381\r?$"))
+        $peerStart=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_PEER PHASE=START TOKEN=([1-9][0-9]*) PID=$peer SLICES=([0-9]+) DATA=([0-9]+)\r?$"))
+        $peerEnd=@([regex]::Matches($Data,"(?m)^ZEROOS_P3_IO_PEER PHASE=END TOKEN=([1-9][0-9]*) PID=$peer SLICES=([0-9]+) DATA=([0-9]+)\r?$"))
+        if ($ioSpawn.Count -ne 1 -or $ioBlock.Count -ne 1 -or $ioSubmit.Count -ne 1 -or
+            $peerStart.Count -ne 1 -or $ioDone.Count -ne 1 -or $peerEnd.Count -ne 1 -or $ioWake.Count -ne 1 -or $ioExit.Count -ne 1) {return $false}
+        $last=-1
+        foreach ($row in @($ioSpawn[0],$ioBlock[0],$ioSubmit[0],$peerStart[0],$ioDone[0],$peerEnd[0],$ioWake[0],$ioExit[0])) {
+            if ($row.Index -le $last) {return $false}
+            $last=$row.Index
+        }
+        $token=$ioBlock[0].Groups[1].Value
+        foreach ($row in @($ioSubmit[0],$peerStart[0],$ioDone[0],$peerEnd[0],$ioWake[0])) {
+            if ($row.Groups[1].Value -cne $token) {return $false}
+        }
+        if ($ioBlock[0].Groups[2].Value -cne $ioWake[0].Groups[2].Value -or
+            [int]$ioDone[0].Groups[2].Value -ne (([int]$ioSubmit[0].Groups[2].Value+32)%65536) -or
+            [uint64]$peerEnd[0].Groups[2].Value -le [uint64]$peerStart[0].Groups[2].Value -or
+            [uint64]$peerEnd[0].Groups[3].Value -le [uint64]$peerStart[0].Groups[3].Value -or
+            $Data -match 'ZEROOS_P3_IO_DISCARDED') {return $false}
+        $ioTail=$Data.Substring($ioExit[0].Index)
+        if ($ioTail -notmatch ("(?s)TASK $peer CANCELLED\r?\n.*TASK REAPED: 2\r?\n.*TASK TABLE EMPTY")) {return $false}
+
     }
     if ($effectiveMode -eq 'FULL') {
         $clock=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9][0-9]*)\r?$'))

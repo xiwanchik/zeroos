@@ -1,4 +1,4 @@
-# Active phase — P3.4b bounded asynchronous NVMe read requests
+# Active phase — P3.5a BSP I/O wait
 
 P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Below is historical roadmap content, not current priorities.
 

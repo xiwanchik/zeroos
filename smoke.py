@@ -114,6 +114,28 @@ with tempfile.TemporaryDirectory() as tmp:
             after=[m for m in workers if m[1]=='END' and int(m[2])==pid]
             if len(before)!=1 or len(after)!=1 or not (beg[0].start()<before[0].start()<bounds[0].start() and done[0].start()<after[0].start()<bounds[1].start() and int(before[0][3])<int(after[0][3]) and int(before[0][4])<int(after[0][4])):
                 raise RuntimeError('worker stalled during asynchronous NVMe read')
+        patterns=(
+            r'ZEROOS_P3_IO_SPAWN PID=1021',
+            r'ZEROOS_P3_IO_BLOCK PID=1021 TOKEN=([1-9]\d*) SLICES=(\d+)',
+            r'ZEROOS_P3_IO_SUBMIT PID=1021 TOKEN=([1-9]\d*) CID=(\d+)',
+            r'ZEROOS_P3_IO_PEER PHASE=START TOKEN=([1-9]\d*) PID=1020 SLICES=(\d+) DATA=(\d+)',
+            r'ZEROOS_P3_IO_COMPLETE PID=1021 TOKEN=([1-9]\d*) CID=(\d+) FNV32=86269381',
+            r'ZEROOS_P3_IO_PEER PHASE=END TOKEN=([1-9]\d*) PID=1020 SLICES=(\d+) DATA=(\d+)',
+            r'ZEROOS_P3_IO_WAKE PID=1021 TOKEN=([1-9]\d*) RESULT=86269381 SLICES=(\d+)',
+            r'TASK ELF EXIT: 1021 STATUS: 86269381',
+        )
+        records=[]
+        for pattern in patterns:
+            hits=list(re.finditer(r'(?m)^'+pattern+r'\r?$',result))
+            if len(hits)!=1 or (records and hits[0].start()<=records[-1].start()):
+                raise RuntimeError('missing or unordered I/O wait evidence: '+pattern)
+            records.append(hits[0])
+        spawn,block,submit,peer_start,complete,peer_end,wake,exit_row=records
+        if not (all(r[1]==block[1] for r in (submit,peer_start,complete,peer_end,wake)) and block[2]==wake[2] and
+                int(complete[2])==(int(submit[2])+32)%65536 and int(peer_end[2])>int(peer_start[2]) and
+                int(peer_end[3])>int(peer_start[3]) and 'ZEROOS_P3_IO_DISCARDED' not in result and
+                re.search(r'TASK 1020 CANCELLED\r?\n[\s\S]*TASK REAPED: 2\r?\n[\s\S]*TASK TABLE EMPTY',result[exit_row.start():])):
+            raise RuntimeError('invalid I/O wake or peer progress')
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

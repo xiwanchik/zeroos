@@ -204,7 +204,8 @@ unsafe extern "efiapi" fn yield_finish() {
         "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
         "mov qword ptr [rip + {yielded}], 1",
         "cmp qword ptr [rsp + 112], 35", "jne 4f", "mov qword ptr [rip + {yielded}], 3", "jmp 5f",
-        "4:", "cmp qword ptr [rsp + 112], 61", "jne 5f", "mov qword ptr [rip + {yielded}], 4", "5:",
+        "4:", "cmp qword ptr [rsp + 112], 61", "jne 6f", "mov qword ptr [rip + {yielded}], 4", "jmp 5f",
+        "6:", "cmp qword ptr [rsp + 112], 0x5b01", "jne 5f", "mov qword ptr [rip + {yielded}], 5", "5:",
         "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
         "fxsave64 [rdi + 160]",
         "mov rax, cr4", "test eax, 0x40000", "jz 7f",
@@ -264,7 +265,7 @@ unsafe extern "efiapi" fn user_exit() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "je 2f",
-        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "jne 1f",
+        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "je 3f", "cmp rax, 0x5b01", "jne 1f",
         "3:", "push rax", "push rdx", "push rcx", "push rbx", "push rdi",
         "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
         "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
@@ -516,7 +517,7 @@ impl Process {
         write_volatile(addr_of_mut!(USER_PHYS), [0; 2]);
         write_volatile(addr_of_mut!(USER_EXTRA), [0; 16]);
         self.state = if read_volatile(addr_of!(PROCESS_FAULT))[0] != 255 { ProcessState::Faulted }
-            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4) { ProcessState::Blocked }
+            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5) { ProcessState::Blocked }
             else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2) { ProcessState::Ready }
             else { ProcessState::Exited };
         let ok = paging::current_cr3() == old && cpu::on_boot_stack();
@@ -612,7 +613,7 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 // A task owns its private address space until explicit reap. PIDs never wrap/reuse.
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Block { Until(u64), WaitPid(u64) }
+enum Block { Until(u64), WaitPid(u64), IoRead(u64) }
 
 // One controller owns both BSP and AP blocking state. A wait may only
 // name an older PID, so the dependency graph cannot contain a cycle.
@@ -653,7 +654,7 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
     unsafe { cpu::write_active_context_slot(apic_id, value) }
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -782,7 +783,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -826,9 +827,65 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
+    }
+    // Dedicated trusted fixture: int80(0x5b01,0), exit with returned RAX.
+    // The test receives a digest, never raw disk data or DMA addresses.
+    pub(crate) fn spawn_io_probe(&mut self,frames:&mut crate::allocator::Frames)->Option<u64> {
+        self.guard();
+        if self.slots.iter().flatten().any(|t|t.io_probe) {return None;}
+        const CODE:[u8;21]=[0xb8,0x01,0x5b,0,0,0x31,0xd2,0xcd,0x80,0x48,0x89,0xc2,0xb8,0x3c,0,0,0,0xcd,0x80,0x0f,0x0b];
+        let template=crate::elf::HELLO;
+        if crate::elf::parse(template).is_none() || template.len()<4096
+            || u64::from_le_bytes(template[32..40].try_into().ok()?)!=64 {return None;}
+        let mut raw=[0u8;4096+CODE.len()];
+        raw[..4096].copy_from_slice(&template[..4096]);
+        raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+        raw[40..48].fill(0);raw[58..64].fill(0);
+        let size=(CODE.len() as u64).to_le_bytes();
+        raw[96..104].copy_from_slice(&size);raw[104..112].copy_from_slice(&size);
+        raw[4096..].copy_from_slice(&CODE);
+        let pid=self.spawn_runtime_elf(frames,&raw)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        t.io_probe=true;
+        Some(pid)
+    }
+    pub(crate) fn io_wait_request(&self)->Option<(u64,u64)> {
+        self.guard();
+        self.slots.iter().flatten().find_map(|t| {
+            if !t.io_probe || t.owner.is_some() || t.process.state!=ProcessState::Blocked {return None;}
+            let Some(Block::IoRead(token))=t.blocked else {return None;};
+            Some((t.process.pid,token))
+        })
+    }
+    pub(crate) fn finish_io_wait(&mut self,pid:u64,token:u64,result:u64)->bool {
+        self.guard();
+        let Some(t)=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid) else {return false;};
+        if !t.io_probe || t.owner.is_some() || t.process.state!=ProcessState::Blocked
+            || t.blocked!=Some(Block::IoRead(token)) {return false;}
+        let Some(c)=t.context.as_mut() else {crate::halt();};
+        if !c.valid(&t.process) || c.frame[14]!=0 {crate::halt();}
+        c.frame[14]=result;
+        t.blocked=None;t.process.state=ProcessState::Ready;
+        t.ready_since=unsafe {crate::timer::tsc()};
+        serial::line("");serial::write("ZEROOS_P3_IO_WAKE PID=");serial::number(pid);
+        serial::write(" TOKEN=");serial::number(token);
+        serial::write(" RESULT=");serial::number(result);
+        serial::write(" SLICES=");serial::number(t.progress_slices);serial::line("");
+        true
+    }
+    pub(crate) fn report_io_peers(&self,phase:&str,pid:u64,token:u64) {
+        self.guard();
+        serial::line("");
+        for t in self.slots.iter().flatten().filter(|t|t.process.pid!=pid && !finished(t.process.state)) {
+            serial::write("ZEROOS_P3_IO_PEER PHASE=");serial::write(phase);
+            serial::write(" TOKEN=");serial::number(token);
+            serial::write(" PID=");serial::number(t.process.pid);
+            serial::write(" SLICES=");serial::number(t.progress_slices);
+            serial::write(" DATA=");serial::number(t.stress_progress);serial::line("");
+        }
     }
     pub fn list(&self) -> impl Iterator<Item=(u64, &'static str)> + '_ {
         self.slots.iter().filter_map(|s| s.as_ref().map(|t| (t.process.pid, t.process.state.name())))
@@ -844,7 +901,7 @@ impl TaskTable {
             let ready = match t.blocked {
                 Some(Block::Until(deadline)) => now >= deadline,
                 Some(Block::WaitPid(pid)) => done.contains(&Some(pid)),
-                None => false,
+                Some(Block::IoRead(_)) | None => false,
             };
             if ready {
                 t.blocked = None;
@@ -902,7 +959,7 @@ impl TaskTable {
                 executed && match t.process.state {
                     ProcessState::Ready => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
-                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4)
+                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                     ProcessState::Exited => {
                         let f = read_volatile(addr_of!(RETURN_FRAME));
@@ -924,7 +981,7 @@ impl TaskTable {
                 ProcessState::Ready => check_yield(&t.process, c)
                     && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                 ProcessState::Blocked if t.blocking_probe => c.valid(&t.process)
-                    && matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4)
+                    && matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5)
                     && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                 ProcessState::Exited if t.blocking_probe => {
                     let f = read_volatile(addr_of!(RETURN_FRAME));
@@ -948,7 +1005,11 @@ impl TaskTable {
             let c = t.context.as_mut().unwrap();
             let arg = c.frame[12];
             let reason = unsafe { read_volatile(addr_of!(CONTEXT_YIELDED)) };
-            t.blocked=resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14]);
+            t.blocked=if reason==5 {
+                // Fixture capability, not a raw-disk syscall for ordinary ELF.
+                if t.io_probe && !t.ap_runtime && arg==0 {Some(Block::IoRead(lease.generation))}
+                else {c.frame[14]=-38i64 as u64;None}
+            } else {resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])};
             if t.blocked.is_some() {
                 serial::write("TASK BLOCK: "); serial::number(t.process.pid); serial::line("");
             } else { t.process.state = ProcessState::Ready; }
@@ -963,6 +1024,7 @@ impl TaskTable {
                 if t.progress_slices == 2 { serial::write("TASK ELF PREEMPT: "); serial::number(t.process.pid); serial::line(""); }
             }
             if let Some(status) = t.exit_status {
+                if t.io_probe {serial::line("");}
                 serial::write("TASK ELF EXIT: "); serial::number(t.process.pid); serial::write(" STATUS: "); serial::number(status); serial::line("");
             }
         }
@@ -974,6 +1036,12 @@ impl TaskTable {
         }
         if !t.acknowledge_execution(lease, self.kernel_root) {
             serial::line("TASK_TABLE_EXECUTION_FAILED"); crate::halt();
+        }
+        if let Some(Block::IoRead(token))=t.blocked {
+            // The execution lease has been acknowledged; no active user context.
+            serial::line("");serial::write("ZEROOS_P3_IO_BLOCK PID=");serial::number(t.process.pid);
+            serial::write(" TOKEN=");serial::number(token);
+            serial::write(" SLICES=");serial::number(t.progress_slices);serial::line("");
         }
         if timed {self.perf[0].add(ready_since,dispatch_tsc);}
         if t.elf_task {t.stress_progress=unsafe {t.process.data()};}

@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -17,6 +17,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"idle") { Command::Idle }
     else if line.eq_ignore_ascii_case(b"perf") { Command::Perf }
     else if line.eq_ignore_ascii_case(b"nvread") { Command::NvRead }
+    else if line.eq_ignore_ascii_case(b"iowait") { Command::IoWait }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -219,6 +220,9 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut smp_probe = crate::smp::RuntimeProbe::new();
     // Fixture expectations belong to the caller, not the NVMe driver.
     let mut io_check:Option<(usize,usize,u32)>=None;
+    // PID, execution generation, initial CID, next sector index, digest.
+    // No process-memory pointer even if the waiter is reaped.
+    let mut io_wait:Option<(u64,u64,u32,usize,u32)>=None;
     loop {
         let scheduled = tasks.auto_slice();
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
@@ -294,7 +298,32 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             match tasks.service_ap_runtime() {Ok(worked)=>worked,Err(())=>{serial::line("AP_RUNTIME_SELF_TEST_FAILED");crate::halt();}}
         } else {false};
         let scheduled=scheduled || ap_scheduled;
-        if storage.async_active() {
+        if let Some((pid,token,start,index,mut hash))=io_wait {
+            match storage.poll_async() {
+                Ok(Some(sector))=>{
+                    let lba=if index%2==0 {7} else {23};
+                    if sector.index!=index || sector.lba!=lba || sector.last!=(index==31)
+                        || sector.cid!=(start+index as u32+1)&0xffff {
+                        serial::line("NVME_IO_WAIT_SELF_TEST_FAILED");crate::halt();
+                    }
+                    for b in sector.bytes {hash=(hash^u32::from(b)).wrapping_mul(16777619);}
+                    if sector.last {
+                        io_wait=None;
+                        serial::line("");serial::write("ZEROOS_P3_IO_COMPLETE PID=");serial::number(pid);
+                        serial::write(" TOKEN=");serial::number(token);
+                        serial::write(" CID=");serial::number(sector.cid as u64);
+                        serial::write(" FNV32=");serial::number(hash as u64);serial::line("");
+                        tasks.report_io_peers("END",pid,token);
+                        if !tasks.finish_io_wait(pid,token,hash as u64) {serial::line("ZEROOS_P3_IO_DISCARDED");}
+                    } else {io_wait=Some((pid,token,start,index+1,hash));}
+                },
+                Ok(None)=>{},
+                Err(_)=>{
+                    io_wait=None;
+                    if !tasks.finish_io_wait(pid,token,-5i64 as u64) {serial::line("ZEROOS_P3_IO_DISCARDED");}
+                },
+            }
+        } else if storage.async_active() {
             match storage.poll_async() {
                 Ok(Some(sector))=>{
                     let Some((count,index,mut hash))=io_check else {serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();};
@@ -325,6 +354,21 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 },
                 Ok(None)=>{},
                 Err(_)=>{serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();},
+            }
+        }
+        if io_wait.is_none() && !storage.async_active() {
+            if let Some((pid,token))=tasks.io_wait_request() {
+                let mut lbas=[7u64;32];for i in (1..32).step_by(2) {lbas[i]=23;}
+                match storage.start_async(&lbas) {
+                    Ok(start)=>{
+                        io_wait=Some((pid,token,start,0,2166136261));
+                        serial::line("");serial::write("ZEROOS_P3_IO_SUBMIT PID=");serial::number(pid);
+                        serial::write(" TOKEN=");serial::number(token);
+                        serial::write(" CID=");serial::number(start as u64);serial::line("");
+                        tasks.report_io_peers("START",pid,token);
+                    },
+                    Err(_)=>{let _=tasks.finish_io_wait(pid,token,-5i64 as u64);},
+                }
             }
         }
         let mut incoming=None;
@@ -532,13 +576,19 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI"),
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
                     Command::Idle => {
                         console.write("IDLE TIMER WAKES: "); console.number(idle.wakes); console.line("");
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
+                    }
+                    Command::IoWait => {
+                        if storage.async_active() {console.line("NVMe busy.");}
+                        else if let Some(pid)=tasks.spawn_io_probe(frames) {
+                            serial::line("");serial::write("ZEROOS_P3_IO_SPAWN PID=");serial::number(pid);serial::line("");
+                        } else {console.line("I/O probe unavailable.");}
                     }
                     Command::NvRead => {
                         use crate::block::Error;

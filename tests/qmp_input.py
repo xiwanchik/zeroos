@@ -285,6 +285,16 @@ def exercise(port, log):
             wait_guest('TASK AP RECLAIM_OK PID=1019')
             keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
             keyseq((*'perf','ret'));wait_guest('ZEROOS_P2_PERF_END')
+            keyseq((*'execb','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
+            wait_guest('TASK ELF SPAWN: 1020');wait_guest('TASK ELF PREEMPT: 1020')
+            keyseq((*'iowait','ret'));wait_guest('ZEROOS_P3_IO_SPAWN PID=1021')
+            wait_guest('ZEROOS_P3_IO_BLOCK PID=1021');wait_guest('ZEROOS_P3_IO_WAKE PID=1021')
+            wait_guest('TASK ELF EXIT: 1021 STATUS: 86269381')
+            data=log.read_text(encoding='ascii',errors='replace').splitlines()
+            reaps=data.count('TASK REAPED: 2');empty=data.count('TASK TABLE EMPTY')
+            keyseq((*'kill','spc',*'1020','ret'));wait_guest('TASK 1020 CANCELLED')
+            keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',reaps+1)
+            keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
 
 
 

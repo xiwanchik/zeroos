@@ -152,6 +152,22 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             foreach ($id in $apPids) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
             Send-Keys @('p','e','r','f','ret'); Wait-Guest 'ZEROOS_P2_PERF_END'
+            # Independent BSP peer + actual CPL3 I/O waiter, after old gates.
+            $peer=$first+$count; $waiter=$peer+1
+            Send-Keys @('e','x','e','c','b','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+            Wait-Guest "TASK ELF SPAWN: $peer"; Wait-Guest "TASK ELF PREEMPT: $peer"
+            Send-Keys @('i','o','w','a','i','t','ret')
+            Wait-Guest "ZEROOS_P3_IO_SPAWN PID=$waiter"
+            Wait-Guest "ZEROOS_P3_IO_BLOCK PID=$waiter"
+            Wait-Guest "ZEROOS_P3_IO_WAKE PID=$waiter"
+            Wait-Guest "TASK ELF EXIT: $waiter STATUS: 86269381"
+            $data=Get-Content -LiteralPath $Log -Raw
+            $reaps=[regex]::Matches($data,'(?m)^TASK REAPED: 2\r?$').Count
+            $empties=[regex]::Matches($data,'(?m)^TASK TABLE EMPTY\r?$').Count
+            Send-Keys (@('k','i','l','l','spc') + @($peer.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret'))
+            Wait-Guest "TASK $peer CANCELLED"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 2' ($reaps+1)
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($empties+1)
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -197,7 +213,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             if ($cpus -notin @(1,2,4)) {throw 'Stress CPU count invalid'}
             $admissions=@([regex]::Matches($data,'(?m)^ZEROOS_P2_EXEC_ADMIT PID=([0-9]+) APIC=[0-9]+ MODE=[12]\r?$'))
             if ($admissions.Count -lt 2) {throw 'Stress preceding admission evidence missing'}
-            $next=[int]$admissions[-1].Groups[1].Value+1
+            $ioSpawn=@([regex]::Matches($data,'(?m)^ZEROOS_P3_IO_SPAWN PID=([0-9]+)\r?$'))
+            if ($ioSpawn.Count -ne 1 -or [int]$ioSpawn[0].Groups[1].Value -ne ([int]$admissions[-1].Groups[1].Value+2)) {throw 'Stress preceding I/O probe evidence missing'}
+            $next=[int]$ioSpawn[0].Groups[1].Value+1
             $base=Get-StressSnapshot
             if ($base.Rows.Count -ne 0) {throw 'Stress initial task table not empty'}
             $workerCount=[Math]::Min(3,$cpus)

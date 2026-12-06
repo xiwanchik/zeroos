@@ -269,6 +269,16 @@ for marker in ('ZEROOS_P3_ASYNC_BOUNDS_OK','ZEROOS_P3_ASYNC_LIST_BEGIN','ZEROOS_
     assert marker in terminal and marker in s and marker in linux
 assert "Wait-Guest 'ZEROOS_P3_ASYNC_LIST_DONE COUNT=3'" in q
 assert "Wait-Guest 'ZEROOS_P3_ASYNC_WORKERS_END'" in q
+# P3.5a: exact acknowledged BSP wait token, no raw DMA/user pointer.
+assert 'IoRead(u64)' in user and 'Some(Block::IoRead(_)) | None => false' in user
+assert 'Some(Block::IoRead(lease.generation))' in user and 't.io_probe && !t.ap_runtime && arg==0' in user
+assert 't.blocked!=Some(Block::IoRead(token))' in user and 'c.frame[14]=result' in user
+assert 'fn io_wait_request(' in user and 'fn finish_io_wait(' in user
+assert '"cmp rax, 0x5b01"' in user and '"mov qword ptr [rip + {yielded}], 5"' in user
+assert 'tasks.finish_io_wait(pid,token,hash as u64)' in terminal
+assert 'tasks.finish_io_wait(pid,token,-5i64 as u64)' in terminal
+for marker in ('ZEROOS_P3_IO_SPAWN PID=','ZEROOS_P3_IO_BLOCK PID=','ZEROOS_P3_IO_SUBMIT PID=','ZEROOS_P3_IO_COMPLETE PID=','ZEROOS_P3_IO_WAKE PID=','ZEROOS_P3_IO_PEER PHASE='):
+    assert (marker in user or marker in terminal) and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
