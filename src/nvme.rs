@@ -325,14 +325,14 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     });
     let disabled=pci::nvme_enable_dma(false);
     if !ok || !disabled {return None;}
-    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None})
+    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None,error_probe_stopped:false})
 }
 
 /// BSP-owned disposable QEMU fixture. Persist only fully acknowledged
 /// read queue state across calls. MMIO never spans a scheduler iteration.
 /// Bus mastering stays enabled ONLY during a reserved-buffer async request.
 /// Writes/readback use independent reset sessions.
-pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead> }
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool }
 pub(crate) const ASYNC_MAX:usize=32;
 pub(crate) struct AsyncSector {pub index:usize,pub lba:u64,pub cid:u32,pub bytes:[u8;512],pub last:bool}
 struct AsyncRead {io:Queue,start:u32,done:usize,count:usize,lbas:[u64;ASYNC_MAX]}
@@ -365,6 +365,25 @@ impl Runtime {
     pub(crate) fn start_async(&mut self,lbas:&[u64])->Result<u32,Error> {
         if lbas.is_empty() || lbas.iter().any(|&lba|lba>=BLOCKS) {return Err(Error::Range);}
         if lbas.len()>ASYNC_MAX {return Err(Error::TransferLimit);}
+        self.start_async_inner(lbas)
+    }
+    // Explicit disposable-fixture diagnostic only; never expose this
+    // out-of-range read to an ordinary caller or issue an invalid write.
+    pub(crate) fn start_async_error_probe(&mut self)->Result<u32,Error> {
+        self.start_async_inner(&[BLOCKS])
+    }
+    pub(crate) fn error_probe_stopped(&self)->bool {
+        self.failed && self.error_probe_stopped && !self.async_active()
+    }
+    // Only the precisely verified, stopped diagnostic error is recoverable.
+    // The following fresh request must open/reset anew; no old I/O is replayed.
+    pub(crate) fn reset_error_probe(&mut self)->bool {
+        if !self.owns_controller() || !self.error_probe_stopped() || self.read_queue.is_some() {return false;}
+        self.error_probe_stopped=false;
+        self.failed=false;
+        true
+    }
+    fn start_async_inner(&mut self,lbas:&[u64])->Result<u32,Error> {
         if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
         let mut list=[0u64;ASYNC_MAX];list[..lbas.len()].copy_from_slice(lbas);
         let mut saved=self.read_queue.take();
@@ -403,6 +422,8 @@ impl Runtime {
         if !self.owns_controller() || self.failed {return Err(Error::Io);}
         let Some(mut state)=self.async_read.take() else {return Err(Error::Io);};
         let mut completed=None;
+        let mut verified_error=false;
+        let mut stop_ok=false;
         let mapped=unsafe {paging::with_nvme_mmio(self.bar,|regs,db| {
             let ok=match state.io.poll(regs,db) {
                 Ok(false)=>true,
@@ -420,13 +441,38 @@ impl Runtime {
                         else {state.post(regs,db,data)}
                     }
                 },
-                Err(())=>false,
+                Err(())=>{
+                    // Check the real CQE and entire untouched DMA buffer
+                    // before reset; timeout or other failures are NOT accepted.
+                    if state.count==1 && state.done==0 && state.lba()==BLOCKS {
+                        if let Some(p)=state.io.pending {
+                            let cqe=u64::from(state.io.head)*16;
+                            let status=load(state.io.cq,cqe+12);
+                            fence();
+                            let sq=load(state.io.cq,cqe+8);
+                            verified_error=state.io.failed && status&0xffff==p.cid
+                                && (status>>16)&1==state.io.phase && (status>>17)&0x7ff==0x80
+                                && sq>>16==state.io.id && sq&0xffff==p.tail
+                                && p.cid==state.io.cid && p.tail==state.io.tail
+                                && timer::tsc().wrapping_sub(p.start)<p.timeout
+                                && (0..PAGE).all(|i|byte(self.pages[4],i)==0xa5);
+                        }
+                    }
+                    false
+                },
             };
-            if !ok {let _=stop_controller(regs);}
+            if !ok {stop_ok=stop_controller(regs);}
             ok
         })};
         if !mapped {
-            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(Error::Io);
+            self.failed=true;
+            let disabled=unsafe {pci::nvme_enable_dma(false)};
+            self.error_probe_stopped=verified_error && stop_ok && disabled;
+            if self.error_probe_stopped {
+                serial::line("");
+                log("ZEROOS_P3_IO_ERROR_CQ SC=128 CID=",state.io.cid as u64);
+            }
+            return Err(Error::Io);
         }
         if state.done!=state.count {self.async_read=Some(state);return Ok(completed);}
         if !unsafe {pci::nvme_enable_dma(false)} {self.failed=true;return Err(Error::Io);}

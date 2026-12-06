@@ -176,6 +176,35 @@ with tempfile.TemporaryDirectory() as tmp:
                 not re.search(rf'(?m)^(?:ZEROOS_P3_IO_WAKE PID={old} |TASK (?:ELF|AP) EXIT: {old} )',result) and
                 re.search(r'TASK REAPED: 1\r?\n[\s\S]*TASK TABLE EMPTY',result[rows[10].start():rows[11].start()])):
             raise RuntimeError('cancellation token, CID or reclaim mismatch')
+        bad,good=1026,1027
+        patterns=(
+            rf'ZEROOS_P3_IO_ERROR_BEGIN PID={bad} FREE=([1-9]\d*)',
+            rf'ZEROOS_P3_IO_BLOCK PID={bad} TOKEN=([1-9]\d*) SLICES=0',
+            rf'ZEROOS_P3_IO_SUBMIT PID={bad} TOKEN=([1-9]\d*) CID=(\d+)',
+            r'ZEROOS_P3_IO_ERROR_CQ SC=128 CID=(\d+)',
+            rf'ZEROOS_P3_IO_ERROR PID={bad} TOKEN=([1-9]\d*) CID=(\d+)',
+            rf'ZEROOS_P3_IO_WAKE PID={bad} TOKEN=([1-9]\d*) RESULT=18446744073709551611 SLICES=0',
+            rf'TASK ELF EXIT: {bad} STATUS: 18446744073709551611',
+            rf'ZEROOS_P3_IO_ERROR_RESET PID={good}',
+            rf'ZEROOS_P3_IO_BLOCK PID={good} TOKEN=([1-9]\d*) SLICES=0',
+            rf'ZEROOS_P3_IO_SUBMIT PID={good} TOKEN=([1-9]\d*) CID=0',
+            rf'ZEROOS_P3_IO_COMPLETE PID={good} TOKEN=([1-9]\d*) CID=32 FNV32=86269381',
+            rf'ZEROOS_P3_IO_WAKE PID={good} TOKEN=([1-9]\d*) RESULT=86269381 SLICES=0',
+            rf'TASK ELF EXIT: {good} STATUS: 86269381',
+            r'ZEROOS_P3_IO_ERROR_CLEAN FREE=([1-9]\d*)',
+        )
+        err=[]
+        for pattern in patterns:
+            hits=list(re.finditer(r'(?m)^'+pattern+r'\r?$',result))
+            if len(hits)!=1 or hits[0].start()<=(err[-1].start() if err else rows[11].start()):
+                raise RuntimeError('invalid process I/O error evidence: '+pattern)
+            err.append(hits[0])
+        if not (err[1][1]!=err[8][1] and err[0][1]==err[13][1] and err[2][2]==rows[8][2] and
+                int(err[3][1])==(int(err[2][2])+1)%65536 and err[3][1]==err[4][2] and
+                all(err[i][1]==err[1][1] for i in (2,4,5)) and all(err[i][1]==err[8][1] for i in (9,10,11)) and
+                not re.search(rf'(?m)^ZEROOS_P3_IO_COMPLETE PID={bad} ',result) and
+                all(re.search(r'TASK REAPED: 1\r?\n[\s\S]*TASK TABLE EMPTY',result[err[x].start():err[y].start()]) for x,y in ((6,7),(12,13)))):
+            raise RuntimeError('invalid error delivery or reset')
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

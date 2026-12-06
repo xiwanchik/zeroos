@@ -294,6 +294,41 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $Data.Substring($cancelRows[10].Index,$cancelRows[11].Index-$cancelRows[10].Index) -notmatch '(?s)TASK REAPED: 1\r?\n.*TASK TABLE EMPTY') {return $false}
         foreach ($i in @(2,3,5,6)) {if ($cancelRows[$i].Groups[1].Value -cne $oldToken) {return $false}}
         foreach ($i in @(7,8,9)) {if ($cancelRows[$i].Groups[1].Value -cne $newToken) {return $false}}
+        $bad=$new+1; $good=$bad+1
+        $patterns=@(
+            "ZEROOS_P3_IO_ERROR_BEGIN PID=$bad FREE=([1-9][0-9]*)",
+            "ZEROOS_P3_IO_BLOCK PID=$bad TOKEN=([1-9][0-9]*) SLICES=0",
+            "ZEROOS_P3_IO_SUBMIT PID=$bad TOKEN=([1-9][0-9]*) CID=([0-9]+)",
+            'ZEROOS_P3_IO_ERROR_CQ SC=128 CID=([0-9]+)',
+            "ZEROOS_P3_IO_ERROR PID=$bad TOKEN=([1-9][0-9]*) CID=([0-9]+)",
+            "ZEROOS_P3_IO_WAKE PID=$bad TOKEN=([1-9][0-9]*) RESULT=18446744073709551611 SLICES=0",
+            "TASK ELF EXIT: $bad STATUS: 18446744073709551611",
+            "ZEROOS_P3_IO_ERROR_RESET PID=$good",
+            "ZEROOS_P3_IO_BLOCK PID=$good TOKEN=([1-9][0-9]*) SLICES=0",
+            "ZEROOS_P3_IO_SUBMIT PID=$good TOKEN=([1-9][0-9]*) CID=0",
+            "ZEROOS_P3_IO_COMPLETE PID=$good TOKEN=([1-9][0-9]*) CID=32 FNV32=86269381",
+            "ZEROOS_P3_IO_WAKE PID=$good TOKEN=([1-9][0-9]*) RESULT=86269381 SLICES=0",
+            "TASK ELF EXIT: $good STATUS: 86269381",
+            'ZEROOS_P3_IO_ERROR_CLEAN FREE=([1-9][0-9]*)'
+        )
+        $errRows=@();$last=$cancelRows[11].Index
+        foreach ($pattern in $patterns) {
+            $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+            if ($hits.Count -ne 1 -or $hits[0].Index -le $last) {return $false}
+            $errRows+=$hits[0];$last=$hits[0].Index
+        }
+        $errToken=$errRows[1].Groups[1].Value;$goodToken=$errRows[8].Groups[1].Value
+        if ($errToken -ceq $goodToken -or $errRows[0].Groups[1].Value -cne $errRows[13].Groups[1].Value -or
+            $errRows[2].Groups[2].Value -cne $cancelRows[8].Groups[2].Value -or
+            [int]$errRows[3].Groups[1].Value -ne (([int]$errRows[2].Groups[2].Value+1)%65536) -or
+            $errRows[3].Groups[1].Value -cne $errRows[4].Groups[2].Value -or
+            $Data -match ("(?m)^ZEROOS_P3_IO_COMPLETE PID=$bad ")) {return $false}
+        foreach ($i in @(2,4,5)) {if ($errRows[$i].Groups[1].Value -cne $errToken) {return $false}}
+        foreach ($i in @(9,10,11)) {if ($errRows[$i].Groups[1].Value -cne $goodToken) {return $false}}
+        foreach ($pair in @(@(6,7),@(12,13))) {
+            if ($Data.Substring($errRows[$pair[0]].Index,$errRows[$pair[1]].Index-$errRows[$pair[0]].Index) -notmatch '(?s)TASK REAPED: 1\r?\n.*TASK TABLE EMPTY') {return $false}
+        }
+
 
     }
     if ($effectiveMode -eq 'FULL') {

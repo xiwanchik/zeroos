@@ -295,6 +295,13 @@ assert 'tasks.io_wait_request()!=Some((new,next_token))' in terminal
 assert 'frames.remaining()!=free || storage.async_active()' in terminal
 for marker in ('ZEROOS_P3_IO_CANCEL_BEGIN PID=','ZEROOS_P3_IO_CANCEL_REAP PID=','ZEROOS_P3_IO_STALE_REJECT PID=','ZEROOS_P3_IO_CANCEL_CLEAN FREE='):
     assert marker in terminal and marker in s and marker in linux
+# P3.5d: actual CQ error, safe stop, EIO delivery and explicit fresh reset.
+assert 'self.start_async_inner(&[BLOCKS])' in nvme
+assert 'self.error_probe_stopped=verified_error && stop_ok && disabled' in nvme
+assert 'state.count==1 && state.done==0 && state.lba()==BLOCKS' in nvme
+assert 'storage.reset_error_probe()' in terminal and 'storage.start_async_error_probe()' in terminal
+for marker in ('ZEROOS_P3_IO_ERROR_BEGIN PID=','ZEROOS_P3_IO_ERROR_CQ SC=128 CID=','ZEROOS_P3_IO_ERROR PID=','ZEROOS_P3_IO_ERROR_RESET PID=','ZEROOS_P3_IO_ERROR_CLEAN FREE='):
+    assert (marker in nvme or marker in terminal) and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

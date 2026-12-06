@@ -191,6 +191,23 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' ($reaps+1)
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($empties+1)
             Send-Keys @('i','o','c','h','e','c','k','ret'); Wait-Guest 'ZEROOS_P3_IO_CANCEL_CLEAN'
+            $bad=$new+1; $good=$bad+1
+            Send-Keys @('i','o','e','r','r','o','r','ret')
+            Wait-Guest "ZEROOS_P3_IO_ERROR PID=$bad"
+            Wait-Guest "TASK ELF EXIT: $bad STATUS: 18446744073709551611"
+            foreach ($id in @($bad,$good)) {
+                if ($id -eq $good) {
+                    Send-Keys @('i','o','r','e','s','e','t','ret')
+                    Wait-Guest "ZEROOS_P3_IO_ERROR_RESET PID=$good"
+                    Wait-Guest "TASK ELF EXIT: $good STATUS: 86269381"
+                }
+                $data=Get-Content -LiteralPath $Log -Raw
+                $reaps=[regex]::Matches($data,'(?m)^TASK REAPED: 1\r?$').Count
+                $empties=[regex]::Matches($data,'(?m)^TASK TABLE EMPTY\r?$').Count
+                Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' ($reaps+1)
+                Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($empties+1)
+            }
+            Send-Keys @('i','o','c','h','e','c','k','ret'); Wait-Guest 'ZEROOS_P3_IO_ERROR_CLEAN'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -244,7 +261,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             }
             $cancel=@([regex]::Matches($data,'(?m)^ZEROOS_P3_IO_CANCEL_BEGIN PID=([0-9]+) FREE=[0-9]+\r?$'))
             if ($cancel.Count -ne 1 -or [int]$cancel[0].Groups[1].Value -ne ([int]$ioSpawn[-1].Groups[1].Value+1)) {throw 'Stress cancellation PID mismatch'}
-            $next=[int]$cancel[0].Groups[1].Value+2
+            $err=@([regex]::Matches($data,'(?m)^ZEROOS_P3_IO_ERROR_BEGIN PID=([0-9]+) FREE=[0-9]+\r?$'))
+            if ($err.Count -ne 1 -or [int]$err[0].Groups[1].Value -ne ([int]$cancel[0].Groups[1].Value+2)) {throw 'Stress error probe PID mismatch'}
+            $next=[int]$err[0].Groups[1].Value+2
             $base=Get-StressSnapshot
             if ($base.Rows.Count -ne 0) {throw 'Stress initial task table not empty'}
             $workerCount=[Math]::Min(3,$cpus)

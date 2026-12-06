@@ -306,6 +306,17 @@ def exercise(port, log):
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 1',reaps+1)
             keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
             keyseq((*'iocheck','ret'));wait_guest('ZEROOS_P3_IO_CANCEL_CLEAN')
+            keyseq((*'ioerror','ret'));wait_guest('ZEROOS_P3_IO_ERROR PID=1026')
+            wait_guest('TASK ELF EXIT: 1026 STATUS: 18446744073709551611')
+            for pid in (1026,1027):
+                if pid==1027:
+                    keyseq((*'ioreset','ret'));wait_guest('ZEROOS_P3_IO_ERROR_RESET PID=1027')
+                    wait_guest('TASK ELF EXIT: 1027 STATUS: 86269381')
+                data=log.read_text(encoding='ascii',errors='replace').splitlines()
+                reaps=data.count('TASK REAPED: 1');empty=data.count('TASK TABLE EMPTY')
+                keyseq((*'reap','ret'));wait_guest('TASK REAPED: 1',reaps+1)
+                keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
+            keyseq((*'iocheck','ret'));wait_guest('ZEROOS_P3_IO_ERROR_CLEAN')
 
 
 
