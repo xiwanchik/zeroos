@@ -41,6 +41,13 @@ assert "$expectedXstateMode = if ($case.Whpx) { '' } elseif ($case.Normal) { '1'
 assert s.count("Test-RuntimeSmp $data $case.Cpu $expectedXstateMode)")==3
 linux=(r/'smoke.py').read_text()
 assert "'-cpu', 'qemu64,+xsave,+avx,enforce=on'" in linux and "any(b!='2' for a,b in xs)" in linux
+# CPU-owned probe buffers and diagnostic trace are not PASS evidence.
+xs_source=(r/'src/xstate_probe.rs').read_text()
+assert 'static WORK:' in xs_source and 'write_bytes(ptr,0,1)' in xs_source
+assert 'let mut p=Probe' not in xs_source
+assert xs_source.index('"xsave64 [r10]"') < xs_source.index('"xrstor64 [r10]"')
+assert xs_source.index('"xrstor64 [r10]"') < xs_source.index('"mov eax, r8d", "xor edx, edx", "xor ecx, ecx", "xsetbv"')
+assert '-debugcon file:logs/$name.xstate.log' in s and 'isa-debugcon.iobase=0xe9' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

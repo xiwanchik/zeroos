@@ -5,7 +5,9 @@ P2 remains OPEN. P2.4e/A1/A2/B/C/P2-RUNTIME-1/2/3 accepted. Last independently a
 
 Manual P2-RUNTIME-4a evidence: ZeroOS-logs-20261206-063620.zip; Developer workspace identifies ead9977e5cffd91af06eaf50e6c560ff2d55ac0a. FULL 6/6 TCG, diagnostic XSTATE MODE=1 on every CPU in both rounds. QEMU 11.1.0; EFI SHA256 9FA27BC80117FC037117B86D79423C5B1310D0819241E717CE0BEACBCA666AEC. Legacy regression passed, not AVX qualification.
 
-Manual candidate P2-RUNTIME-4b: source base ead9977; keep all existing kernel code, normal TCG profile, optional WHPX, regressions and immutable SMART baseline. Diagnostic TCG explicitly requests qemu64,+xsave,+avx,enforce=on; require exact MODE=2 for every CPU in both rounds. Normal TCG must retain MODE=1. Linux diagnostic also requires MODE=2. No fallback PASS for diagnostic AVX. Actual new FULL pending; no user/IRQ/tasktable/migration XSAVE conversion yet; P2-RUNTIME-4 remains open. Next after successful AVX evidence: integrate expanded context into actual user-task switches.
+Manual P2-RUNTIME-4b FAIL: ZeroOS-logs-20261206-065527.zip, bf64da107abf19f1d5cb23f5eccf810cf5415f03, Rust build 17.38 s, FULL 3/6. All normal MODE=1 PASS; all AVX diagnostic cases reach kernel ready then time out after smp before first XSTATE row, including 1 CPU. Six NVMe backing hashes unchanged; VM stderr empty. No instruction-level root cause established.
+
+Manual candidate P2-RUNTIME-4b-fix1: use CPU-owned 64-byte-aligned static probe buffers; save and restore complete XCR0=7 image while mask 7 remains enabled, then restore legacy state, prior XCR0 and CR4. BSP-only debugcon trace in diagnostic logs/*.xstate.log distinguishes capability/layout, buffer init, XGETBV, XSETBV, XSAVE, XRSTOR and restoration stages. Keep all six cases and mandatory diagnostic MODE=2, original baseline and roadmap. New Rust/QEMU results pending. P2-RUNTIME-4 remains open; no user/IRQ/tasktable conversion yet.
 
 Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
 <!-- zeroos-state-v1:end -->

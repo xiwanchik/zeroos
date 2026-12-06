@@ -1,3 +1,9 @@
+# P2-RUNTIME-4b-fix1 — repair and instruction-stage diagnostics
+
+4b report ZeroOS-logs-20261206-065527.zip (bf64da1): FULL 3/6, all normal PASS, all AVX diagnostic FAIL at QMP guest marker SMP_RUNTIME_PROBE_OK. Diagnostic UART ends after smp command without XSTATE rows; 1 CPU reproduces. All NVMe backing hashes unchanged. Candidate moves probe workspace off the stack, restores full enabled state before restoring prior XCR0 and CR4, adds BSP-only debugcon trace (a/b/c/d, A..O, e/f; x/y/X indicate rejected state). This is a targeted repair with instrumentation, not a proven root cause. No new VM result yet; previous host validators still require MODE=2 on every diagnostic CPU in both rounds.
+
+---
+
 # P2-RUNTIME-4b — AVX qualification candidate, new runtime result pending
 
 Prior manual archive ead9977: ZeroOS-logs-20261206-063620.zip, FULL 6/6 TCG; default QEMU CPU exposed legacy MODE=1 only on all diagnostic CPUs, QEMU 11.1.0, smoke 264.34 s. Candidate requests explicit XSAVE/AVX in diagnostic profiles and enforces MODE=2; normal TCG retains MODE=1. Host validators modified without removing existing regressions, disk integrity checks or baseline. No new Rust/PowerShell/QEMU execution claimed. P2-RUNTIME-4 remains open; kernel task context conversion not included.

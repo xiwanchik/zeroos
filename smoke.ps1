@@ -16,7 +16,7 @@ $normalCases = @($cases | ForEach-Object { @{Ram=$_.Ram;Cpu=$_.Cpu;Normal=$true}
 $cases = @($normalCases) + @($cases)
 # Remove only this harness's prior outputs. Never mix results across runs.
 foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast','ram256-cpu1-normal','ram512-cpu2-normal','ram2048-cpu4-normal')) {
-    foreach ($suffix in @('.serial.log','.stderr.log','.stdout.log','.serial.log.gpu.ppm','.serial.log.wm-initial.gop.ppm','.serial.log.wm-initial.gpu.ppm','.serial.log.wm-drag.gop.ppm','.serial.log.wm-drag.gpu.ppm')) {
+    foreach ($suffix in @('.serial.log','.stderr.log','.stdout.log','.xstate.log','.serial.log.gpu.ppm','.serial.log.wm-initial.gop.ppm','.serial.log.wm-initial.gpu.ppm','.serial.log.wm-drag.gop.ppm','.serial.log.wm-drag.gpu.ppm')) {
         Remove-Item -LiteralPath ('logs/' + $old + $suffix) -ErrorAction SilentlyContinue
     }
 }
@@ -150,7 +150,7 @@ foreach ($case in $cases) {
         # must actually expose XSAVE+AVX; no silent fallback to MODE=1.
         $expectedXstateMode = if ($case.Whpx) { '' } elseif ($case.Normal) { '1' } else { '2' }
         if ($case.Normal) { $argsLine = $argsLine.Replace('-display none','-display sdl,gl=off') }
-        else { $argsLine += ' -cpu qemu64,+xsave,+avx,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic' }
+        else { $argsLine += ' -cpu qemu64,+xsave,+avx,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic'; $argsLine += " -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9" }
         Write-Host "XSAVE qualification expected MODE=$expectedXstateMode"
         if ($case.Whpx) { $argsLine = $argsLine.Replace('-accel tcg','-accel whpx') }
         Write-Host "QEMU arguments: $argsLine"

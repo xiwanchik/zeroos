@@ -22,7 +22,8 @@ backing = root / 'fixtures/nvme-test.img'
 backing_hash = hashlib.sha256(backing.read_bytes()).digest()
 with tempfile.TemporaryDirectory() as tmp:
     log = Path(tmp) / 'serial.log'
-    command = [a.qemu, '-machine', 'q35', '-accel', 'tcg', '-cpu', 'qemu64,+xsave,+avx,enforce=on', '-m', '512M', '-smp', '2', '-bios', str(firmware), '-drive', f'format=raw,file=fat:{root / "esp"}', '-drive', f'if=none,id=zero_fixture,format=raw,snapshot=on,file={root / "fixtures/read-test.img"}', '-device', 'ide-hd,drive=zero_fixture,bus=ide.1', '-drive', f'if=none,id=zero_nvme,format=raw,snapshot=on,file={root / "fixtures/nvme-test.img"}', '-device', 'nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0','-vga','std','-device','virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu', '-net', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-no-reboot', '-no-shutdown']
+    xstate_trace = Path(tmp) / 'xstate.log'
+    command = [a.qemu, '-machine', 'q35', '-accel', 'tcg', '-cpu', 'qemu64,+xsave,+avx,enforce=on', '-m', '512M', '-smp', '2', '-bios', str(firmware), '-drive', f'format=raw,file=fat:{root / "esp"}', '-drive', f'if=none,id=zero_fixture,format=raw,snapshot=on,file={root / "fixtures/read-test.img"}', '-device', 'ide-hd,drive=zero_fixture,bus=ide.1', '-drive', f'if=none,id=zero_nvme,format=raw,snapshot=on,file={root / "fixtures/nvme-test.img"}', '-device', 'nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0','-vga','std','-device','virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu', '-net', 'none', '-debugcon', f'file:{xstate_trace}', '-global', 'isa-debugcon.iobase=0xe9', '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-no-reboot', '-no-shutdown']
     sys.path.insert(0,str(root / 'tests'))
     from qmp_input import exercise
     with socket.socket() as reservation:
@@ -128,6 +129,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise SystemExit('FAIL: missing boot markers')
         print('PASS: firmware exit and kernel entry confirmed by serial log')
     finally:
+        if xstate_trace.exists():
+            print('XSAVE BSP trace:', xstate_trace.read_bytes().decode('ascii', errors='replace'))
         if p.poll() is None:
             p.terminate()
             try: p.wait(timeout=5)
