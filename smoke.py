@@ -58,6 +58,23 @@ with tempfile.TemporaryDirectory() as tmp:
         sleep_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=([1-9]\d*) PID=1014 MODE=2\r?$',result)
         if len(sleep_rows)!=1 or sleep_rows[0]!=ap_rows[0][0]:
             raise RuntimeError('AP sleep worker did not resume on the AP')
+        wait_rows=re.findall(r'(?m)^ZEROOS_P2_AP_WAIT PID=1016 TARGET=1015 APIC=([1-9]\d*)\r?$',result)
+        fault_rows=re.findall(r'(?m)^ZEROOS_P2_AP_FAULT PID=1017 APIC=([1-9]\d*) VECTOR=6 RIP=70368744177664 MODE=2\r?$',result)
+        if len(wait_rows)!=1 or len(fault_rows)!=1 or wait_rows[0]!=fault_rows[0]:
+            raise RuntimeError('missing AP wait/fault evidence')
+        lifecycle=['TASK ELF PREEMPT: 1015','TASK BLOCK: 1016',f'ZEROOS_P2_AP_WAIT PID=1016 TARGET=1015 APIC={wait_rows[0]}','TASK AP FAULT: 1017 VECTOR: 6',f'ZEROOS_P2_AP_FAULT PID=1017 APIC={fault_rows[0]} VECTOR=6 RIP=70368744177664 MODE=2','TASK 1016 BLOCKED','TASK 1015 CANCELLED','TASK WAKE: 1016','TASK AP EXIT: 1016 STATUS: 77']
+        pos=-1
+        for marker in lifecycle:
+            hits=list(re.finditer(r'(?m)^(?:zero> )?'+re.escape(marker)+r'\r?$',result))
+            if len(hits)!=1 or hits[0].start()<=pos:
+                raise RuntimeError('AP lifecycle order: '+marker)
+            pos=hits[0].start()
+        for pid in (1016,1017):
+            marker=f'TASK AP RECLAIM_OK PID={pid}'
+            if result.splitlines().count(marker)!=1 or result.index(marker)<=pos:
+                raise RuntimeError('AP lifecycle reclaim: '+marker)
+        if not re.search(r'TASK REAPED: 3\r?\n[\s\S]*TASK TABLE EMPTY',result[pos:]):
+            raise RuntimeError('AP lifecycle table did not drain')
         if 'ZEROOS_P2_AP_REBALANCE ' in result:
             raise RuntimeError('unexpected migration with only one AP')
         if 'ZEROOS_P2_AP_PARALLEL_OK' in result:

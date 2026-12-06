@@ -174,6 +174,12 @@ assert user.count('resolve_block(')==3
 assert 'let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]' in user
 assert 'TASK BLOCK: $sleepPid' in q and 'TASK WAKE: $sleepPid' in q
 assert 'TASK BLOCK: 1014' in linux and 'TASK WAKE: 1014' in linux
+# Actual VFS waitpid/UD fixtures and strict lifecycle ordering in both hosts.
+assert 'ZEROOS_P2_AP_WAIT PID=' in user and 'ZEROOS_P2_AP_FAULT PID=' in user
+assert 'fault_rip:if reason==4 && cs==0x33' in ap
+assert 'TASK AP EXIT: $waitPid STATUS: 77' in q and 'TASK AP EXIT: 1016 STATUS: 77' in linux
+assert 'VECTOR=6 RIP=70368744177664' in s and 'VECTOR=6 RIP=70368744177664' in linux
+assert '("wait.elf", &WAIT_ELF)' in (r/'src/vfs.rs').read_text()
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

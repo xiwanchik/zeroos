@@ -1983,7 +1983,7 @@ impl TaskTable {
                 || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=index
                 || reply.len>reply.bytes.len() {return Err(());}
             let c=t.context.as_mut().ok_or(())?;
-            if ack.extended!=c.use_xsave {return Err(());}
+            if ack.extended!=c.use_xsave || (reply.reason!=4 && reply.fault_rip.is_some()) {return Err(());}
             match reply.reason {
                 1|2|5|6=>{
                     reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
@@ -2006,6 +2006,11 @@ impl TaskTable {
                     t.blocked=resolve_block(t.process.pid,c.frame[12],if reply.reason==5 {3} else {4},&states,&mut c.frame[14]);
                     if t.blocked.is_some() {
                         serial::line("");serial::write("TASK BLOCK: ");serial::number(t.process.pid);serial::line("");
+                        if let Some(Block::WaitPid(target))=t.blocked {
+                            serial::write("ZEROOS_P2_AP_WAIT PID=");serial::number(key.pid);
+                            serial::write(" TARGET=");serial::number(target);
+                            serial::write(" APIC=");serial::number(key.apic as u64);serial::line("");
+                        }
                         ProcessState::Blocked
                     } else {ProcessState::Ready}
                 },
@@ -2047,6 +2052,13 @@ impl TaskTable {
                 ProcessState::Faulted=>{
                     serial::line("");serial::write("TASK AP FAULT: ");serial::number(pid);
                     serial::write(" VECTOR: ");serial::number(ack.status);serial::line("");
+                    if let Some(rip)=reply.fault_rip {
+                        serial::write("ZEROOS_P2_AP_FAULT PID=");serial::number(pid);
+                        serial::write(" APIC=");serial::number(key.apic as u64);
+                        serial::write(" VECTOR=");serial::number(ack.status);
+                        serial::write(" RIP=");serial::number(rip);
+                        serial::write(" MODE=");serial::number(if c.use_xsave {2} else {1});serial::line("");
+                    }
                 },
                 ProcessState::Cancelled=>{
                     serial::line("");serial::write("TASK ");serial::number(pid);serial::line(" CANCELLED");

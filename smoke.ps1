@@ -105,6 +105,26 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
                     $Data.IndexOf('TASK 1013 CANCELLED') -lt 0 -or
                     $Data.IndexOf('TASK 1013 CANCELLED') -ge $move.Index) {return $false}
             } elseif ($Data -match '(?m)^ZEROOS_P2_AP_REBALANCE ') {return $false}
+            $targetPid=$sleepPid+1; $waitPid=$sleepPid+2; $faultPid=$sleepPid+3
+            $waitRows=@([regex]::Matches($Data,("(?m)^ZEROOS_P2_AP_WAIT PID=$waitPid TARGET=$targetPid APIC=([1-9][0-9]*)\r?$")))
+            $faultRows=@([regex]::Matches($Data,("(?m)^ZEROOS_P2_AP_FAULT PID=$faultPid APIC=([1-9][0-9]*) VECTOR=6 RIP=70368744177664 MODE=([12])\r?$")))
+            if ($waitRows.Count -ne 1 -or $faultRows.Count -ne 1 -or
+                ($ExpectedXstateMode -and $faultRows[0].Groups[2].Value -cne $ExpectedXstateMode) -or
+                ($Cpus -eq 4 -and $waitRows[0].Groups[1].Value -ceq $faultRows[0].Groups[1].Value) -or
+                ($Cpus -eq 2 -and $waitRows[0].Groups[1].Value -cne $faultRows[0].Groups[1].Value)) {return $false}
+            $sequence=@("TASK ELF PREEMPT: $targetPid","TASK BLOCK: $waitPid",$waitRows[0].Value.TrimEnd([char]13),"TASK AP FAULT: $faultPid VECTOR: 6",$faultRows[0].Value.TrimEnd([char]13),"TASK $waitPid BLOCKED","TASK $targetPid CANCELLED","TASK WAKE: $waitPid","TASK AP EXIT: $waitPid STATUS: 77")
+            $previous=-1
+            foreach ($m in $sequence) {
+                $hits=@([regex]::Matches($Data,('(?m)^(?:zero> )?'+[regex]::Escape($m)+'\r?$')))
+                if ($hits.Count -ne 1 -or $hits[0].Index -le $previous) {return $false}
+                $previous=$hits[0].Index
+            }
+            foreach ($id in @($waitPid,$faultPid)) {
+                $hits=@([regex]::Matches($Data,("(?m)^TASK AP RECLAIM_OK PID=$id\r?$")))
+                if ($hits.Count -ne 1 -or $hits[0].Index -le $previous) {return $false}
+            }
+            $tail=$Data.Substring($previous)
+            if ($tail -notmatch '(?s)TASK REAPED: 3\r?\n.*TASK TABLE EMPTY') {return $false}
             foreach ($m in @('TASK AP EXIT: 1011 STATUS: 1','TASK AP RECLAIM_OK PID=1011')) {
                 if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
             }

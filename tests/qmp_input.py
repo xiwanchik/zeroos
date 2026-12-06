@@ -251,6 +251,18 @@ def exercise(port, log):
             wait_guest('TASK AP PREEMPT: 1014')
             keyseq((*'kill','spc',*'1014','ret'));wait_guest('TASK 1014 CANCELLED')
             keyseq((*'reap','ret'));wait_guest('TASK AP RECLAIM_OK PID=1014')
+            keyseq((*'exec','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
+            wait_guest('TASK ELF SPAWN: 1015');wait_guest('TASK ELF PREEMPT: 1015')
+            keyseq((*'execap','spc','slash',*'apps','slash',*'wait','dot',*'elf','ret'))
+            wait_guest('TASK AP SPAWN: 1016');wait_guest('ZEROOS_P2_AP_WAIT PID=1016 TARGET=1015 APIC=')
+            keyseq((*'execap','spc','slash',*'apps','slash',*'fault','dot',*'elf','ret'))
+            wait_guest('TASK AP SPAWN: 1017');wait_guest('TASK AP FAULT: 1017 VECTOR: 6')
+            keyseq((*'ps','ret'));wait_guest('TASK 1016 BLOCKED');wait_guest('TASK 1017 FAULTED')
+            keyseq((*'kill','spc',*'1015','ret'));wait_guest('TASK 1015 CANCELLED');wait_guest('TASK WAKE: 1016')
+            wait_guest('TASK AP EXIT: 1016 STATUS: 77')
+            keyseq((*'reap','ret'));wait_guest('TASK AP RECLAIM_OK PID=1016');wait_guest('TASK AP RECLAIM_OK PID=1017')
+            count=log.read_text(encoding='ascii',errors='replace').splitlines().count('TASK TABLE EMPTY')
+            keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',count+1)
 
 
 

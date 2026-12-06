@@ -100,6 +100,19 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys (@('k','i','l','l','spc') + @($sleepPid.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret'))
             Wait-Guest "TASK $sleepPid CANCELLED"
             Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK AP RECLAIM_OK PID=$sleepPid"
+            $targetPid=$sleepPid+1; $waitPid=$sleepPid+2; $faultPid=$sleepPid+3
+            Send-Keys @('e','x','e','c','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+            Wait-Guest "TASK ELF SPAWN: $targetPid"; Wait-Guest "TASK ELF PREEMPT: $targetPid"
+            Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','w','a','i','t','dot','e','l','f','ret')
+            Wait-Guest "TASK AP SPAWN: $waitPid"; Wait-Guest "ZEROOS_P2_AP_WAIT PID=$waitPid TARGET=$targetPid APIC="
+            Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','f','a','u','l','t','dot','e','l','f','ret')
+            Wait-Guest "TASK AP SPAWN: $faultPid"; Wait-Guest "TASK AP FAULT: $faultPid VECTOR: 6"
+            Send-Keys @('p','s','ret'); Wait-Guest "TASK $waitPid BLOCKED"; Wait-Guest "TASK $faultPid FAULTED"
+            Send-Keys (@('k','i','l','l','spc') + @($targetPid.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret'))
+            Wait-Guest "TASK $targetPid CANCELLED"; Wait-Guest "TASK WAKE: $waitPid"; Wait-Guest "TASK AP EXIT: $waitPid STATUS: 77"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK AP RECLAIM_OK PID=$waitPid"; Wait-Guest "TASK AP RECLAIM_OK PID=$faultPid"
+            $emptyCount=[regex]::Matches((Get-Content -LiteralPath $Log -Raw),'(?m)^TASK TABLE EMPTY\r?$').Count
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"

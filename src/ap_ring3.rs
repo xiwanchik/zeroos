@@ -396,7 +396,7 @@ pub(crate) struct RuntimeAck {
     pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault, 5=sleep, 6=waitpid
     pub frame:Option<MigrationFrame>,
     pub extended:Option<ExtendedMigration>,
-    pub bytes:[u8;128], pub len:usize, pub overlap:bool,
+    pub bytes:[u8;128], pub len:usize, pub overlap:bool, pub fault_rip:Option<u64>,
 }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
@@ -886,5 +886,6 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     // the old hardware frame. Validate the CPU only after copying it.
     if !cpu::runtime_entry_state(index) {return None;}
     Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
-        runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len,overlap})})
+        runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len,overlap,
+            fault_rip:if reason==4 && cs==0x33 {Some(rip)} else {None}})})
 }

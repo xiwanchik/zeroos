@@ -1,3 +1,9 @@
+# P2-RUNTIME-7c-2 — cross-CPU wait and fault containment
+
+7c-1 accepted (7288eb6), ZeroOS-logs-20261206-192026.zip: FULL 6/6, build 15.72 s, smoke 311.53 s, four AP sleep/wake/preempt/cancel/reclaim sequences, both rebalance proofs and six unchanged NVMe hashes. Candidate exercises ordinary BSP ELF target, AP waiter with invalid wait/yield checks, independent AP #UD and post-fault wait/exit/reclaim, exact host evidence. Local GNU as and Clang payload assembly matched; new Rust/QEMU qualification pending.
+
+---
+
 # P2-RUNTIME-7c-1 — AP blocking syscall path
 
 7b-2 accepted (202b2f6), ZeroOS-logs-20261206-190754.zip: FULL 6/6, build 17.90 s, smoke 303.77 s, both 4-vCPU profiles migrated PID1012 from APIC1 to APIC2 with preserved root and increasing generation, sixteen reclaim markers, unchanged backing hashes. Candidate shares BSP/AP sleep/wait policy after exact ACK, adds actual worker_b.elf sleep/wake/progress/reclaim scenario in all SMP profiles. Cross-CPU wait/fault/exit qualification and automatic EXEC admission remain pending. New Rust/QEMU results pending.
