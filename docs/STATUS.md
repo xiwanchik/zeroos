@@ -41,6 +41,10 @@ Manual P2-RUNTIME-6 accepted: 09b5d89f29094fe6849756f656bc81af6d1e743a, ZeroOS-l
 
 Manual P2-RUNTIME-7a candidate: explicit EXECAP path loads ordinary one-segment ELF through existing VFS/parser/TaskTable, pins first AP; one immutable job per timer quantum with exact lease ACK and saved FXSAVE or mask-7 XSAVE image, returning getpid/write/ENOSYS, yield and exit, scoped AP fault handlers, BSP-only output and allocation/reclaim. Asynchronous cancellation of running AP task waits for exact completion; no speculative freeing. Existing diagnostic paths and BSP scheduler unchanged. QMP FULL tests VFS hello.elf (actual runtime PID, existing fixture exits 1), existing CPU-bound worker_a.elf (two productive AP timer quanta), cancel/reclaim, explicit 1-CPU rejection. Not yet multi-segment AP loading, general sleep/wait on AP, multi-AP scheduling/balancing, or comprehensive AP fault qualification. Rust/QEMU pending. P2 open.
 
+Manual P2-RUNTIME-7a BUILD FAIL: 5ad510d8c055ef28bb2f0b1ff85147b983ea5c45, ZeroOS-logs-20261206-182105.zip, SHA256 11b487462f1c82721653e17a20759dd557a373d93a0233d8dc96b56b84dce249, CRC valid. Both build attempts report E0502 at src/user.rs:1927: mutable context borrow precedes whole-task permits_cpu check. No QEMU run or FULL result. Existing unused_unsafe warning.
+
+Manual P2-RUNTIME-7a-fix1 candidate: perform all whole-task and lease checks before mutably borrowing context, then verify XSAVE mode. All checks and runtime behavior retained; no feature additions. Rust build and FULL pending.
+
 Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
 <!-- zeroos-state-v1:end -->
 

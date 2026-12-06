@@ -1,3 +1,9 @@
+# P2-RUNTIME-7a-fix1 — repair E0502
+
+7a (5ad510d) failed compilation twice in ZeroOS-logs-20261206-182105.zip. No runtime tests ran. Move whole-task validation before mutable context borrow, retaining exact lease/affinity/mode checks. New build and runtime evidence pending.
+
+---
+
 # P2-RUNTIME-7a — ordinary ELF on first runtime AP
 
 6 accepted (09b5d89), ZeroOS-logs-20261206-180655.zip: FULL 6/6 TCG, 19.74 s build, 273.95 s smoke, 24 input markers, six unchanged NVMe hashes, no VM stderr. Candidate adds explicit EXECAP with per-quantum immutable lease and ACK, FXSAVE/XSAVE contexts, AP-local exception gates, and cancellation only after acknowledgement. QMP tests normal VFS admission, exit, CPU-bound preemption and reclaim on SMP. No new Rust/QEMU evidence claimed.

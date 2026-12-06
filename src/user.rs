@@ -1922,10 +1922,12 @@ impl TaskTable {
             let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
             let reply=ack.runtime.ok_or(())?;
             let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or(())?;
-            let c=t.context.as_mut().ok_or(())?;
+            // Validate the entire task and lease before borrowing its context.
             if !t.ap_runtime || t.owner!=Some(f.lease) || t.process.state!=ProcessState::Running
                 || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=1
-                || ack.extended!=c.use_xsave || reply.len>reply.bytes.len() {return Err(());}
+                || reply.len>reply.bytes.len() {return Err(());}
+            let c=t.context.as_mut().ok_or(())?;
+            if ack.extended!=c.use_xsave {return Err(());}
             match reply.reason {
                 1|2=>{
                     reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
