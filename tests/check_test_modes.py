@@ -33,7 +33,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -148,6 +148,13 @@ assert 'events.pump(ps2,mouse_ready)' in (r/'src/terminal.rs').read_text()
 assert 'TICKS.load(Ordering::Relaxed)==before' in (r/'src/timer.rs').read_text()
 for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_MOUSE_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK'):
     assert marker in s and marker in linux
+# Runtime AP execution uses an immutable lease/ACK, not diagnostic PID matching.
+assert 'if job.runtime {return run_runtime_job(index,id,job);}' in ap
+assert 'runtime:Some(RuntimeAck' in ap and 'set_ap_fault_gate' in ap
+assert 'if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}' in user
+assert 'self.ap_flight=Some(RuntimeFlight' in user and 'request_ap_cancel' in user
+assert 'tasks.spawn_ap_runtime(frames' in (r/'src/terminal.rs').read_text()
+assert 'TASK AP PREEMPT: 1012' in s and 'TASK AP PREEMPT: 1012' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

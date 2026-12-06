@@ -61,6 +61,17 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ([regex]::Matches($Data,('(?m)^'+$marker+'\r?$')).Count -ne 1) {return $false}
     }
     if ($effectiveMode -eq 'FULL' -and [regex]::Matches($Data,'(?m)^ZEROOS_P2_INPUT_MOUSE_OK\r?$').Count -ne 1) {return $false}
+    if ($effectiveMode -eq 'FULL') {
+        if ($Cpus -eq 1) {
+            if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF_UNAVAILABLE\r?$').Count -ne 1 -or $Data -match '(?m)^ZEROOS_P2_AP_ELF APIC=') {return $false}
+        } else {
+            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=1012 MODE=([12])\r?$'))
+            if ($apRows.Count -ne 1 -or [int]$apRows[0].Groups[1].Value -eq 0 -or ($ExpectedXstateMode -and $apRows[0].Groups[2].Value -cne $ExpectedXstateMode)) {return $false}
+            foreach ($m in @('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012')) {
+                if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
+            }
+        }
+    }
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

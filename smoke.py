@@ -49,6 +49,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 if p.poll() is not None: break
                 time.sleep(.1)
         print(result)
+        ap_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=(\d+) PID=1012 MODE=([12])\r?$',result)
+        if len(ap_rows)!=1 or ap_rows[0][0]=='0' or ap_rows[0][1]!='2':
+            raise RuntimeError('missing actual AP ELF timer progress')
+        for marker in ('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012'):
+            if result.splitlines().count(marker)!=1:
+                raise RuntimeError('missing AP ELF lifecycle: '+marker)
         for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_MOUSE_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK'):
             if result.splitlines().count(marker)!=1:
                 raise RuntimeError('missing input event qualification: '+marker)

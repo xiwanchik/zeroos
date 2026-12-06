@@ -990,6 +990,11 @@ pub(crate) fn elf_target() -> Option<u8> {
     let id=slot.id.load(Ordering::Acquire);
     (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
 }
+pub(crate) fn first_runtime_ap()->Option<u8> {
+    if RUNTIME_CPUS.load(Ordering::Acquire)<2 || RUNTIME_SEQ.load(Ordering::Acquire)!=RUNTIME_TAG {return None;}
+    let id=SLOTS[0].id.load(Ordering::Acquire);
+    (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
+}
 pub(crate) fn has_runtime_ap() -> bool { RUNTIME_CPUS.load(Ordering::Acquire)>1 }
 pub(crate) fn post_elf(job:crate::ap_ring3::ElfJob) -> bool {
     if elf_target()!=Some(job.key.apic) || unsafe { paging::current_cr3() }!=SHARED.root.load(Ordering::Acquire)

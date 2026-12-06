@@ -236,6 +236,12 @@ def exercise(port, log):
             for pid in (1009,1010):
                 keyseq((*'kill','spc',*str(pid),'ret'));wait_guest(f'TASK {pid} CANCELLED')
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',5);keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',6)
+            keyseq((*'execap','spc','slash',*'apps','slash',*'hello','dot',*'elf','ret'))
+            wait_guest('TASK AP SPAWN: 1011');wait_guest('TASK AP EXIT: 1011 STATUS: 1')
+            keyseq((*'execap','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
+            wait_guest('TASK AP SPAWN: 1012');wait_guest('TASK AP PREEMPT: 1012')
+            keyseq((*'kill','spc',*'1012','ret'));wait_guest('TASK 1012 CANCELLED')
+            keyseq((*'reap','ret'));wait_guest('TASK AP RECLAIM_OK PID=1011');wait_guest('TASK AP RECLAIM_OK PID=1012')
 
 
 

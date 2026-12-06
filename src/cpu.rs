@@ -415,6 +415,13 @@ pub(crate) unsafe fn set_ap_user_gate(index: usize, handler: Option<unsafe exter
     if handler.is_some() { gate.attr = 0xee; }
     addr_of_mut!((*local).idt.0).cast::<Gate>().add(0x80).write(gate);
 }
+pub(crate) unsafe fn set_ap_fault_gate(index:usize,vector:u8,handler:Option<unsafe extern "efiapi" fn()>) {
+    assert!(index<AP_MAX && matches!(vector,0|1|3|4|5|6|7|10|11|12|13|14|16|17|19));
+    let local=addr_of_mut!(AP_LOCALS).cast::<ApLocal>().add(index);
+    let mut gate=Gate::interrupt(handler.unwrap_or(ap_fatal));
+    if handler.is_some() && vector==3 {gate.attr=0xee;}
+    addr_of_mut!((*local).idt.0).cast::<Gate>().add(vector as usize).write(gate);
+}
 pub(crate) unsafe fn ap_user_entry_top(index: usize) -> u64 {
     assert!(index < AP_MAX);
     let local = addr_of_mut!(AP_LOCALS).cast::<ApLocal>().add(index);

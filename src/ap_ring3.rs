@@ -237,6 +237,16 @@ impl MigrationFrame {
         saved.0[64..].copy_from_slice(frame);
         Self(saved)
     }
+    pub(crate) fn copy_to(&self, frame:&mut [u64;20], fx:&mut [u8;512]) {
+        frame.copy_from_slice(&self.0.0[64..]);
+        for (i,word) in fx.chunks_exact_mut(8).enumerate() {word.copy_from_slice(&self.0.0[i].to_le_bytes());}
+    }
+    fn valid_runtime(&self, job:&ElfJob)->bool {
+        let f=&self.0.0[64..];
+        f[16]==0x33 && f[19]==0x2b && f[17]&0x3202==0x202
+            && (crate::elf::BASE..crate::elf::BASE+4096).contains(&f[15])
+            && (job.stack-4096..=job.stack).contains(&f[18])
+    }
     fn valid_migration(&self, job: &ElfJob) -> bool {
         let f=&self.0.0[64..];
         if let Some(xs)=job.extended.as_ref() {
@@ -372,6 +382,7 @@ pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub 
 #[derive(Clone, Copy)]
 pub(crate) struct ElfJob {
     pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64, pub pair: bool,
+    pub runtime: bool,
     pub resume: Option<MigrationFrame>,
     pub extended: Option<ExtendedMigration>,
 }
@@ -379,7 +390,14 @@ pub(crate) struct ElfJob {
 struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
 impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0, since:0, rate:0 } } }
 #[derive(Clone, Copy)]
-pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool, pub extended_slices: usize }
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool, pub extended_slices: usize, pub runtime: Option<RuntimeAck> }
+#[derive(Clone,Copy)]
+pub(crate) struct RuntimeAck {
+    pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault
+    pub frame:Option<MigrationFrame>,
+    pub extended:Option<ExtendedMigration>,
+    pub bytes:[u8;128], pub len:usize,
+}
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
 const ELF_RUNNING: usize = 2;
@@ -546,6 +564,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
     if !elf_pending(id) || ELF_STATE.compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() { return false; }
     let ack=(|| -> Option<ElfAck> {
         let job=core::ptr::addr_of!(ELF_JOB).read()?;
+        if job.runtime {return run_runtime_job(index,id,job);}
         let actual_id=(__cpuid(1).ebx>>24) as u8;
         let old=paging::current_cr3();
         let raw=if job.pair { crate::user::pair::AP_ELF } else { crate::elf::HELLO };
@@ -612,10 +631,237 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
                 || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
             (progress,output.bytes[..output.len].try_into().ok()?)
         };
-        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended, extended_slices })
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended, extended_slices, runtime:None })
     })();
     let ok=ack.is_some();
     addr_of_mut!(ELF_ACK).write(ack);
     ELF_STATE.store(if ok { ELF_DONE } else { ELF_FAILED },Ordering::Release);
     ok
+}
+
+
+// Generic, explicitly AP-pinned ELF jobs use one quantum per publication.
+// Old fixture-only paths and their exact evidence remain unchanged.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_yield_legacy() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "mov qword ptr [rsp + 112],0", "sub rsp, 512", "fxsave64 [rsp]",
+        "mov r11, [rip + {base}]",
+        "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
+        "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
+        "mov [r11 + 8], rsp", "mov qword ptr [r11 + 16], 1",
+        "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [r11]", "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        // A pending timer IRQ outside CPL3 must not consume a saved user context.
+        "9:", "cli", "hlt", "jmp 9b",
+        "8:", "cli", "7:", "hlt", "jmp 7b",
+        base = sym crate::timer::MMIO_BASE, records = sym EXITS,
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_yield_extended() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "mov qword ptr [rsp + 112],0", "sub rsp, 512", "fxsave64 [rsp]", "mov r8, rsp",
+        "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
+        "mov r11, [rip + {base}]",
+        "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
+        "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
+        "mov [r11 + 8], r8", "mov qword ptr [r11 + 16], 1",
+        "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [r11]", "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]",
+        "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        "9:", "cli", "hlt", "jmp 9b",
+        "8:", "cli", "7:", "hlt", "jmp 7b",
+        base = sym crate::timer::MMIO_BASE, records = sym EXITS,
+    );
+}
+
+
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_gate() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8],0x33","jne 9f",
+        "cmp rax,60","jne 7f","mov rax,rdx","jmp {exit_gate}",
+        "7:","cmp rax,24","jne 1f",
+        "push rax","mov rax,cr4","test eax,0x40000","pop rax","jnz 8f","jmp {yield_legacy}",
+        "8:","jmp {yield_extended}",
+        "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        // TSS stack top is 16-byte aligned; hardware frame 40 + 15*8 = 160.
+        // 32-byte EFI shadow space followed by an aligned 512-byte FX image.
+        "sub rsp, 544", "fxsave64 [rsp + 32]", "cld", "mov rcx, rax",
+        "mov r10, cr4", "test r10d, 0x40000", "jz 5f",
+        // All user GPRs are already saved. RBX carries the original syscall
+        // stack across the EFI call; R11 temporarily preserves argument RDX.
+        "mov rbx, rsp", "lea r10, [rsp - 832]", "and r10, -64",
+        "mov rsp, r10", "sub rsp, 32",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov r11, rdx", "mov eax, 7", "xor edx, edx",
+        "xsave64 [rsp + 32]", "mov rdx, r11",
+        // Deliberately clobber the probe register after saving it, so a
+        // missing restore cannot pass the returning-syscall test.
+        "vxorps ymm15, ymm15, ymm15",
+        "call {syscall}", "mov [rbx + 656], rax",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [rsp + 32]",
+        "mov rsp, rbx", "jmp 6f",
+        "5:", "call {syscall}", "mov [rsp + 656], rax",
+        "6:", "fxrstor64 [rsp + 32]", "add rsp, 544",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
+        "9:","cli","hlt","jmp 9b",
+        exit_gate=sym exit,syscall=sym elf_syscall,
+        yield_legacy=sym runtime_yield_legacy,yield_extended=sym runtime_yield_extended,
+    );
+}
+
+// Normalize vector/error words, reject kernel exceptions, and unwind only
+// the active AP's private dispatcher stack. Faults never call BSP globals.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_0() {
+    naked_asm!("push 0", "push 0", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_1() {
+    naked_asm!("push 0", "push 1", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_3() {
+    naked_asm!("push 0", "push 3", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_4() {
+    naked_asm!("push 0", "push 4", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_5() {
+    naked_asm!("push 0", "push 5", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_6() {
+    naked_asm!("push 0", "push 6", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_7() {
+    naked_asm!("push 0", "push 7", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_10() {
+    naked_asm!("push 10", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_11() {
+    naked_asm!("push 11", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_12() {
+    naked_asm!("push 12", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_13() {
+    naked_asm!("push 13", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_14() {
+    naked_asm!("push 14", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_16() {
+    naked_asm!("push 0", "push 16", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_17() {
+    naked_asm!("push 17", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault_19() {
+    naked_asm!("push 0", "push 19", "jmp {common}",common=sym runtime_fault);
+}
+#[unsafe(naked)]
+unsafe extern "efiapi" fn runtime_fault() {
+    naked_asm!(
+        "cmp qword ptr [rsp+24],0x33","jne 9f",
+        "mov r11,[rip + {base}]","mov edx,[r11+0x20]","shr edx,24","shl rdx,6",
+        "lea r11,[rip + {records}]","add r11,rdx","cmp qword ptr [r11],0","je 9f",
+        "mov rax,[rsp]","mov [r11+8],rax","mov rax,[rsp+16]","mov [r11+16],rax",
+        "mov rax,[rsp+24]","mov [r11+24],rax","mov rax,[rsp+40]","mov [r11+32],rax",
+        "mov rax,[rsp+48]","mov [r11+40],rax","mov [r11+48],rsp","mov rax,[rsp+32]","mov [r11+56],rax",
+        "cld","mov dx,0x10","mov ds,dx","mov es,dx","mov ss,dx",
+        "mov rsp,[r11]","mov rax,cr4","test eax,0x40000","jz 6f",
+        "lea r10,[rsp-832]","and r10,-64","mov eax,7","xor edx,edx","xrstor64 [r10]","6:",
+        "fxrstor64 [rsp]","add rsp,512",
+        "pop r15","pop r14","pop r13","pop r12","pop rsi","pop rdi","pop rbp","pop rbx","popfq","ret",
+        "9:","cli","hlt","jmp 9b",
+        base=sym crate::timer::MMIO_BASE,records=sym EXITS,
+    );
+}
+const RUNTIME_FAULTS:[(u8,unsafe extern "efiapi" fn());15]=[
+    (0,runtime_fault_0),(1,runtime_fault_1),(3,runtime_fault_3),(4,runtime_fault_4),(5,runtime_fault_5),(6,runtime_fault_6),(7,runtime_fault_7),(10,runtime_fault_10),(11,runtime_fault_11),(12,runtime_fault_12),(13,runtime_fault_13),(14,runtime_fault_14),(16,runtime_fault_16),(17,runtime_fault_17),(19,runtime_fault_19)
+];
+
+unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
+    let old=paging::current_cr3();
+    let saved=job.resume.as_ref()?;
+    let extended=job.extended.is_some();
+    if index==0 || job.key.apic!=id || (__cpuid(1).ebx>>24) as u8!=id
+        || old==job.key.root || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
+        || job.pair || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0
+        || !saved.valid_runtime(&job)
+        || job.extended.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {return None;}
+    addr_of_mut!(ELF_OUTPUT).write(ElfOutput::new());
+    let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
+    record.write(Exit([0;8]));
+    let top=cpu::ap_user_entry_top(index-1);
+    let before:u64;
+    asm!("mov {},rsp",out(reg) before,options(nostack,preserves_flags));
+    cpu::set_ap_user_gate(index-1,Some(runtime_gate));
+    for (vector,handler) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,Some(handler));}
+    paging::switch_test_root(job.key.root);
+    let mut execute=|| {
+        if !crate::timer::start_ap_user_slice(index,if extended {extended_slice_irq} else {slice_irq}) {return false;}
+        if let Some(xs)=job.extended.as_ref() {resume_extended(record,saved.0.0.as_ptr() as u64,xs);}
+        else {resume(record,saved.0.0.as_ptr() as u64);}
+        crate::timer::stop_smp_preempt(index);
+        true
+    };
+    let ran=if extended {crate::runtime_context::with_ap_extended(index,execute)} else {execute()};
+    let actual_root=paging::current_cr3();
+    paging::switch_test_root(old);
+    cpu::set_ap_user_gate(index-1,None);
+    for (vector,_) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,None);}
+    let after:u64;
+    asm!("mov {},rsp",out(reg) after,options(nostack,preserves_flags));
+    let Exit([sp,value,rip,cs,_rsp,ss,handler,flags])=record.read();
+    record.write(Exit([0;8]));
+    if !ran || sp==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
+        || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0) {return None;}
+    let output=core::ptr::addr_of!(ELF_OUTPUT).read();
+    let (reason,status,frame,xstate)=if cs==0 && handler==0 && (rip==0 || rip==1) && value==top-SLICE_FRAME_BYTES {
+        let mut frame=MigrationFrame(SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]));
+        core::ptr::copy_nonoverlapping(value as *const u64,frame.0.0.as_mut_ptr(),frame.0.0.len());
+        let xs=if extended {
+            let ptr=((value-832)&!63) as *const ExtendedMigration;
+            Some(ptr.read())
+        } else {None};
+        if !frame.valid_runtime(&job) || xs.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {
+            (4,255,None,None)
+        } else {(if rip==0 {1} else {2},0,Some(frame),xs)}
+    } else if cs==0x33 && ss==0x2b && flags&0x3202==0x202 && handler==top-40 {
+        (3,value,None,None)
+    } else if cs==0x33 && ss==0x2b && handler==top-56 && RUNTIME_FAULTS.iter().any(|(v,_)|*v as u64==value) {
+        (4,value,None,None)
+    } else {return None;};
+    Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
+        runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len})})
 }

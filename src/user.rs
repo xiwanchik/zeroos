@@ -636,7 +636,7 @@ fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, exit_status: Option<u64>,
-    owner: Option<ExecutionLease>, affinity_apic: u8 }
+    owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool }
 impl Task {
     // The controller owns affinity. A ready, unleased task may be pinned;
     // neither a running task nor a completed task can be reassigned.
@@ -672,6 +672,8 @@ impl Task {
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
 const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
+#[derive(Clone,Copy)]
+struct RuntimeFlight {lease:ExecutionLease,since:u64,rate:u64,before:u64,cancel:bool}
 pub struct TaskTable {
     slots: [Option<Task>; TASK_CAPACITY],
     next_pid: u64,
@@ -679,6 +681,7 @@ pub struct TaskTable {
     kernel_root: u64,
     controller_apic: u8,
     next_execution: u64,
+    ap_flight:Option<RuntimeFlight>, ap_last_pid:u64,
 }
 impl ProcessState {
     fn name(self) -> &'static str {
@@ -690,7 +693,7 @@ impl TaskTable {
     pub fn new() -> Self {
         Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
             kernel_root: unsafe { paging::current_cr3() },
-            controller_apic: execution_apic_id(), next_execution: 1 }
+            controller_apic: execution_apic_id(), next_execution: 1, ap_flight:None, ap_last_pid:0 }
     }
     fn guard(&self) {
         let flags: u64;
@@ -738,7 +741,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false });
         self.next_pid = next;
         Some(pid)
     }
@@ -782,7 +785,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false });
         self.next_pid = next;
         Some(pid)
     }
@@ -963,6 +966,9 @@ impl TaskTable {
             let owned = 6 + t.process.space.extra.iter().filter(|&&p| p != 0).count() as u64;
             if !unsafe { t.process.destroy(frames) } || frames.remaining() != before + owned {
                 serial::line("TASK_TABLE_REAP_FAILED"); crate::halt();
+            }
+            if t.ap_runtime {
+                serial::line("");serial::write("TASK AP RECLAIM_OK PID=");serial::number(t.process.pid);serial::line("");
             }
             count += 1;
         }
@@ -1840,7 +1846,7 @@ impl TaskTable {
         t.process.state=ProcessState::Running;
         self.next_execution=next;
         let job=crate::ap_ring3::ElfJob { key:crate::ap_ring3::ElfKey { apic, pid, generation, root:lease.root },
-            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false, resume:None, extended:None };
+            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false, runtime:false, resume:None, extended:None };
         serial::line("");
         serial::line("TASKTABLE_B_BEGIN");
         if !crate::smp::post_elf(job) {
@@ -1881,6 +1887,118 @@ impl TaskTable {
         if self.reap(frames)!=1 || before.checked_add(6)!=Some(frames.remaining()) { return Err(()); }
         serial::line("TASKTABLE_B_RECLAIM_OK");
         serial::line("TASKTABLE_B_END");
+        Ok(true)
+    }
+}
+
+
+// P2-RUNTIME-7a: the terminal explicitly pins ordinary one-segment ELF
+// tasks to the first runtime AP. A single immutable job/ACK is in flight.
+impl TaskTable {
+    pub(crate) fn ap_runtime_busy(&self)->bool {
+        self.ap_flight.is_some() || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
+    }
+    pub(crate) fn spawn_ap_runtime(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64> {
+        self.guard();
+        let apic=crate::smp::first_runtime_ap()?;
+        crate::elf::parse(raw)?; // bounded one-segment admission for 7a
+        let pid=self.spawn_runtime_elf(frames,raw)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        if !t.pin_to(apic) {crate::halt();}
+        t.ap_runtime=true;
+        Some(pid)
+    }
+    pub(crate) fn request_ap_cancel(&mut self,pid:u64)->bool {
+        self.guard();
+        if let Some(f)=self.ap_flight.as_mut().filter(|f|f.lease.pid==pid) {f.cancel=true;true} else {false}
+    }
+    pub(crate) fn service_ap_runtime(&mut self)->Result<bool,()> {
+        self.guard();
+        let mut worked=false;
+        if let Some(f)=self.ap_flight {
+            if unsafe {crate::timer::tsc()}.wrapping_sub(f.since)>=f.rate.saturating_mul(2) {return Err(());}
+            let Some(ack)=crate::ap_ring3::elf_ack()? else {return Ok(false);};
+            let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
+            let reply=ack.runtime.ok_or(())?;
+            let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or(())?;
+            let c=t.context.as_mut().ok_or(())?;
+            if !t.ap_runtime || t.owner!=Some(f.lease) || t.process.state!=ProcessState::Running
+                || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=1
+                || ack.extended!=c.use_xsave || reply.len>reply.bytes.len() {return Err(());}
+            match reply.reason {
+                1|2=>{
+                    reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
+                    if c.use_xsave {c.extended.0=reply.extended.ok_or(())?.0;}
+                    else if reply.extended.is_some() {return Err(());}
+                    if !c.valid(&t.process) {return Err(());}
+                },
+                3|4 if reply.frame.is_none() && reply.extended.is_none()=>{},
+                _=>return Err(()),
+            }
+            if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}
+            self.ap_flight=None;
+            t.owner=None;
+            for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
+            t.process.state=match reply.reason {
+                1|2 if f.cancel=>ProcessState::Cancelled,
+                1|2=>ProcessState::Ready,
+                3=>{t.exit_status=Some(ack.status);ProcessState::Exited},
+                4=>ProcessState::Faulted,
+                _=>return Err(()),
+            };
+            let pid=key.pid;
+            if t.process.state==ProcessState::Ready && reply.reason==1 && unsafe {t.process.data()}>f.before {
+                t.progress_slices=t.progress_slices.saturating_add(1);
+                if t.progress_slices==2 {
+                    serial::line("");serial::write("TASK AP PREEMPT: ");serial::number(pid);serial::line("");
+                    serial::write("ZEROOS_P2_AP_ELF APIC=");serial::number(key.apic as u64);
+                    serial::write(" PID=");serial::number(pid);
+                    serial::write(" MODE=");serial::number(if c.use_xsave {2} else {1});serial::line("");
+                }
+            }
+            match t.process.state {
+                ProcessState::Exited=>{
+                    serial::line("");serial::write("TASK AP EXIT: ");serial::number(pid);
+                    serial::write(" STATUS: ");serial::number(ack.status);serial::line("");
+                },
+                ProcessState::Faulted=>{
+                    serial::line("");serial::write("TASK AP FAULT: ");serial::number(pid);
+                    serial::write(" VECTOR: ");serial::number(ack.status);serial::line("");
+                },
+                ProcessState::Cancelled=>{
+                    serial::line("");serial::write("TASK ");serial::number(pid);serial::line(" CANCELLED");
+                },
+                _=>{},
+            }
+            worked=true;
+        }
+        let Some(apic)=crate::smp::elf_target() else {return Ok(worked);};
+        let last=self.ap_last_pid;
+        let Some(t)=self.slots.iter_mut().flatten().filter(|t|t.ap_runtime && t.owner.is_none()
+            && t.process.state==ProcessState::Ready && t.permits_cpu(apic))
+            .min_by_key(|t|(t.process.pid<=last,t.process.pid)) else {return Ok(worked);};
+        let c=t.context.as_ref().ok_or(())?;
+        if !c.timed || !c.valid(&t.process) || t.process.space.extra.iter().any(|&p|p!=0) {return Err(());}
+        let generation=self.next_execution;
+        let next=generation.checked_add(1).ok_or(())?;
+        let lease=ExecutionLease{apic_id:apic,generation,pid:t.process.pid,root:t.process.space.root};
+        let rate=unsafe {crate::timer::calibrated_tsc_rate()};
+        if generation==0 || rate==0 {return Err(());}
+        let job=crate::ap_ring3::ElfJob{key:crate::ap_ring3::ElfKey{apic,pid:lease.pid,generation,root:lease.root},
+            entry:t.process.entry,stack:t.process.space.stack_top,code_phys:t.process.space.code_phys,
+            stack_phys:t.process.space.stack_phys,pair:false,runtime:true,
+            resume:Some(crate::ap_ring3::MigrationFrame::from_task_context(&c.frame,&c.fx)),
+            extended:if c.use_xsave {Some(crate::ap_ring3::ExtendedMigration(c.extended.0))} else {None}};
+        let before=unsafe {t.process.data()};
+        t.owner=Some(lease);
+        t.process.state=ProcessState::Running;
+        if !crate::smp::post_elf(job) {
+            // post_elf false is strictly before publication.
+            t.owner=None;t.process.state=ProcessState::Ready;return Ok(worked);
+        }
+        self.next_execution=next;
+        self.ap_last_pid=lease.pid;
+        self.ap_flight=Some(RuntimeFlight{lease,since:unsafe {crate::timer::tsc()},rate,before,cancel:false});
         Ok(true)
     }
 }

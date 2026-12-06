@@ -58,6 +58,19 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             $line | Add-Content 'logs/test-timing.txt'
             $stageTimer.Restart()
         }
+        function Test-ApRuntime {
+            $data=Get-Content -LiteralPath $Log -Raw
+            Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','h','e','l','l','o','dot','e','l','f','ret')
+            if ($data -match '(?m)^SMP ONLINE CPUS: 1\r?$') {
+                Wait-Guest 'ZEROOS_P2_AP_ELF_UNAVAILABLE'
+                return
+            }
+            Wait-Guest 'TASK AP SPAWN: 1011'; Wait-Guest 'TASK AP EXIT: 1011 STATUS: 1'
+            Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+            Wait-Guest 'TASK AP SPAWN: 1012'; Wait-Guest 'TASK AP PREEMPT: 1012'
+            Send-Keys @('k','i','l','l','spc','1','0','1','2','ret'); Wait-Guest 'TASK 1012 CANCELLED'
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK AP RECLAIM_OK PID=1011'; Wait-Guest 'TASK AP RECLAIM_OK PID=1012'
+        }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $Second"
@@ -219,6 +232,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('esc'); Wait-Guest 'FILES_LIVE_RETURN_OK'
             Send-Keys @('g','p','u','ret'); Wait-Guest 'VIRTIO_GPU_2D_READY_OK'
             Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'VIRTIO_GPU_2D_STOP_OK'
+            Test-ApRuntime
             End-Stage 'normal_runtime'
             return
         }
@@ -403,6 +417,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         Test-TimedTasks 1004 1005 3
         Test-BlockingTask 1006 4 1 4
         Test-ElfTasks 1009 1010 5
+        Test-ApRuntime
         End-Stage 'process_table'
     } finally {
         $client.Dispose()

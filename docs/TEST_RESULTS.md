@@ -1,3 +1,9 @@
+# P2-RUNTIME-7a — ordinary ELF on first runtime AP
+
+6 accepted (09b5d89), ZeroOS-logs-20261206-180655.zip: FULL 6/6 TCG, 19.74 s build, 273.95 s smoke, 24 input markers, six unchanged NVMe hashes, no VM stderr. Candidate adds explicit EXECAP with per-quantum immutable lease and ACK, FXSAVE/XSAVE contexts, AP-local exception gates, and cancellation only after acknowledgement. QMP tests normal VFS admission, exit, CPU-bound preemption and reclaim on SMP. No new Rust/QEMU evidence claimed.
+
+---
+
 # P2-RUNTIME-6 — ordered input event queue
 
 5b-fix1 accepted (5faa55e), ZeroOS-logs-20261206-174330.zip: FULL 6/6, build 17.76 s, smoke 271.29 s, exact keyboard and mouse READY/LIVE/USER in all six profiles, no overflow and empty VM stderr. Candidate combines raw IRQ order, bounded decoded FIFO, decoder reset, serial fallback and real HLT input wake evidence. No new runtime results claimed.

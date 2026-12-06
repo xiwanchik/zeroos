@@ -108,7 +108,8 @@ pub fn load_catalog_app(vfs: &mut Vfs<'_>, catalog: &mut crate::files::Catalog, 
 
 // Read-only boot application volume; linked files, not raw process payloads.
 struct BootApps;
-const BOOT_APPS: [(&str, &[u8]); 2] = [
+const BOOT_APPS: [(&str, &[u8]); 3] = [
+    ("hello.elf", crate::elf::HELLO),
     ("a.elf", include_bytes!("../apps/worker_a.elf")),
     ("b.elf", include_bytes!("../apps/worker_b.elf")),
 ];

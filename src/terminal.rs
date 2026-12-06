@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -40,6 +40,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"spawnp") { Command::SpawnTimed }
     else if line.eq_ignore_ascii_case(b"spawns") { Command::SpawnSleep }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"spawnw ") { Command::SpawnWait }
+    else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"execap ") { Command::ExecAp }
     else if line.len()>5 && line[..5].eq_ignore_ascii_case(b"exec ") { Command::Exec }
     else if line.eq_ignore_ascii_case(b"ps") { Command::Ps }
     else if line.eq_ignore_ascii_case(b"dispatch") { Command::Dispatch }
@@ -282,6 +283,10 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 Err(())=>{ serial::line("RUNTIME_TLB_FAILED"); crate::halt(); },
             }
         }
+        let ap_scheduled=if !smp_probe.active() {
+            match tasks.service_ap_runtime() {Ok(worked)=>worked,Err(())=>{serial::line("AP_RUNTIME_SELF_TEST_FAILED");crate::halt();}}
+        } else {false};
+        let scheduled=scheduled || ap_scheduled;
         let mut incoming=None;
         let raw_input=events.pump(ps2,mouse_ready);
         match events.next() {
@@ -487,7 +492,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC /apps/a.elf or /apps/b.elf - native ELF"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC /apps/a.elf or /apps/b.elf - native ELF"); console.line("EXECAP path - pin one-segment ELF to first AP"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI"),
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
                     Command::Idle => {
@@ -496,7 +501,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
                     Command::Smp => {
-                        if smp_probe.active() { console.line("SMP runtime probe already running."); }
+                        if smp_probe.active() || tasks.ap_runtime_busy() { console.line("SMP runtime busy."); }
                         else {
                             if !smp_probe.start() { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
                             console.line("SMP runtime probe queued; results on COM1.");
@@ -540,6 +545,19 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             console.write("TASK ELF SPAWN: "); console.number(pid); console.line("");
                         } else { console.line("TASK ELF SPAWN: INVALID OR FULL"); }
                     }
+                    Command::ExecAp => {
+                        if !crate::smp::has_runtime_ap() {serial::line("");serial::line("ZEROOS_P2_AP_ELF_UNAVAILABLE");}
+                        else if smp_probe.active() {console.line("AP ELF: SMP busy");}
+                        else {
+                            let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
+                            let path=line.get(7..).unwrap_or("");
+                            let read=if path.starts_with("/apps/") {crate::vfs::read_boot_app(path,&mut read_buffer)}
+                                else {storage.read(path,&mut read_buffer)};
+                            if let Some(pid)=read.ok().and_then(|n|tasks.spawn_ap_runtime(frames,&read_buffer[..n])) {
+                                console.write("TASK AP SPAWN: ");console.number(pid);console.line("");
+                            } else {console.line("TASK AP SPAWN: INVALID OR FULL");}
+                        }
+                    }
                     Command::Ps => {
                         if tasks.list().next().is_none() {console.line("TASK TABLE EMPTY");}
                         for (pid,state) in tasks.list() {console.write("TASK ");console.number(pid);console.write(" ");console.line(state);}
@@ -551,7 +569,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::Kill => {
                         let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
                         let pid=line.get(5..).and_then(|s|s.trim().parse::<u64>().ok());
-                        if let Some(pid)=pid.filter(|&pid|tasks.cancel(pid)) {console.write("TASK ");console.number(pid);console.line(" CANCELLED");}
+                        if let Some(id)=pid.filter(|&id|tasks.request_ap_cancel(id)) {console.write("TASK ");console.number(id);console.line(" CANCEL PENDING");}
+                        else if let Some(pid)=pid.filter(|&pid|tasks.cancel(pid)) {console.write("TASK ");console.number(pid);console.line(" CANCELLED");}
                         else {console.line("TASK CANCEL: NOT ACTIVE OR INVALID PID");}
                     }
                     Command::Reap => {console.write("TASK REAPED: ");console.number(tasks.reap(frames) as u64);console.line("");}

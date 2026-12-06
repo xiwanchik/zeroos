@@ -118,7 +118,7 @@ impl TaskTable {
         self.next_execution=next;
         let job=ElfJob { key,entry:task.process.entry,stack:task.process.space.stack_top,
             code_phys:task.process.space.code_phys,stack_phys:task.process.space.stack_phys,
-            pair:false,resume:Some(saved),extended:xstate };
+            pair:false,runtime:false,resume:Some(saved),extended:xstate };
         if !crate::smp::post_elf(job) { return Err(()); }
         event("AP_POST",lease,0);
         Ok(Some(MigrationProbe { lease,free,allocated,since,rate }))
