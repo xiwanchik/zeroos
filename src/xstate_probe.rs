@@ -117,7 +117,7 @@ pub(super) unsafe fn run(index: usize, epoch: u64) -> Option<usize> {
     if ptr as usize & 63 != 0 { return None; }
     core::ptr::write_bytes(ptr,0,1);
     trace(index,b'c');
-    for (i,b) in (*ptr).input.iter_mut().enumerate() {
+    for (i,b) in (&mut (*ptr).input).iter_mut().enumerate() {
         *b=(i as u8).wrapping_add((index as u8).wrapping_mul(17)).wrapping_add(epoch as u8);
     }
     trace(index,b'd');

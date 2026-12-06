@@ -358,6 +358,9 @@ foreach ($case in $cases) {
         if ($null -ne $proc) {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
             $proc.WaitForExit()
+            if (Test-Path -LiteralPath "logs/$name.xstate.log") {
+                Write-Host ("$name XSAVE BSP TRACE: " + ([string](Get-Content -LiteralPath "logs/$name.xstate.log" -Raw)).Trim())
+            }
             $proc.Dispose()
         }
         try {
