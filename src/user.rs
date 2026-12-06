@@ -613,6 +613,24 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block { Until(u64), WaitPid(u64) }
+
+// One controller owns both BSP and AP blocking state. A wait may only
+// name an older PID, so the dependency graph cannot contain a cycle.
+fn resolve_block(pid:u64,arg:u64,reason:u64,states:&[Option<(u64,ProcessState)>;TASK_CAPACITY],ret:&mut u64)->Option<Block> {
+    match reason {
+        3 if (1..=1000).contains(&arg)=>{
+            let rate=unsafe {crate::timer::calibrated_tsc_rate()};
+            let now=unsafe {crate::timer::tsc()};
+            Some(Block::Until(now.saturating_add((rate/1000).saturating_mul(arg))))
+        },
+        4 if arg<pid=>match states.iter().flatten().find(|(id,_)|*id==arg) {
+            Some((_,state)) if finished(*state)=>None,
+            Some(_)=>Some(Block::WaitPid(arg)),
+            None=>{*ret=-3i64 as u64;None},
+        },
+        _=>{*ret=-22i64 as u64;None},
+    }
+}
 // A1: explicit execution ownership, still a single BSP controller.  A lease
 // identifies one slice, not a task's lifetime.  AP publication/completion is
 // deliberately not implemented here; no other CPU may access this table yet.
@@ -810,6 +828,7 @@ impl TaskTable {
             if ready {
                 t.blocked = None;
                 t.process.state = ProcessState::Ready;
+                if t.ap_runtime {serial::line("");}
                 serial::write("TASK WAKE: "); serial::number(t.process.pid); serial::line("");
             }
         }
@@ -905,19 +924,7 @@ impl TaskTable {
             let c = t.context.as_mut().unwrap();
             let arg = c.frame[12];
             let reason = unsafe { read_volatile(addr_of!(CONTEXT_YIELDED)) };
-            t.blocked = match reason {
-                3 if (1..=1000).contains(&arg) => {
-                    let rate = unsafe { crate::timer::calibrated_tsc_rate() };
-                    let now = unsafe { crate::timer::tsc() };
-                    Some(Block::Until(now.saturating_add((rate / 1000).saturating_mul(arg))))
-                },
-                4 if arg < t.process.pid => match states.iter().flatten().find(|(pid,_)| *pid == arg) {
-                    Some((_, state)) if finished(*state) => None,
-                    Some(_) => Some(Block::WaitPid(arg)),
-                    None => { c.frame[14] = -3i64 as u64; None },
-                },
-                _ => { c.frame[14] = -22i64 as u64; None },
-            };
+            t.blocked=resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14]);
             if t.blocked.is_some() {
                 serial::write("TASK BLOCK: "); serial::number(t.process.pid); serial::line("");
             } else { t.process.state = ProcessState::Ready; }
@@ -1968,6 +1975,8 @@ impl TaskTable {
             let Some(ack)=crate::ap_ring3::elf_ack_for(index)? else {continue;};
             let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
             let reply=ack.runtime.ok_or(())?;
+            let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]=core::array::from_fn(|i|self.slots[i].as_ref().map(|t|
+                (t.process.pid,if t.owner.is_some() {ProcessState::Running} else {t.process.state})));
             let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or(())?;
             // Validate the entire task and lease before borrowing its context.
             if !t.ap_runtime || t.owner!=Some(f.lease) || t.process.state!=ProcessState::Running
@@ -1976,7 +1985,7 @@ impl TaskTable {
             let c=t.context.as_mut().ok_or(())?;
             if ack.extended!=c.use_xsave {return Err(());}
             match reply.reason {
-                1|2=>{
+                1|2|5|6=>{
                     reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
                     if c.use_xsave {c.extended.0=reply.extended.ok_or(())?.0;}
                     else if reply.extended.is_some() {return Err(());}
@@ -1991,8 +2000,15 @@ impl TaskTable {
             t.last_ap_ack=Some(f.lease);
             for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
             t.process.state=match reply.reason {
-                1|2 if f.cancel=>ProcessState::Cancelled,
+                1|2|5|6 if f.cancel=>ProcessState::Cancelled,
                 1|2=>ProcessState::Ready,
+                5|6=>{
+                    t.blocked=resolve_block(t.process.pid,c.frame[12],if reply.reason==5 {3} else {4},&states,&mut c.frame[14]);
+                    if t.blocked.is_some() {
+                        serial::line("");serial::write("TASK BLOCK: ");serial::number(t.process.pid);serial::line("");
+                        ProcessState::Blocked
+                    } else {ProcessState::Ready}
+                },
                 3=>{t.exit_status=Some(ack.status);ProcessState::Exited},
                 4=>ProcessState::Faulted,
                 _=>return Err(()),
@@ -2039,6 +2055,9 @@ impl TaskTable {
             }
             worked=true;
         }
+        // Resolve waits after consuming AP completions, before selecting a
+        // new quantum; the same wake path also runs from BSP auto_slice/reap.
+        self.wake_blocked();
         worked |= self.rebalance_ap_runtime()?;
         for index in 1..crate::smp::MAX_CPUS {
         if self.ap_flight[index].is_some() {continue;}

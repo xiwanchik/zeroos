@@ -92,6 +92,14 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             }
             Send-Keys @('r','e','a','p','ret')
             foreach ($id in 1011..$last) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
+            $sleepPid=$last+1
+            Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','b','dot','e','l','f','ret')
+            Wait-Guest "TASK AP SPAWN: $sleepPid"
+            Wait-Guest "TASK BLOCK: $sleepPid"; Wait-Guest "TASK WAKE: $sleepPid"
+            Wait-Guest "TASK AP PREEMPT: $sleepPid"
+            Send-Keys (@('k','i','l','l','spc') + @($sleepPid.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret'))
+            Wait-Guest "TASK $sleepPid CANCELLED"
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK AP RECLAIM_OK PID=$sleepPid"
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"

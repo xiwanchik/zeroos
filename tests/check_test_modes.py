@@ -166,6 +166,14 @@ assert 'loads[src]<2' in user and 't.owner.is_some()' in user
 assert 'old.generation>=key.generation' in user and 'old.root!=key.root' in user
 assert 'ZEROOS_P2_AP_REBALANCE' in user and 'ZEROOS_P2_AP_REBALANCE' in s and 'ZEROOS_P2_AP_REBALANCE' in linux
 assert "Wait-Guest 'TASK AP PREEMPT: 1015'" in q and "Wait-Guest 'ZEROOS_P2_AP_REBALANCE PID='" in q
+# AP blocking syscalls preserve the frame and share BSP's blocking policy.
+assert '24=>2,35=>5,61=>6' in ap
+assert 'frame.0.0[78]=0' in ap
+assert '1|2|5|6 if f.cancel=>ProcessState::Cancelled' in user
+assert user.count('resolve_block(')==3
+assert 'let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]' in user
+assert 'TASK BLOCK: $sleepPid' in q and 'TASK WAKE: $sleepPid' in q
+assert 'TASK BLOCK: 1014' in linux and 'TASK WAKE: 1014' in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

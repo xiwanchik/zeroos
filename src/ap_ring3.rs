@@ -393,7 +393,7 @@ impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls
 pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool, pub extended_slices: usize, pub runtime: Option<RuntimeAck> }
 #[derive(Clone,Copy)]
 pub(crate) struct RuntimeAck {
-    pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault
+    pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault, 5=sleep, 6=waitpid
     pub frame:Option<MigrationFrame>,
     pub extended:Option<ExtendedMigration>,
     pub bytes:[u8;128], pub len:usize, pub overlap:bool,
@@ -652,7 +652,7 @@ unsafe extern "efiapi" fn runtime_yield_legacy() {
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
-        "mov qword ptr [rsp + 112],0", "sub rsp, 512", "fxsave64 [rsp]",
+        "sub rsp, 512", "fxsave64 [rsp]",
         "mov r11, [rip + {base}]",
         "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
         "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
@@ -673,7 +673,7 @@ unsafe extern "efiapi" fn runtime_yield_extended() {
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
-        "mov qword ptr [rsp + 112],0", "sub rsp, 512", "fxsave64 [rsp]", "mov r8, rsp",
+        "sub rsp, 512", "fxsave64 [rsp]", "mov r8, rsp",
         "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
         "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
         "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
@@ -698,7 +698,7 @@ unsafe extern "efiapi" fn runtime_gate() {
     naked_asm!(
         "cmp qword ptr [rsp + 8],0x33","jne 9f",
         "cmp rax,60","jne 7f","mov rax,rdx","jmp {exit_gate}",
-        "7:","cmp rax,24","jne 1f",
+        "7:","cmp rax,24","je 2f","cmp rax,35","je 2f","cmp rax,61","jne 1f","2:",
         "push rax","mov rax,cr4","test eax,0x40000","pop rax","jnz 8f","jmp {yield_legacy}",
         "8:","jmp {yield_extended}",
         "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
@@ -867,7 +867,16 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
         } else {None};
         if !frame.valid_runtime(&job) || xs.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {
             (4,255,None,None)
-        } else {(if rip==0 {1} else {2},0,Some(frame),xs)}
+        } else {
+            // Software gate saved the actual syscall number in RAX. Only
+            // the scheduler may determine the eventual blocking return value.
+            let reason=if rip==0 {1} else {
+                let reason=match frame.0.0[78] {24=>2,35=>5,61=>6,_=>return None};
+                frame.0.0[78]=0;
+                reason
+            };
+            (reason,0,Some(frame),xs)
+        }
     } else if cs==0x33 && ss==0x2b && flags&0x3202==0x202 && handler==top-40 {
         (3,value,None,None)
     } else if cs==0x33 && ss==0x2b && handler==top-56 && RUNTIME_FAULTS.iter().any(|(v,_)|*v as u64==value) {

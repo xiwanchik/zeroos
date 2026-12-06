@@ -1,3 +1,9 @@
+# P2-RUNTIME-7c-1 — AP blocking syscall path
+
+7b-2 accepted (202b2f6), ZeroOS-logs-20261206-190754.zip: FULL 6/6, build 17.90 s, smoke 303.77 s, both 4-vCPU profiles migrated PID1012 from APIC1 to APIC2 with preserved root and increasing generation, sixteen reclaim markers, unchanged backing hashes. Candidate shares BSP/AP sleep/wait policy after exact ACK, adds actual worker_b.elf sleep/wake/progress/reclaim scenario in all SMP profiles. Cross-CPU wait/fault/exit qualification and automatic EXEC admission remain pending. New Rust/QEMU results pending.
+
+---
+
 # P2-RUNTIME-7b-2 — acknowledged idle-lane rebalance
 
 7b-1 accepted (e79c305), ZeroOS-logs-20261206-185827.zip: FULL 6/6, build 15.36 s, smoke 298.54 s, 10 productive worker rows and 14 reclaim markers, parallel AP scope overlap in both 4-vCPU profiles, six unchanged NVMe hashes. Candidate moves only acknowledged unleased Ready tasks to empty AP lanes with matching state format. New QMP test deliberately overloads one lane then vacates another; requires productive execution of the same task/root on destination with newer lease. Rust/QEMU pending.

@@ -52,6 +52,12 @@ with tempfile.TemporaryDirectory() as tmp:
         ap_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=(\d+) PID=(101[23]) MODE=([12])\r?$',result)
         if len(ap_rows)!=2 or {row[1] for row in ap_rows}!={'1012','1013'} or len({row[0] for row in ap_rows})!=1 or any(row[0]=='0' or row[2]!='2' for row in ap_rows):
             raise RuntimeError('missing fair AP ELF timer progress')
+        sleep_markers=['TASK BLOCK: 1014','TASK WAKE: 1014','TASK AP PREEMPT: 1014','TASK AP RECLAIM_OK PID=1014']
+        if any(result.splitlines().count(m)!=1 for m in sleep_markers) or [result.index(m) for m in sleep_markers]!=sorted(result.index(m) for m in sleep_markers):
+            raise RuntimeError('missing ordered AP sleep/wake/progress/reclaim')
+        sleep_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=([1-9]\d*) PID=1014 MODE=2\r?$',result)
+        if len(sleep_rows)!=1 or sleep_rows[0]!=ap_rows[0][0]:
+            raise RuntimeError('AP sleep worker did not resume on the AP')
         if 'ZEROOS_P2_AP_REBALANCE ' in result:
             raise RuntimeError('unexpected migration with only one AP')
         if 'ZEROOS_P2_AP_PARALLEL_OK' in result:

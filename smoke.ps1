@@ -65,8 +65,20 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($Cpus -eq 1) {
             if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF_UNAVAILABLE\r?$').Count -ne 1 -or $Data -match '(?m)^ZEROOS_P2_AP_ELF APIC=') {return $false}
         } else {
-            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=(101[2345]) MODE=([12])\r?$'))
             $workers=if ($Cpus -eq 4) {4} else {2}
+            $sleepPid=1012+$workers
+            $allApRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=(101[23456]) MODE=([12])\r?$'))
+            $apRows=@($allApRows | Where-Object {[int]$_.Groups[2].Value -ne $sleepPid})
+            $sleepRows=@($allApRows | Where-Object {[int]$_.Groups[2].Value -eq $sleepPid})
+            if ($sleepRows.Count -ne 1 -or [int]$sleepRows[0].Groups[1].Value -eq 0 -or
+                ($ExpectedXstateMode -and $sleepRows[0].Groups[3].Value -cne $ExpectedXstateMode)) {return $false}
+            $sleepMarkers=@("TASK BLOCK: $sleepPid","TASK WAKE: $sleepPid","TASK AP PREEMPT: $sleepPid","TASK AP RECLAIM_OK PID=$sleepPid")
+            $previous=-1
+            foreach ($m in $sleepMarkers) {
+                $hits=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')))
+                if ($hits.Count -ne 1 -or $hits[0].Index -le $previous) {return $false}
+                $previous=$hits[0].Index
+            }
             if ($apRows.Count -ne $workers) {return $false}
             $ids=@($apRows | ForEach-Object {[int]$_.Groups[1].Value} | Sort-Object -Unique)
             if ($ids.Count -ne ($Cpus-1) -or $ids -contains 0) {return $false}
