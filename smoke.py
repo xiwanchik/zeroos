@@ -22,7 +22,7 @@ backing = root / 'fixtures/nvme-test.img'
 backing_hash = hashlib.sha256(backing.read_bytes()).digest()
 with tempfile.TemporaryDirectory() as tmp:
     log = Path(tmp) / 'serial.log'
-    command = [a.qemu, '-machine', 'q35', '-m', '512M', '-smp', '2', '-bios', str(firmware), '-drive', f'format=raw,file=fat:{root / "esp"}', '-drive', f'if=none,id=zero_fixture,format=raw,snapshot=on,file={root / "fixtures/read-test.img"}', '-device', 'ide-hd,drive=zero_fixture,bus=ide.1', '-drive', f'if=none,id=zero_nvme,format=raw,snapshot=on,file={root / "fixtures/nvme-test.img"}', '-device', 'nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0','-vga','std','-device','virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu', '-net', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-no-reboot', '-no-shutdown']
+    command = [a.qemu, '-machine', 'q35', '-accel', 'tcg', '-cpu', 'qemu64,+xsave,+avx,enforce=on', '-m', '512M', '-smp', '2', '-bios', str(firmware), '-drive', f'format=raw,file=fat:{root / "esp"}', '-drive', f'if=none,id=zero_fixture,format=raw,snapshot=on,file={root / "fixtures/read-test.img"}', '-device', 'ide-hd,drive=zero_fixture,bus=ide.1', '-drive', f'if=none,id=zero_nvme,format=raw,snapshot=on,file={root / "fixtures/nvme-test.img"}', '-device', 'nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0','-vga','std','-device','virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu', '-net', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-display', 'none', '-no-reboot', '-no-shutdown']
     sys.path.insert(0,str(root / 'tests'))
     from qmp_input import exercise
     with socket.socket() as reservation:
@@ -67,8 +67,8 @@ with tempfile.TemporaryDirectory() as tmp:
         if len(polls)!=2 or polls[0]<1 or polls[1]<3 or result.splitlines().count('SMP_RUNTIME_AP_ASYNC_OK')!=1:
             raise SystemExit('FAIL: asynchronous AP controller polling')
         xs = re.findall(r'(?m)^ZEROOS_P2_XSTATE CPU=(\d+) MODE=([12])\r?$', result)
-        if len(xs)!=4 or [a for a,b in xs]!=['0','1','0','1'] or len({b for a,b in xs})!=1:
-            raise RuntimeError('invalid per-CPU XSAVE capability evidence')
+        if len(xs)!=4 or [a for a,b in xs]!=['0','1','0','1'] or any(b!='2' for a,b in xs):
+            raise RuntimeError('invalid per-CPU XSAVE/AVX evidence: MODE=2 required')
         if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
             raise RuntimeError('invalid per-CPU runtime context evidence')
         if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:

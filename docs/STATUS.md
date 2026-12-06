@@ -3,7 +3,9 @@
 
 P2 remains OPEN. P2.4e/A1/A2/B/C/P2-RUNTIME-1/2/3 accepted. Last independently accepted source: 6bdca62e5c8bcaf526351c28c27eed67a8712306; review https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6206986753; FAST 2/2 FULL 6/6.
 
-Manual candidate P2-RUNTIME-4a: bounded CPL0 XSAVE capability/isolation probe on every CPU in the existing runtime-context rounds. CPUID standard x87/SSE/YMM layout, 64-byte alignment, XCR0=7 readback and size 832 are checked before using two independent save areas. Distinct YMM0/YMM15 values restored and compared; original legacy/extended state and CR4 restored before continuing. UART evidence MODE=1 is legacy fallback, MODE=2 is successful AVX probe. No user/IRQ/tasktable/migration XSAVE conversion yet; P2-RUNTIME-4 remains open. Guest AVX availability, Rust build, FAST/FULL and manual evidence pending. Existing QEMU CPU profile and master roadmap unchanged.
+Manual P2-RUNTIME-4a evidence: ZeroOS-logs-20261206-063620.zip; Developer workspace identifies ead9977e5cffd91af06eaf50e6c560ff2d55ac0a. FULL 6/6 TCG, diagnostic XSTATE MODE=1 on every CPU in both rounds. QEMU 11.1.0; EFI SHA256 9FA27BC80117FC037117B86D79423C5B1310D0819241E717CE0BEACBCA666AEC. Legacy regression passed, not AVX qualification.
+
+Manual candidate P2-RUNTIME-4b: source base ead9977; keep all existing kernel code, normal TCG profile, optional WHPX, regressions and immutable SMART baseline. Diagnostic TCG explicitly requests qemu64,+xsave,+avx,enforce=on; require exact MODE=2 for every CPU in both rounds. Normal TCG must retain MODE=1. Linux diagnostic also requires MODE=2. No fallback PASS for diagnostic AVX. Actual new FULL pending; no user/IRQ/tasktable/migration XSAVE conversion yet; P2-RUNTIME-4 remains open. Next after successful AVX evidence: integrate expanded context into actual user-task switches.
 
 Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
 <!-- zeroos-state-v1:end -->

@@ -1,3 +1,9 @@
+# P2-RUNTIME-4b — AVX qualification candidate, new runtime result pending
+
+Prior manual archive ead9977: ZeroOS-logs-20261206-063620.zip, FULL 6/6 TCG; default QEMU CPU exposed legacy MODE=1 only on all diagnostic CPUs, QEMU 11.1.0, smoke 264.34 s. Candidate requests explicit XSAVE/AVX in diagnostic profiles and enforces MODE=2; normal TCG retains MODE=1. Host validators modified without removing existing regressions, disk integrity checks or baseline. No new Rust/PowerShell/QEMU execution claimed. P2-RUNTIME-4 remains open; kernel task context conversion not included.
+
+---
+
 # P2-RUNTIME-3 — bounded runtime TLB shootdown candidate, qualification pending
 
 Accepted P2-RUNTIME-2: 2a107720c938f78d50fec2893e8aeaca19b0fc83, review 6206853070, FAST 2/2 FULL 6/6. Candidate reserves a distinct supervisor alias slot 5 (boot aliases 0/1; ECAM 2; device windows 3/4), allocates two RAM frames and runs one AP mailbox transaction on the shared root after the existing ELF migration. Real AP prime/read, PTE replacement plus BSP local flush, generation-2 remote invalidation/read, removal and generation-3 remote ACK before reclaim. Controlled delayed doorbell exercises a missing exact ACK and retention of both frames, not a claim of injected hardware IPI failure. Actual timeout/mismatch is fail-closed. No arbitrary-root or concurrent user-mode invalidation claimed. Old tests, scripts, fixtures and roadmap unchanged. No Rust build or QEMU result available from authoring environment; fresh Direct qualification and independent review required. P2 open.

@@ -34,6 +34,23 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs"}
 assert not set(manifest)-set(actual)
 assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs"}
+# P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
+assert "-cpu qemu64,+xsave,+avx,enforce=on -fw_cfg" in s
+assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
+assert "$expectedXstateMode = if ($case.Whpx) { '' } elseif ($case.Normal) { '1' } else { '2' }" in s
+assert s.count("Test-RuntimeSmp $data $case.Cpu $expectedXstateMode)")==3
+linux=(r/'smoke.py').read_text()
+assert "'-cpu', 'qemu64,+xsave,+avx,enforce=on'" in linux and "any(b!='2' for a,b in xs)" in linux
+# Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
+def xstate_valid(rows, cpus, mode):
+    return rows==[(i,mode) for _ in range(2) for i in range(cpus)]
+for cpus in (1,2,4):
+    valid=[(i,2) for _ in range(2) for i in range(cpus)]
+    assert xstate_valid(valid,cpus,2)
+    assert not xstate_valid([(i,1) for i,_ in valid],cpus,2)
+    assert not xstate_valid(valid[:-1],cpus,2)
+    assert not xstate_valid([(cpus,2)]+valid[1:],cpus,2)
+    assert not xstate_valid([(0,1)]+valid[1:],cpus,2)
 # Model of the policy's fail-closed matching rules.
 def choose(request,inventory):return request if request!='SMART' else ('SMART' if inventory==manifest else 'FULL')
 assert choose('SMART',manifest)=='SMART'
