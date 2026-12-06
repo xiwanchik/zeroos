@@ -439,7 +439,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             # Real disk/VFS path, not cached app or RAM volume. Legacy fixture expects PID 47 and returns 1 for runtime PID.
             Send-Keys @('e','x','e','c','spc','slash','n','v','m','e','slash','d','i','s','k','a','p','p','dot','e','l','f','ret')
             Wait-Guest 'TASK ELF SPAWN: 1010'; Wait-Guest 'TASK ELF EXIT: 1010 STATUS: 1'
-            Wait-Guest 'STORAGE_LIVE_STOP_OK'
+            Wait-Guest 'ZEROOS_P3_NVME_READ_QUIESCENT'
             Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' 3
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' 7
             Send-Keys @('c','a','t','spc','slash','n','v','m','e','slash','h','e','l','l','o','dot','t','x','t','ret'); Wait-Guest 'STORAGE LIVE READ: /nvme/hello.txt BYTES: 700 FNV32: 3835500681'

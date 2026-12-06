@@ -1,4 +1,4 @@
-//! QEMU-only NVMe polling driver. Writes restricted to two separately scoped fixture sectors.
+//! QEMU-only NVMe polling driver. Read queues persist across scoped BSP sessions; writes remain fixture-only.
 use core::{arch::asm, ptr::{read_volatile, write_volatile}};
 use crate::{block::{Backend, Device, Error, Geometry, WriteBackend}, memory::EarlyAllocator,
     paging::{self, MmioPage}, pci, serial, timer, uefi::MemoryMap};
@@ -207,50 +207,94 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     });
     let disabled=pci::nvme_enable_dma(false);
     if !ok || !disabled {return None;}
-    Some(Runtime {bar,pages,root:paging::current_cr3(),failed:false})
+    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None})
 }
 
-/// Private QEMU fixture only. Owned by BSP console after the AP STOP handshake.
-/// Each request maps registers, reinitializes queues, reads, and quiesces DMA.
-/// Never reuses reserved pages after transport failure. Only write_check may write the fixture.
-pub struct Runtime { bar:u64, pages:[u64;5], root:u64, failed:bool }
+/// BSP-owned disposable QEMU fixture. Persist only fully acknowledged
+/// read queue state across calls. No MMIO mapping or bus mastering remains
+/// enabled between sessions. Writes/readback use independent reset sessions.
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue> }
 impl Runtime {
     fn with_device<T>(&mut self, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         self.with_device_mode(u64::MAX,operation)
     }
+    fn with_device_mode<T>(&mut self,target:u64,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+        self.with_session(target,false,operation)
+    }
+    fn with_read_device<T>(&mut self,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+        self.with_session(u64::MAX,true,operation)
+    }
     #[inline(never)]
-    fn with_device_mode<T>(&mut self, target:u64, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+    fn with_session<T>(&mut self,target:u64,persistent:bool,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         use crate::vfs::Error as E;
         let flags:u64;
         unsafe {asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));}
-        if self.failed || flags&0x200!=0 || unsafe {paging::current_cr3()}!=self.root {return Err(E::Io);}
+        if self.failed || flags&0x200!=0 || unsafe {paging::current_cr3()}!=self.root
+            || (core::arch::x86_64::__cpuid(1).ebx>>24) as u8!=self.owner
+            || (persistent && target!=u64::MAX) {return Err(E::Io);}
         let mut result=Err(E::Io);
         let mut transport_ok=false;
+        let mut next_queue=None;
+        let mut evidence=None;
         unsafe {
             if !pci::nvme_enable_dma(true) {self.failed=true;let _=pci::nvme_enable_dma(false);return Err(E::Io);}
+            // Move, never duplicate, the saved queue. The write/reset path
+            // deliberately discards it only after resetting the controller.
+            let mut saved=self.read_queue.take();
+            let reused=persistent && saved.is_some();
             let mapped=paging::with_nvme_mmio(self.bar,|regs,db| {
-                if let Some(mut backend)=open(regs,db,self.pages) {
+                let backend=if reused {
+                    let io=saved.take().unwrap();
+                    if regs.read32(0x14)==Some(0x0046_0001)
+                        && regs.read32(0x1c).is_some_and(|s|s&3==1)
+                        && io.id==1 && io.sq==self.pages[2] && io.cq==self.pages[3]
+                        && io.head<DEPTH && io.head==io.tail && io.phase<=1 {
+                        Some(Nvme{regs,db,io,data:self.pages[4],commands:0,failed:false,write_target:u64::MAX})
+                    } else {None}
+                } else {open(regs,db,self.pages)};
+                if let Some(mut backend)=backend {
                     backend.write_target=target;
+                    let start=backend.io.cid;
                     if let Ok(mut dev)=Device::new(backend) {
                         result=operation(&mut dev);
                         let backend=dev.into_inner();
-                        transport_ok=!backend.failed && backend.commands>0;
+                        transport_ok=!backend.failed && backend.commands>0 && backend.io.head==backend.io.tail
+                            && regs.read32(0x1c).is_some_and(|s|s&3==1);
                         log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);
+                        if persistent && transport_ok {
+                            evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
+                            next_queue=Some(backend.io);
+                            return true;
+                        }
                     }
                 }
+                // Failed transport or an explicit write/readback session:
+                // stop before leaving MMIO. Never reuse uncertain DMA pages.
                 regs.write32(0x14,0) && ready(regs,false)
             });
             let disabled=pci::nvme_enable_dma(false);
             if !mapped || !disabled || !transport_ok {self.failed=true;return Err(E::Io);}
         }
-        serial::line("STORAGE_LIVE_STOP_OK");
+        if persistent {
+            let Some((reused,start,end,commands,head,phase))=evidence else {self.failed=true;return Err(E::Io);};
+            self.read_queue=next_queue;
+            serial::write("ZEROOS_P3_NVME_READ_QUEUE REUSED=");serial::number(reused as u64);
+            serial::write(" START_CID=");serial::number(start as u64);
+            serial::write(" END_CID=");serial::number(end as u64);
+            serial::write(" CMDS=");serial::number(commands as u64);
+            serial::write(" HEAD=");serial::number(head as u64);
+            serial::write(" PHASE=");serial::number(phase as u64);serial::line("");
+            serial::line("ZEROOS_P3_NVME_READ_QUIESCENT");
+        } else {
+            serial::line("STORAGE_LIVE_STOP_OK");
+        }
         result
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};
         let (mount,_)=vfs::split(path)?;
         let index=match mount {"nvme"=>0,"fat32"=>1,"ntfs"=>2,"exfat"=>3,_=>return Err(E::Mount)};
-        self.with_device(|disk| {
+        self.with_read_device(|disk| {
             let part=crate::gpt::runtime_partition(disk,index).ok_or(E::Format)?;
             let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
             // Exactly one volume is borrowed at a time; the VFS handles file names.
@@ -265,7 +309,7 @@ impl Runtime {
     }
     pub fn refresh(&mut self)->Result<crate::files::Catalog,crate::vfs::Error> {
         use crate::vfs::Error as E;
-        self.with_device(|disk| {
+        self.with_read_device(|disk| {
             let part=crate::gpt::runtime_partition(disk,0).ok_or(E::Format)?;
             let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
             let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;

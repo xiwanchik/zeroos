@@ -1,3 +1,9 @@
+# Active phase — P3.1 persistent NVMe read queues
+
+P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Below is historical roadmap content, not current priorities.
+
+---
+
 # ZeroOS 0.30.7 — P2.4e asynchronous BSP controller (2026-12-04)
 
 Accepted 0.30.6: `ZeroOS-logs-20261204-221558.zip`, SMART -> FULL, 6/6 TCG, 419 markers per diagnostic VM (1257 total), 16 exact per-AP dispatch traces 1212123, 64 suspensions, 48 CPL3 exits, 16 live enqueues across both profiles, 57 storage stops, six identical NVMe backing hashes, no VM stderr or FAILED marker. Rust build 14.27 s, smoke 261.38 s. Actual native ELF and all 39 screenshots independently checked. P2.4 remains active.

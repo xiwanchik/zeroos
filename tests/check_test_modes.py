@@ -33,7 +33,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -216,6 +216,15 @@ assert 'self.key_latency.add(start,now)' in inp and 'self.mouse_latency.add(star
 assert 'ZEROOS_P2_INPUT_LATENCY TYPE=' in inp and 'ZEROOS_P2_INPUT_LATENCY TYPE=' in s and 'ZEROOS_P2_INPUT_LATENCY TYPE=' in linux
 assert 'ZEROOS_P2_GUI_WORKER PHASE=' in user and 'ZEROOS_P2_GUI_WORKER PHASE=' in q and 'ZEROOS_P2_GUI_WORKER PHASE=' in s
 assert 'Stress GUI worker stalled' in q and 'Stress GUI coverage incomplete' in q
+# P3.1: actual saved queue continuity across scoped read sessions.
+nvme=(r/'src/nvme.rs').read_text()
+assert 'read_queue:Option<Queue>' in nvme and 'self.read_queue.take()' in nvme
+assert 'self.read_queue=next_queue' in nvme and 'io.head==io.tail' in nvme
+assert 'persistent && target!=u64::MAX' in nvme
+assert nvme.count('self.with_read_device(|disk|')==2
+assert 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in nvme and 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in s and 'ZEROOS_P3_NVME_READ_QUEUE REUSED=' in linux
+assert 'Test-PersistentNvme $data $true' in s and 'Test-PersistentNvme $data $false' in s
+assert "Wait-Guest 'ZEROOS_P3_NVME_READ_QUIESCENT'" in q
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
