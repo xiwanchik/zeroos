@@ -79,6 +79,9 @@ with tempfile.TemporaryDirectory() as tmp:
         timer_rows=re.findall(r'(?m)^ZEROOS_P2_USER_XSTATE_TIMER PID=(\d+) SLICES=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_USER_XSTATE_TIMER_OK')!=1 or [p for p,n in timer_rows]!=['83','101'] or any(not 4<=int(n)<=8 for p,n in timer_rows):
             raise RuntimeError('missing bounded BSP user XSAVE timer preemption evidence')
+        table_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_TASKTABLE PID=(\d+) MODE=([12]) SLICES=(\d+)\r?$',result)
+        if result.splitlines().count('ZEROOS_P2_XSTATE_TASKTABLE_OK')!=1 or [(p,m) for p,m,n in table_rows]!=[('181','2'),('182','1'),('183','2')] or any(not 4<=int(n)<=8 for p,m,n in table_rows):
+            raise RuntimeError('missing mixed TaskTable XSAVE/FXSAVE qualification')
         migration_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=(\d+) PID=46 GEN=(\d+) ROOT=(\d+) VALUE=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_XSTATE_MIGRATION_OK')!=1 or len(migration_rows)!=6:
             raise RuntimeError('missing extended migration evidence')

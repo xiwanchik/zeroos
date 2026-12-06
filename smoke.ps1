@@ -74,6 +74,16 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ($count -lt 4 -or $count -gt 8) { return $false }
         }
     } elseif ($userXs -ne 0 -or $userTimerXs -ne 0 -or $timerRows.Count -ne 0) { return $false }
+    $tableXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_TASKTABLE_OK\r?$').Count
+    $tableRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_TASKTABLE PID=([0-9]+) MODE=([12]) SLICES=([0-9]+)\r?$'))
+    if ($ExpectedXstateMode -ceq '2') {
+        if ($tableXs -ne 1 -or $tableRows.Count -ne 3) {return $false}
+        for ($i=0; $i -lt 3; $i++) {
+            $mode = if ($i -eq 1) {'1'} else {'2'}
+            $count = [int]$tableRows[$i].Groups[3].Value
+            if ([int]$tableRows[$i].Groups[1].Value -ne 181+$i -or $tableRows[$i].Groups[2].Value -cne $mode -or $count -lt 4 -or $count -gt 8) {return $false}
+        }
+    } elseif ($tableXs -ne 0 -or $tableRows.Count -ne 0) {return $false}
     $migrationXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION_OK\r?$').Count
     $migrationRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=([0-9]+) PID=46 GEN=([0-9]+) ROOT=([0-9]+) VALUE=([0-9]+)\r?$'))
     $apTimerRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_AP_TIMER APIC=([0-9]+) PID=46 SLICES=([0-9]+)\r?$'))

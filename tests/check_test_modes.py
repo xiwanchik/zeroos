@@ -77,7 +77,7 @@ assert 'vxorps ymm15, ymm15, ymm15' in user and 'xrstor64 [rsp + 32]' in user
 assert 'c.extended.0[816..824]' in user and 'with_user_extended' in runtime
 assert 'ZEROOS_P2_USER_XSTATE_OK' in s and 'ZEROOS_P2_USER_XSTATE_OK' in linux
 # Timed BSP probe uses existing real IRQ gate, not voluntary yield.
-assert 'extended_timed_probe: bool' in user and 'ResumeContext::timed(a.entry,a.space.stack_top)' in user
+assert 'use_xsave: bool' in user and 'ResumeContext::timed(a.entry,a.space.stack_top)' in user
 assert 'read_volatile(addr_of!(CONTEXT_YIELDED))!=2' in user
 assert 'counts[0]<4 || counts[1]<4' in user
 assert 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in s and 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in linux
@@ -91,6 +91,13 @@ assert 'start_ap_user_slice(index,extended_slice_irq)' in ap and 'slices!=4' in 
 assert 'ZEROOS_P2_XSTATE_AP_TIMER' in s and 'ZEROOS_P2_XSTATE_AP_TIMER' in linux
 assert 'xrstor64 [r8]' in ap and 'with_ap_extended(index' in ap
 assert 'ZEROOS_P2_XSTATE_MIGRATION_OK' in s and 'ZEROOS_P2_XSTATE_MIGRATION_OK' in linux
+# Mixed TaskTable dispatch owns the mode scope and legacy tasks cannot enter it.
+assert 'if extended != context.as_ref().is_some_and(|c| c.use_xsave)' in user
+assert 'let executed = if c.use_xsave' in user
+assert 'with_user_extended(|| t.process.execute_inner(Some(c)))' in user
+assert 'context.use_xsave=extended' in migration
+assert 'with_user_extended' not in migration
+assert 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in s and 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

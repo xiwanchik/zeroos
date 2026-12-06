@@ -78,14 +78,14 @@ impl TaskTable {
             || unsafe { bsp.process.data()!=0 } { return Err(()); }
         // Exactly the same initial seed as the existing resume self-test.
         unsafe { write_volatile((bsp.process.space.stack_phys+4088) as *mut u64,pid); }
-        bsp.context=Some(ResumeContext::new(bsp.process.entry,bsp.process.space.stack_top));
+        let mut context=ResumeContext::new(bsp.process.entry,bsp.process.space.stack_top);
+        context.use_xsave=extended;
+        bsp.context=Some(context);
         let root=bsp.process.space.root;
         let bsp_lease=ExecutionLease { apic_id:self.controller_apic,generation:bsp_gen,pid,root };
         // Real BSP dispatch returns only after its exact lease ACK and restore
         // of the kernel root/entry stack. The saved context belongs to the task.
-        let dispatched=if extended {
-            unsafe { crate::runtime_context::with_user_extended(|| self.dispatch()==Some((pid,"YIELDED"))) }
-        } else { self.dispatch()==Some((pid,"YIELDED")) };
+        let dispatched=self.dispatch()==Some((pid,"YIELDED"));
         if !dispatched || self.next_execution!=ap_gen || !unsafe {cpu::user_abi_bounded()} { return Err(()); }
         let task=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid).ok_or(())?;
         let ctx=task.context.as_ref().ok_or(())?;

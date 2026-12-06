@@ -1,3 +1,9 @@
+# P2-RUNTIME-4i — task-owned XSAVE policy and mixed TaskTable dispatch
+
+Manual 4h accepted (cd8ff80): ZeroOS-logs-20261206-155034.zip, FULL 6/6, 14 ALL_YMM rows, 263.77 s smoke, six unchanged NVMe hashes. Candidate selects saved-image format within TaskTable, verifies mixed AVX/legacy round-robin and exact reclaim. Existing probes and strict migration gates retained. New Rust/QEMU qualification pending.
+
+---
+
 # P2-RUNTIME-4h — all YMM registers in real cooperative switch
 
 Manual 4g accepted (7cc6c44), ZeroOS-logs-20261206-145806.zip: FULL 6/6, 8 productive AP timer slices after verified migration, Rust 14.24 s, smoke 264.05 s, six unchanged NVMe hashes. Candidate checks all 64 YMM qwords in the existing real cooperative switch probe and restores original registers. New instruction blocks assembled for COFF and ELF; new Rust/QEMU qualification pending. No broader state or phase closure claimed.

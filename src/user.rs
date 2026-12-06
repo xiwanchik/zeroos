@@ -126,7 +126,7 @@ unsafe extern "efiapi" fn user_pf() {
 #[repr(C, align(64))]
 struct UserExtended([u8;832]);
 #[repr(C, align(16))]
-struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool, extended_timed_probe: bool, extended: UserExtended }
+struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool, use_xsave: bool, extended: UserExtended }
 const _: () = {
     assert!(core::mem::offset_of!(ResumeContext,fx)==160);
     assert!(core::mem::offset_of!(ResumeContext,extended)==704);
@@ -136,7 +136,7 @@ static mut CONTEXT_YIELDED: u64 = 0;
 static mut CONTEXT_ENTRY_SP: u64 = 0;
 impl ResumeContext {
     fn new(entry: u64, stack: u64) -> Self {
-        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false, extended_timed_probe: false, extended:UserExtended([0;832]) };
+        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false, use_xsave: false, extended:UserExtended([0;832]) };
         c.frame[15..].copy_from_slice(&[entry, 0x33, 2, stack, 0x2b]);
         c.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         c.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -458,11 +458,10 @@ impl Process {
         if context.as_ref().is_some_and(|c| !c.valid(self)) { return false; }
         let cr4:u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
-        // A timed extended entry is allowed only for the explicit BSP
-        // qualification contexts. Ordinary TaskTable entries stay legacy.
+        // The saved image format belongs to the task. Never enter a task
+        // with a different CPU ABI, even for an untimed or legacy task.
         let extended=cr4 & (1<<18)!=0;
-        if extended && !context.as_ref().is_some_and(|c| !c.timed || c.extended_timed_probe) { return false; }
-        if !extended && context.as_ref().is_some_and(|c| c.extended_timed_probe) { return false; }
+        if extended != context.as_ref().is_some_and(|c| c.use_xsave) { return false; }
         let old = paging::current_cr3();
         let flags: u64;
         asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
@@ -693,24 +692,27 @@ impl TaskTable {
         self.spawn_inner(frames, false)
     }
     pub fn spawn_resume(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
-        self.spawn_kind(frames, false, true, false, None)
+        self.spawn_kind(frames, false, true, false, None, false)
     }
     pub fn spawn_timed(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
-        self.spawn_kind(frames, false, true, true, None)
+        self.spawn_kind(frames, false, true, true, None, false)
     }
     fn spawn_inner(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool) -> Option<u64> {
-        self.spawn_kind(frames, fault_probe, false, false, None)
+        self.spawn_kind(frames, fault_probe, false, false, None, false)
     }
     // target=0 sleeps; otherwise wait for an older resident PID (acyclic).
     pub fn spawn_blocking(&mut self, frames: &mut crate::allocator::Frames, target: u64) -> Option<u64> {
-        self.spawn_kind(frames, false, true, true, Some(target))
+        self.spawn_kind(frames, false, true, true, Some(target), false)
     }
-    fn spawn_kind(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool, resumable: bool, timed: bool, block_target: Option<u64>) -> Option<u64> {
+    fn spawn_kind(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool, resumable: bool, timed: bool, block_target: Option<u64>, use_xsave:bool) -> Option<u64> {
         self.guard();
         let index = self.slots.iter().position(Option::is_none)?;
         let pid = self.next_pid;
         let next = pid.checked_add(1)?;
-        let process = unsafe { if fault_probe { Process::create_payload(frames, pid, UD_PAYLOAD) }
+        if use_xsave && (fault_probe || !resumable || !timed || block_target.is_some()
+            || unsafe {crate::runtime_context::user_probe_mode()}!=Some(2)) {return None;}
+        let process = unsafe { if use_xsave { Process::create_payload(frames,pid,USER_XSTATE_TIMER_PAYLOAD) }
+            else if fault_probe { Process::create_payload(frames, pid, UD_PAYLOAD) }
             else if block_target.is_some() { Process::create_payload(frames, pid, BLOCK_PAYLOAD) }
             else if timed { Process::create_payload(frames, pid, TIMER_PAYLOAD) }
             else if resumable { Process::create_payload(frames, pid, RESUME_PAYLOAD) }
@@ -721,6 +723,7 @@ impl TaskTable {
                 else { ResumeContext::new(process.entry, process.space.stack_top) })
         } else { None };
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
+        if use_xsave {context.as_mut()?.use_xsave=true;}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
             blocking_probe: block_target.is_some(), blocked: None, elf_task: false, exit_status: None, owner: None, affinity_apic: self.controller_apic });
         self.next_pid = next;
@@ -808,8 +811,12 @@ impl TaskTable {
         let ok = unsafe { if let Some(c) = t.context.as_mut() {
             let expected = cpu::task_entry_stack_top(index) - 40;
             cpu::select_task_entry_stack(index);
-            let executed = t.process.execute_inner(Some(c));
+            let executed = if c.use_xsave {
+                crate::runtime_context::user_probe_mode()==Some(2)
+                    && crate::runtime_context::with_user_extended(|| t.process.execute_inner(Some(c)))
+            } else { t.process.execute_inner(Some(c)) };
             cpu::restore_entry_stack();
+            let executed=executed && cpu::user_abi_bounded();
             if t.elf_task && executed && matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) && !c.valid(&t.process) {
                 // A saved frame outside the bounded code/stack ABI cannot be resumed.
                 t.process.state = ProcessState::Faulted;
@@ -1043,6 +1050,8 @@ unsafe fn extended_resume_self_test(frames:&mut crate::allocator::Frames)->bool 
         || a.space.pages.iter().any(|p|b.space.pages.contains(p)) { return false; }
     let mut xa=ResumeContext::new(a.entry,a.space.stack_top);
     let mut xb=ResumeContext::new(b.entry,b.space.stack_top);
+    xa.use_xsave=true;
+    xb.use_xsave=true;
     let ok=crate::runtime_context::with_user_extended(|| {
         let saved=|p:&Process,c:&ResumeContext| {
             p.state==ProcessState::Ready && c.valid(p)
@@ -1085,8 +1094,8 @@ unsafe fn extended_timer_self_test(frames:&mut crate::allocator::Frames)->bool {
         || a.space.pages.iter().any(|p|b.space.pages.contains(p)) { return false; }
     let mut xa=ResumeContext::timed(a.entry,a.space.stack_top);
     let mut xb=ResumeContext::timed(b.entry,b.space.stack_top);
-    xa.extended_timed_probe=true;
-    xb.extended_timed_probe=true;
+    xa.use_xsave=true;
+    xb.use_xsave=true;
     let ok=crate::runtime_context::with_user_extended(|| {
         // Every counted slice must come from the hardware timer, execute
         // the loop without resetting RIP, and advance its private counter.
@@ -1147,6 +1156,74 @@ unsafe fn extended_timer_self_test(frames:&mut crate::allocator::Frames)->bool {
     b.state=ProcessState::Cancelled;
     if !a.destroy(frames) || !b.destroy(frames) || frames.remaining()!=before { return false; }
     serial::line("ZEROOS_P2_USER_XSTATE_TIMER_OK");
+    extended_tasktable_self_test(frames)
+}
+
+// Use the same TaskTable dispatch, lease, TSS selection and reaper as
+// the terminal. No outer OSXSAVE scope: every quantum chooses its own ABI.
+unsafe fn extended_tasktable_self_test(frames:&mut crate::allocator::Frames)->bool {
+    let before=frames.remaining();
+    let allocated=match frames.audit_allocated() {Some(n)=>n,None=>return false};
+    let mut table=TaskTable::new();
+    table.next_pid=181;
+    if table.spawn_kind(frames,false,true,true,None,true)!=Some(181)
+        || table.spawn_timed(frames)!=Some(182)
+        || table.spawn_kind(frames,false,true,true,None,true)!=Some(183)
+        || frames.remaining()!=before-18 {return false;}
+    for i in 0..3 {
+        let p=&table.slots[i].as_ref().unwrap().process;
+        for j in i+1..3 {
+            let q=&table.slots[j].as_ref().unwrap().process;
+            if p.space.root==q.space.root || p.space.pages.iter().any(|v|q.space.pages.contains(v)) {return false;}
+        }
+    }
+    let mut counts=[0usize;3];
+    for round in 0..8 {
+        for i in 0..3 {
+            let old:[u64;3]=core::array::from_fn(|j| table.slots[j].as_ref().unwrap().process.data());
+            let generation=table.next_execution;
+            let pid=181+i as u64;
+            if table.dispatch()!=Some((pid,"PREEMPTED")) || table.next_execution!=generation+1
+                || !cpu::user_abi_bounded() || !cpu::default_entry_stack_selected()
+                || read_active_context_slot(execution_apic_id())!=Some(0)
+                || paging::current_cr3()!=table.kernel_root
+                || read_volatile(addr_of!(CONTEXT_YIELDED))!=2 {return false;}
+            for j in 0..3 {
+                let t=table.slots[j].as_ref().unwrap();
+                if t.owner.is_some() || t.process.state!=ProcessState::Ready
+                    || !t.permits_cpu(table.controller_apic) {return false;}
+                let now=t.process.data();
+                if j!=i {if now!=old[j] {return false;} continue;}
+                let c=t.context.as_ref().unwrap();
+                if !c.valid(&t.process) || c.use_xsave!=(i!=1) || now<old[j] {return false;}
+                if i==1 && c.extended.0.iter().any(|&v|v!=0) {return false;}
+                if now>old[j] {
+                    if i!=1 && (c.frame[15]<t.process.space.code+XSTATE_TIMER_LOOP
+                        || c.frame[15]>=t.process.space.code+XSTATE_TIMER_FAIL
+                        || c.extended.0[512]&6!=6
+                        || c.extended.0[400..408]!=pid.to_le_bytes()
+                        || c.extended.0[408..416]!=[0;8]
+                        || c.extended.0[816..824]!=(!pid).to_le_bytes()
+                        || c.extended.0[824..832]!=[0;8]) {return false;}
+                    counts[j]+=1;
+                }
+                if t.progress_slices!=counts[j] as u64 {return false;}
+            }
+        }
+        if counts.iter().all(|&n|n>=4) {break;}
+        if round==7 {return false;}
+    }
+    for i in 0..3 {
+        if counts[i]<4 || !table.cancel(181+i as u64) {return false;}
+    }
+    if table.auto_slice() || table.reap(frames)!=3 || table.list().count()!=0
+        || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) {return false;}
+    for (i,n) in counts.into_iter().enumerate() {
+        serial::write("ZEROOS_P2_XSTATE_TASKTABLE PID="); serial::number(181+i as u64);
+        serial::write(" MODE="); serial::number(if i==1 {1} else {2});
+        serial::write(" SLICES="); serial::number(n as u64); serial::line("");
+    }
+    serial::line("ZEROOS_P2_XSTATE_TASKTABLE_OK");
     true
 }
 
