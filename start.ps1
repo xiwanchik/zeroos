@@ -1,4 +1,4 @@
-param([switch]$SkipSetup, [switch]$ShowWindow, [ValidateSet('FAST','SMART','FULL')][string]$TestMode = 'SMART')
+param([switch]$SkipSetup, [switch]$ShowWindow, [ValidateSet('FAST','SMART','FULL')][string]$TestMode = 'SMART', [switch]$Endurance)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force 'logs' | Out-Null
@@ -15,7 +15,7 @@ function Invoke-TimedStage([string]$Name,[scriptblock]$Action) {
 try {
     if (-not $SkipSetup) { Invoke-TimedStage 'setup' { & "$PSScriptRoot/setup.ps1" } }
     Invoke-TimedStage 'build' { & "$PSScriptRoot/build.ps1" }
-    Invoke-TimedStage 'smoke' { & "$PSScriptRoot/smoke.ps1" -TestMode $TestMode }
+    Invoke-TimedStage 'smoke' { & "$PSScriptRoot/smoke.ps1" -TestMode $TestMode -Endurance:$Endurance }
 } finally {
     ('total={0:F2}s' -f $total.Elapsed.TotalSeconds) | Add-Content 'logs/stage-timing.txt'
 }

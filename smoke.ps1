@@ -1,4 +1,4 @@
-param([string]$QemuPath = '', [string]$Firmware = '', [int]$Timeout = 90, [string]$FirmwareVars = "", [ValidateSet("FAST","SMART","FULL")][string]$TestMode = "SMART", [switch]$RepeatP03, [switch]$ProbeWhpx)
+param([string]$QemuPath = '', [string]$Firmware = '', [int]$Timeout = 90, [string]$FirmwareVars = "", [ValidateSet("FAST","SMART","FULL")][string]$TestMode = "SMART", [switch]$RepeatP03, [switch]$ProbeWhpx, [switch]$Endurance)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if (-not (Test-Path 'esp/EFI/BOOT/BOOTX64.EFI')) { throw 'Build first.' }
@@ -9,6 +9,11 @@ New-Item -ItemType Directory -Force 'logs' | Out-Null
 $results = @()
 . "$PSScriptRoot/test-policy.ps1"
 $effectiveMode = Resolve-ZeroTestMode -Requested $TestMode
+# P2 endurance is a separate qualification, not a routine FULL regression.
+# A caller must explicitly request it; never run it on a reduced matrix.
+if ($Endurance -and $effectiveMode -ne 'FULL') { throw 'Endurance requires FULL matrix.' }
+$runEndurance = [bool]$Endurance
+Write-Host "TEST POLICY: mode=$effectiveMode endurance=$runEndurance"
 $cases = @(@{Ram=256;Cpu=1},@{Ram=512;Cpu=2},@{Ram=2048;Cpu=4})
 if ($effectiveMode -ne 'FULL') { $cases = @(@{Ram=512;Cpu=2}) }
 # FULL validates both modes using the same EFI on all three profiles.
@@ -23,7 +28,7 @@ foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast'
 Remove-Item -LiteralPath 'logs/results.txt','logs/test-mode.txt','logs/test-timing.txt','logs/boot-environment.json' -ErrorAction SilentlyContinue
 $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
 $pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } else { 'fast_60ms' }
-@("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "input_pacing=$pacing", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
+@("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
 Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.
 $pin = Get-Content -LiteralPath 'tests/p03-baseline.json' -Raw | ConvertFrom-Json
@@ -397,7 +402,7 @@ foreach ($case in $cases) {
                     if ($missingNormal.Count -or $unexpected.Count -or $data -notmatch ("(?m)^SMP ONLINE CPUS: " + $case.Cpu + "\r?$")) { $reason = "Normal boot invalid: missing=$missingNormal unexpected=$unexpected"; break }
                     try {
                         if ($case.Whpx) { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly -VerifyWhpx }
-                        else { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly -Endurance:($effectiveMode -eq 'FULL') }
+                        else { Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly -Endurance:$runEndurance }
                     }
                     catch { $reason = 'Normal runtime input: ' + $_.Exception.Message; break }
                     $data = [string](Get-Content -LiteralPath $log -Raw)
@@ -408,7 +413,7 @@ foreach ($case in $cases) {
                         $pass = ($pass -and [regex]::Matches($data,"(?m)^BOOT PROFILE $phase TSC: [1-9][0-9]*\r?$").Count -eq 1)
                     }
                     $pass = ($pass -and [regex]::Matches($data,'(?m)^BOOT PROFILE TSC HZ: [1-9][0-9]*\r?$').Count -eq 1)
-                    if ($effectiveMode -eq 'FULL' -and -not $case.Whpx) {
+                    if ($runEndurance -and -not $case.Whpx) {
                         $stress=@([regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS TSC=([0-9]+) RATE=([1-9][0-9]*) FREE=([0-9]+) KEYS=([0-9]+) MOUSE=([0-9]+) TASKS=([0-4])\r?$'))
                         $ends=@([regex]::Matches($data,'(?m)^ZEROOS_P2_STRESS_END\r?$'))
                         $stressOk=$stress.Count -ge 33 -and $stress.Count -eq $ends.Count

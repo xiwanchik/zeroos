@@ -199,7 +199,7 @@ assert 'ZEROOS_P2_PERF_CPU CPU=' in user and 'ZEROOS_P2_PERF_CPU CPU=' in s and 
 assert 'RUNTIME_IDLE[index].store(timer::pack_idle' in (r/'src/smp.rs').read_text()
 assert 'self.hlt_tsc=self.hlt_tsc.saturating_add' in (r/'src/timer.rs').read_text()
 assert "Wait-Guest 'ZEROOS_P2_PERF_END'" in q
-# Endurance is required for the Windows normal FULL matrix, not FAST/WHPX.
+# Endurance is opt-in and requires Windows normal FULL, not FAST/WHPX.
 assert 'stress_progress=unsafe {t.process.data()}' in user
 assert user.index('t.last_ap_ack=Some(f.lease)')<user.index('t.stress_progress=unsafe {t.process.data()}',user.index('t.last_ap_ack=Some(f.lease)'))
 assert 'ZEROOS_P2_STRESS_TASK PID=' in user and 'ZEROOS_P2_STRESS_END' in user
@@ -207,7 +207,14 @@ assert 'key_count=self.key_count.saturating_add(1)' in (r/'src/input.rs').read_t
 assert 'mouse_count=self.mouse_count.saturating_add(1)' in (r/'src/input.rs').read_text()
 assert 'while ($clock.Elapsed.TotalSeconds -lt 1800 -or $guestSeconds -lt 1800 -or $cycles -lt 30)' in q
 assert 'ZEROOS_HOST_ENDURANCE_OK' in q and '$final.Free -ne $base.Free' in q
-assert '-Endurance:($effectiveMode -eq \'FULL\')' in s and '$guestSeconds -ge 1800' in s
+assert '-Endurance:$runEndurance' in s and '$guestSeconds -ge 1800' in s
+assert 'if ($Endurance -and $effectiveMode -ne \'FULL\')' in s
+assert 'if ($runEndurance -and -not $case.Whpx)' in s
+assert '$runEndurance = [bool]$Endurance' in s
+assert 'endurance=$($runEndurance.ToString().ToLowerInvariant())' in s
+assert '-Endurance:$Endurance' in (r/'start.ps1').read_text()
+assert '-TestMode FULL -Endurance' in (r/'FULL-ENDURANCE.cmd').read_text()
+assert '-Endurance' not in (r/'FULL.cmd').read_text()
 # Final P2 audit supplement: IRQ timestamps survive FIFO/decoder delivery;
 # both host gates require latency, and endurance validates GUI worker progress.
 assert keyboard.count('raw_time=sym RAW_TIME')==2
