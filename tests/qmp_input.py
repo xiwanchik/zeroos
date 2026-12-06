@@ -230,7 +230,7 @@ def exercise(port, log):
             keyseq((*'kill','spc',*'1007','ret'));wait_guest('TASK 1007 CANCELLED');wait_guest('TASK WAKE: 1008');wait_guest('TASK BLOCK EXIT: 1008 STATUS: 0')
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',4);keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',5)
             for name,pid in (('a',1009),('b',1010)):
-                keyseq((*'exec','spc','slash',*'apps','slash',name,'dot',*'elf','ret'));wait_guest(f'TASK ELF SPAWN: {pid}')
+                keyseq((*'execb','spc','slash',*'apps','slash',name,'dot',*'elf','ret'));wait_guest(f'TASK ELF SPAWN: {pid}')
             for pid in (1009,1010):wait_guest(f'TASK ELF PREEMPT: {pid}')
             wait_guest('TASK BLOCK: 1010');wait_guest('TASK WAKE: 1010')
             for pid in (1009,1010):
@@ -251,7 +251,7 @@ def exercise(port, log):
             wait_guest('TASK AP PREEMPT: 1014')
             keyseq((*'kill','spc',*'1014','ret'));wait_guest('TASK 1014 CANCELLED')
             keyseq((*'reap','ret'));wait_guest('TASK AP RECLAIM_OK PID=1014')
-            keyseq((*'exec','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
+            keyseq((*'execb','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
             wait_guest('TASK ELF SPAWN: 1015');wait_guest('TASK ELF PREEMPT: 1015')
             keyseq((*'execap','spc','slash',*'apps','slash',*'wait','dot',*'elf','ret'))
             wait_guest('TASK AP SPAWN: 1016');wait_guest('ZEROOS_P2_AP_WAIT PID=1016 TARGET=1015 APIC=')
@@ -263,6 +263,20 @@ def exercise(port, log):
             keyseq((*'reap','ret'));wait_guest('TASK AP RECLAIM_OK PID=1016');wait_guest('TASK AP RECLAIM_OK PID=1017')
             count=log.read_text(encoding='ascii',errors='replace').splitlines().count('TASK TABLE EMPTY')
             keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',count+1)
+            # Same ordinary EXEC command, first BSP and then AP on 2 vCPU.
+            for pid in (1018,1019):
+                keyseq((*'exec','spc','slash',*'apps','slash','a','dot',*'elf','ret'))
+                wait_guest(f'TASK ELF SPAWN: {pid}')
+                wait_guest(f'ZEROOS_P2_EXEC_ADMIT PID={pid} APIC=')
+                wait_guest(f'TASK {"ELF" if pid==1018 else "AP"} PREEMPT: {pid}')
+            data=log.read_text(encoding='ascii',errors='replace').splitlines()
+            reaps=data.count('TASK REAPED: 2')
+            empty=data.count('TASK TABLE EMPTY')
+            for pid in (1018,1019):
+                keyseq((*'kill','spc',*str(pid),'ret'));wait_guest(f'TASK {pid} CANCELLED')
+            keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',reaps+1)
+            wait_guest('TASK AP RECLAIM_OK PID=1019')
+            keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
 
 
 

@@ -130,6 +130,37 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             }
         }
     }
+    if ($effectiveMode -eq 'FULL') {
+        $first=switch ($Cpus) {1 {1011}; 2 {1018}; 4 {1020}; default {return $false}}
+        $count=[Math]::Max(2,$Cpus)
+        $bspRows=@([regex]::Matches($Data,'(?m)^SMP BSP APIC ID: ([0-9]+)\r?$'))
+        if ($bspRows.Count -ne 1) {return $false}
+        $bsp=[int]$bspRows[0].Groups[1].Value
+        $ids=@()
+        $lastProgress=-1
+        foreach ($id in $first..($first+$count-1)) {
+            $admit=@([regex]::Matches($Data,("(?m)^ZEROOS_P2_EXEC_ADMIT PID=$id APIC=([0-9]+) MODE=([12])\r?$")))
+            if ($admit.Count -ne 1 -or ($ExpectedXstateMode -and $admit[0].Groups[2].Value -cne $ExpectedXstateMode)) {return $false}
+            $apic=[int]$admit[0].Groups[1].Value
+            if (($id -eq $first -or $Cpus -eq 1) -and $apic -ne $bsp) {return $false}
+            $ids+=$apic
+            $progress=if ($apic -eq $bsp) {"TASK ELF PREEMPT: $id"} else {"TASK AP PREEMPT: $id"}
+            $rows=@([regex]::Matches($Data,('(?m)^(?:zero> )?'+[regex]::Escape($progress)+'\r?$')))
+            if ($rows.Count -ne 1 -or $rows[0].Index -le $admit[0].Index) {return $false}
+            $lastProgress=[Math]::Max($lastProgress,$rows[0].Index)
+            if ($apic -ne $bsp) {
+                $m="ZEROOS_P2_AP_ELF APIC=$apic PID=$id MODE="+$admit[0].Groups[2].Value
+                if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1 -or
+                    [regex]::Matches($Data,("(?m)^TASK AP RECLAIM_OK PID=$id\r?$")).Count -ne 1) {return $false}
+            }
+        }
+        if (@($ids | Sort-Object -Unique).Count -ne $Cpus) {return $false}
+        $tail=$Data.Substring($lastProgress)
+        foreach ($id in $first..($first+$count-1)) {
+            if ([regex]::Matches($tail,("(?m)^(?:zero> )?TASK $id CANCELLED\r?$")).Count -ne 1) {return $false}
+        }
+        if ($tail -notmatch ("(?s)TASK REAPED: $count\r?\n.*TASK TABLE EMPTY")) {return $false}
+    }
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

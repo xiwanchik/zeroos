@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -41,6 +41,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"spawns") { Command::SpawnSleep }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"spawnw ") { Command::SpawnWait }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"execap ") { Command::ExecAp }
+    else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execb ") { Command::ExecBsp }
     else if line.len()>5 && line[..5].eq_ignore_ascii_case(b"exec ") { Command::Exec }
     else if line.eq_ignore_ascii_case(b"ps") { Command::Ps }
     else if line.eq_ignore_ascii_case(b"dispatch") { Command::Dispatch }
@@ -492,7 +493,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC /apps/a.elf or /apps/b.elf - native ELF"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI"),
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
                     Command::Idle => {
@@ -535,13 +536,16 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         if let Some(pid)=target.and_then(|target|tasks.spawn_blocking(frames,target)) {console.write("TASK BLOCK SPAWN: ");console.number(pid);console.line("");}
                         else {console.line("TASK BLOCK SPAWN: INVALID OR FULL");}
                     }
-                    Command::Exec => {
+                    cmd @ (Command::Exec | Command::ExecBsp) => {
                         let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
-                        let path=line.get(5..).unwrap_or("");
+                        let path=line.get(if cmd==Command::ExecBsp {6} else {5}..).unwrap_or("");
                         // Bounded input; only explicitly selected local files, no graphics capability.
                         let read = if path.starts_with("/apps/") { crate::vfs::read_boot_app(path, &mut read_buffer) }
                             else { storage.read(path, &mut read_buffer) };
-                        if let Some(pid) = read.ok().and_then(|n| tasks.spawn_runtime_elf(frames, &read_buffer[..n])) {
+                        if let Some(pid)=read.ok().and_then(|n| {
+                            if cmd==Command::ExecBsp {tasks.spawn_runtime_elf(frames,&read_buffer[..n])}
+                            else {tasks.spawn_scheduled_elf(frames,&read_buffer[..n],!smp_probe.active())}
+                        }) {
                             console.write("TASK ELF SPAWN: "); console.number(pid); console.line("");
                         } else { console.line("TASK ELF SPAWN: INVALID OR FULL"); }
                     }

@@ -1908,24 +1908,50 @@ impl TaskTable {
     pub(crate) fn ap_runtime_busy(&self)->bool {
         self.ap_flight.iter().any(Option::is_some) || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
     }
-    pub(crate) fn spawn_ap_runtime(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64> {
+    // EXEC and EXECAP share the same admission policy. Only the supported
+    // single-RX-segment profile may use AP execution; other ELF stays on BSP.
+    // Count unfinished tasks, including in-flight and sleeping tasks.
+    fn spawn_placed_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8],
+        allow_ap:bool,ap_only:bool)->Option<u64> {
         self.guard();
-        let target=(1..crate::smp::MAX_CPUS).filter_map(|index|crate::smp::acknowledged_ap(index).map(|id|(index,id)))
-            .min_by_key(|&(index,id)|(self.slots.iter().flatten().filter(|t|t.ap_runtime && !finished(t.process.state)
-                && t.permits_cpu(id)).count(),index));
-        let Some((_,apic))=target else {
-            serial::line("AP ELF REJECT: no acknowledged runtime AP");return None;
-        };
-        if crate::elf::parse(raw).is_none() {
+        let mode=unsafe {crate::runtime_context::user_probe_mode()}?;
+        if mode!=1 && mode!=2 {return None;}
+        let single=crate::elf::parse(raw).is_some();
+        if ap_only && !single {
             serial::line("AP ELF REJECT: unsupported ELF image");return None;
         }
-        let Some(pid)=self.spawn_runtime_elf(frames,raw) else {
-            serial::line("AP ELF REJECT: task allocation or CPU mode");return None;
+        let load=|id:u8|self.slots.iter().flatten()
+            .filter(|t|!finished(t.process.state) && t.permits_cpu(id)).count();
+        let mut target=if ap_only {None} else {Some((load(self.controller_apic),0usize,self.controller_apic))};
+        if allow_ap && single {
+            for index in 1..crate::smp::MAX_CPUS {
+                let Some(id)=crate::smp::acknowledged_ap(index) else {continue;};
+                if crate::runtime_context::xstate_mode(index)!=mode {continue;}
+                let candidate=(load(id),index,id);
+                if target.is_none_or(|old|candidate<old) {target=Some(candidate);}
+            }
+        }
+        let Some((_,index,apic))=target else {
+            serial::line("AP ELF REJECT: no acknowledged compatible runtime AP");return None;
         };
-        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        if !t.pin_to(apic) {crate::halt();}
-        t.ap_runtime=true;
+        let pid=self.spawn_elf_mode(frames,raw,mode==2)?;
+        if index!=0 {
+            let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+            if !t.pin_to(apic) {crate::halt();}
+            t.ap_runtime=true;
+        }
+        if !ap_only {
+            serial::line("");serial::write("ZEROOS_P2_EXEC_ADMIT PID=");serial::number(pid);
+            serial::write(" APIC=");serial::number(apic as u64);
+            serial::write(" MODE=");serial::number(mode as u64);serial::line("");
+        }
         Some(pid)
+    }
+    pub(crate) fn spawn_scheduled_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8],allow_ap:bool)->Option<u64> {
+        self.spawn_placed_elf(frames,raw,allow_ap,false)
+    }
+    pub(crate) fn spawn_ap_runtime(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64> {
+        self.spawn_placed_elf(frames,raw,true,true)
     }
     pub(crate) fn request_ap_cancel(&mut self,pid:u64)->bool {
         self.guard();

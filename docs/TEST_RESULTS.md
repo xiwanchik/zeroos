@@ -1,3 +1,11 @@
+# P2-RUNTIME-7c-3 — ordinary EXEC scheduling
+
+Manual P2-RUNTIME-7c-2 accepted runtime: ZeroOS-logs-20261206-193501.zip, SHA256 a1c2b0c62146faf2911f98a4c1fdcaadf07e7859103a9f80f3fc18498c73da7b, CRC valid. Workspace identifies f258d03fb7873fc80abc850315efa0189d1a6289 (not static-only 217fcebae0d19c16cfb00265a5acadcb58ccc903; candidate inherits the static assertion fix). SMART FULL 6/6 TCG, Rust release 14.51 s, smoke 333.30 s. All four SMP profiles show exact wait target/blocked state, real #UD vector6 at ELF BASE, cancelled BSP target, wake, exit77, all three tasks reaped and empty table. Four-vCPU fault APIC2 and wait APIC1; two-vCPU same APIC1. Six identical NVMe backing hashes; all VM stderr empty. WHPX skipped prior FAIL_WARNINGS; existing unused_unsafe warning.
+
+Manual P2-RUNTIME-7c-3 candidate: ordinary EXEC and EXECAP share allocation and least-live-task placement, BSP included for ordinary EXEC; only compatible acknowledged AP and single RX segment eligible, BSP tie-break and multi-segment fallback retained. EXECB explicitly preserves BSP affinity for the prior regression cases. New FULL scenario submits identical ordinary EXEC commands and requires two actual productive workers on 1/2 vCPU, four on 4 vCPU, admission matched to actual CPU evidence, exact cancellation/reclaim and empty table. No AP-to-BSP migration extension, no arbitrary multi-segment AP execution, no new Rust/QEMU results claimed. P2 open until latency/idle, 30-minute mixed load and final FULL gates.
+
+---
+
 # P2-RUNTIME-7c-2 — static test maintenance
 
 Source archive inspected, CRC valid. AP wait payload byte check and Python syntax checks passed. Fixed stale literal marker assertion in check_test_modes.py to match parameterized PowerShell gate and explicitly preserve QMP PID1012 check. Entire static policy suite passed locally after correction. No runtime report supplied; no Rust/QEMU results claimed.

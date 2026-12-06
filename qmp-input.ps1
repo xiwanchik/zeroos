@@ -101,7 +101,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest "TASK $sleepPid CANCELLED"
             Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK AP RECLAIM_OK PID=$sleepPid"
             $targetPid=$sleepPid+1; $waitPid=$sleepPid+2; $faultPid=$sleepPid+3
-            Send-Keys @('e','x','e','c','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+            Send-Keys @('e','x','e','c','b','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
             Wait-Guest "TASK ELF SPAWN: $targetPid"; Wait-Guest "TASK ELF PREEMPT: $targetPid"
             Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','w','a','i','t','dot','e','l','f','ret')
             Wait-Guest "TASK AP SPAWN: $waitPid"; Wait-Guest "ZEROOS_P2_AP_WAIT PID=$waitPid TARGET=$targetPid APIC="
@@ -112,6 +112,33 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest "TASK $targetPid CANCELLED"; Wait-Guest "TASK WAKE: $waitPid"; Wait-Guest "TASK AP EXIT: $waitPid STATUS: 77"
             Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK AP RECLAIM_OK PID=$waitPid"; Wait-Guest "TASK AP RECLAIM_OK PID=$faultPid"
             $emptyCount=[regex]::Matches((Get-Content -LiteralPath $Log -Raw),'(?m)^TASK TABLE EMPTY\r?$').Count
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
+        }
+        function Test-AutoRuntime {
+            $data=Get-Content -LiteralPath $Log -Raw
+            $cpus=[int]([regex]::Match($data,'(?m)^SMP ONLINE CPUS: ([124])\r?$').Groups[1].Value)
+            $bsp=[int]([regex]::Match($data,'(?m)^SMP BSP APIC ID: ([0-9]+)\r?$').Groups[1].Value)
+            $first=switch ($cpus) {1 {1011}; 2 {1018}; 4 {1020}; default {throw 'Unexpected CPU count'}}
+            $count=[Math]::Max(2,$cpus)
+            $apPids=@()
+            foreach ($id in $first..($first+$count-1)) {
+                Send-Keys @('e','x','e','c','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+                Wait-Guest "TASK ELF SPAWN: $id"
+                Wait-Guest "ZEROOS_P2_EXEC_ADMIT PID=$id APIC="
+                $row=[regex]::Match((Get-Content -LiteralPath $Log -Raw),("(?m)^ZEROOS_P2_EXEC_ADMIT PID=$id APIC=([0-9]+) MODE=([12])\r?$"))
+                if (-not $row.Success) {throw 'EXEC admission evidence missing'}
+                if ([int]$row.Groups[1].Value -eq $bsp) {Wait-Guest "TASK ELF PREEMPT: $id"}
+                else {$apPids+= $id; Wait-Guest "TASK AP PREEMPT: $id"}
+            }
+            $data=Get-Content -LiteralPath $Log -Raw
+            $reapCount=[regex]::Matches($data,("(?m)^TASK REAPED: $count\r?$")).Count
+            $emptyCount=[regex]::Matches($data,'(?m)^TASK TABLE EMPTY\r?$').Count
+            foreach ($id in $first..($first+$count-1)) {
+                Send-Keys (@('k','i','l','l','spc') + @($id.ToString().ToCharArray() | ForEach-Object {[string]$_}) + @('ret'))
+                Wait-Guest "TASK $id CANCELLED"
+            }
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest "TASK REAPED: $count" ($reapCount+1)
+            foreach ($id in $apPids) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
             Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($emptyCount+1)
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
@@ -166,7 +193,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         }
         function Test-ElfTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             foreach ($pair in @(@{Name='a';Id=$First},@{Name='b';Id=$Second})) {
-                Send-Keys @('e','x','e','c','spc','slash','a','p','p','s','slash',$pair.Name,'dot','e','l','f','ret')
+                Send-Keys @('e','x','e','c','b','spc','slash','a','p','p','s','slash',$pair.Name,'dot','e','l','f','ret')
                 Wait-Guest "TASK ELF SPAWN: $($pair.Id)"
             }
             Wait-Guest "TASK ELF PREEMPT: $First"; Wait-Guest "TASK ELF PREEMPT: $Second"
@@ -276,6 +303,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('g','p','u','ret'); Wait-Guest 'VIRTIO_GPU_2D_READY_OK'
             Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'VIRTIO_GPU_2D_STOP_OK'
             Test-ApRuntime
+            Test-AutoRuntime
             End-Stage 'normal_runtime'
             return
         }
@@ -461,6 +489,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         Test-BlockingTask 1006 4 1 4
         Test-ElfTasks 1009 1010 5
         Test-ApRuntime
+        Test-AutoRuntime
         End-Stage 'process_table'
     } finally {
         $client.Dispose()

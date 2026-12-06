@@ -181,6 +181,15 @@ assert 'fault_rip:if reason==4 && cs==0x33' in ap
 assert 'TASK AP EXIT: $waitPid STATUS: 77' in q and 'TASK AP EXIT: 1016 STATUS: 77' in linux
 assert 'VECTOR=6 RIP=70368744177664' in s and 'VECTOR=6 RIP=70368744177664' in linux
 assert '("wait.elf", &WAIT_ELF)' in (r/'src/vfs.rs').read_text()
+# Unified automatic admission on compatible BSP/AP, preserving explicit control.
+assert 'fn spawn_placed_elf(' in user and 'spawn_placed_elf(frames,raw,allow_ap,false)' in user
+assert 'spawn_placed_elf(frames,raw,true,true)' in user
+assert 'xstate_mode(index)!=mode' in user and 'candidate<old' in user
+assert 'if allow_ap && single' in user
+assert 'tasks.spawn_scheduled_elf(frames' in (r/'src/terminal.rs').read_text()
+assert 'Command::ExecBsp' in (r/'src/terminal.rs').read_text()
+assert 'ZEROOS_P2_EXEC_ADMIT PID=' in user and 'ZEROOS_P2_EXEC_ADMIT PID=' in s and 'ZEROOS_P2_EXEC_ADMIT PID=' in linux
+assert q.count('Test-AutoRuntime')==3
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

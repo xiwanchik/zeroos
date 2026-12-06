@@ -75,6 +75,27 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise RuntimeError('AP lifecycle reclaim: '+marker)
         if not re.search(r'TASK REAPED: 3\r?\n[\s\S]*TASK TABLE EMPTY',result[pos:]):
             raise RuntimeError('AP lifecycle table did not drain')
+        bsp_rows=re.findall(r'(?m)^SMP BSP APIC ID: (\d+)\r?$',result)
+        if len(bsp_rows)!=1:
+            raise RuntimeError('missing BSP identity')
+        last_progress=-1
+        for pid in (1018,1019):
+            rows=list(re.finditer(rf'(?m)^ZEROOS_P2_EXEC_ADMIT PID={pid} APIC=(\d+) MODE=2\r?$',result))
+            if len(rows)!=1:
+                raise RuntimeError('EXEC admission missing')
+            apic=rows[0][1]
+            if (pid==1018 and apic!=bsp_rows[0]) or (pid==1019 and apic!=ap_rows[0][0]):
+                raise RuntimeError('EXEC placement mismatch')
+            marker=f'TASK {"ELF" if pid==1018 else "AP"} PREEMPT: {pid}'
+            progress=list(re.finditer(r'(?m)^(?:zero> )?'+re.escape(marker)+r'\r?$',result))
+            if len(progress)!=1 or progress[0].start()<=rows[0].start():
+                raise RuntimeError('EXEC actual progress missing')
+            last_progress=max(last_progress,progress[0].start())
+            if pid==1019 and (result.splitlines().count(f'ZEROOS_P2_AP_ELF APIC={apic} PID={pid} MODE=2')!=1 or result.splitlines().count(f'TASK AP RECLAIM_OK PID={pid}')!=1):
+                raise RuntimeError('EXEC AP evidence missing')
+        tail=result[last_progress:]
+        if any(len(re.findall(rf'(?m)^(?:zero> )?TASK {pid} CANCELLED\r?$',tail))!=1 for pid in (1018,1019)) or not re.search(r'TASK REAPED: 2\r?\n[\s\S]*TASK TABLE EMPTY',tail):
+            raise RuntimeError('EXEC task table not drained')
         if 'ZEROOS_P2_AP_REBALANCE ' in result:
             raise RuntimeError('unexpected migration with only one AP')
         if 'ZEROOS_P2_AP_PARALLEL_OK' in result:
