@@ -89,12 +89,17 @@ unsafe fn ready(regs: &MmioPage, enabled: bool) -> bool {
     let start=timer::tsc(); let rate=timer::calibrated_tsc_rate();
     if rate == 0 { return false; }
     while timer::tsc().wrapping_sub(start) < rate.saturating_mul(5) {
-        let s=regs.read32(0x1c).unwrap_or(u32::MAX);
+        let Some(s)=regs.read32(0x1c) else {return false;};
+        if s==u32::MAX {return false;}
         if s & 2 != 0 && enabled { return false; }
         if (s & 1 != 0)==enabled { return true; }
         core::hint::spin_loop();
     }
     false
+}
+// No DMA buffer can be cleared or handed to a fresh queue until RDY=0.
+unsafe fn stop_controller(regs:&MmioPage)->bool {
+    regs.write32(0x14,0) && ready(regs,false)
 }
 unsafe fn reg64(regs: &MmioPage, offset: usize, value: u64) -> bool {
     regs.write32(offset,value as u32) && regs.write32(offset+4,(value>>32) as u32)
@@ -149,7 +154,7 @@ unsafe fn open<'a>(regs:&'a MmioPage,db:&'a MmioPage,p:[u64;5])->Option<Nvme<'a>
     // NVM command set, 4 KiB MPS, 4 byte doorbell stride, >=4 entries.
     if cap&0xffff < u64::from(DEPTH-1) || cap&(1<<37)==0 || (cap>>32)&15!=0 || (cap>>48)&15!=0 || vs>>16==0 { return None; }
     serial::line("NVME_CAP_SELF_TEST_OK");
-    if !regs.write32(0x14,0) || !ready(regs,false) { return None; }
+    if !stop_controller(regs) { return None; }
     serial::line("NVME_RESET_SELF_TEST_OK");
     for &page in &p { clear(page); }
     let [asq,acq,iosq,iocq,data]=p;
@@ -183,8 +188,66 @@ unsafe fn open<'a>(regs:&'a MmioPage,db:&'a MmioPage,p:[u64;5])->Option<Nvme<'a>
     serial::line("NVME_IO_QUEUE_SELF_TEST_OK");
     Some(Nvme { regs,db,io:Queue::new(iosq,iocq,1),data,commands:0,failed:false,write_target:u64::MAX })
 }
+// Diagnostic only. Exercise a real controller error, followed by an
+// intentionally unserviced read deadline. Never send an out-of-range write.
+// Runtime failures still fail closed: no automatic replay of ambiguous I/O.
+unsafe fn recovery_test(regs:&MmioPage,db:&MmioPage,p:[u64;5])->bool {
+    let Some(mut backend)=open(regs,db,p) else {return false;};
+    let read=command(2,1,backend.data,7,0,0);
+    for i in 0..PAGE {write_volatile((backend.data+i) as *mut u8,0xa5);}
+    // Bypass the normal block range guard ONLY to observe a real NVMe
+    // LBA Out Of Range completion on this disposable namespace.
+    if !backend.io.begin(regs,db,command(2,1,backend.data,BLOCKS as u32,(BLOCKS>>32) as u32,0)) {return false;}
+    let token=backend.io.pending;
+    if backend.io.wait(regs,db) {return false;}
+    let status=load(backend.io.cq,12);
+    fence();
+    let sq=load(backend.io.cq,8);
+    if token.is_none() || !backend.io.failed || backend.io.pending!=token
+        || backend.io.head!=0 || backend.io.tail!=1 || backend.io.cid!=1
+        || status&0xffff!=1 || (status>>16)&1!=1 || (status>>17)&0x7ff!=0x80
+        || sq>>16!=1 || sq&0xffff!=1
+        || backend.io.begin(regs,db,read) || backend.io.poll(regs,db)!=Err(())
+        || backend.io.pending!=token || (0..PAGE).any(|i|byte(backend.data,i)!=0xa5) {return false;}
+    serial::line("ZEROOS_P3_NVME_ERROR SC=128 CID=1");
+    // Discard the poisoned software queue. Stop and disable bus mastering
+    // before any reserved DMA page is cleared by open().
+    let stopped=stop_controller(regs);
+    let disabled=pci::nvme_enable_dma(false);
+    if !stopped || !disabled {return false;}
+    serial::line("ZEROOS_P3_NVME_RECOVERY_STOP ERROR");
+    if !pci::nvme_enable_dma(true) {return false;}
+    let Some(mut backend)=open(regs,db,p) else {return false;};
+    let mut out=[0u8;512];
+    if backend.read_raw(7,1,&mut out)!=Ok(()) || backend.io.cid!=1 || !backend.io.quiescent()
+        || !out.iter().enumerate().all(|(i,&v)|v==((7*31+i*17+(i>>8)*13) as u8)) {return false;}
+    serial::line("ZEROOS_P3_NVME_AFTER_ERROR_READ_OK CID=1");
+    // Deliberately defer polling a submitted valid read until the original
+    // three-second production deadline. This is a deadline injection,
+    // NOT evidence that the controller itself hung.
+    if !backend.io.begin(regs,db,read) {return false;}
+    let Some(token)=backend.io.pending else {return false;};
+    let rate=timer::calibrated_tsc_rate();
+    if rate==0 || token.timeout!=rate.saturating_mul(3) {return false;}
+    while timer::tsc().wrapping_sub(token.start)<token.timeout {core::hint::spin_loop();}
+    if backend.io.poll(regs,db)!=Err(()) || !backend.io.failed || backend.io.pending!=Some(token)
+        || backend.io.head!=1 || backend.io.tail!=2 || backend.io.cid!=2
+        || backend.io.begin(regs,db,read) || backend.io.poll(regs,db)!=Err(())
+        || backend.io.pending!=Some(token) {return false;}
+    let elapsed=timer::ticks_us(timer::tsc().wrapping_sub(token.start),rate)/1000;
+    if elapsed<3000 {return false;}
+    log("ZEROOS_P3_NVME_DEADLINE_MS: ",elapsed);
+    let stopped=stop_controller(regs);
+    let disabled=pci::nvme_enable_dma(false);
+    if !stopped || !disabled {return false;}
+    serial::line("ZEROOS_P3_NVME_RECOVERY_STOP DEADLINE");
+    // run() opens a fresh controller and proves the real split read and
+    // all subsequent filesystem fixtures. No old command is replayed.
+    pci::nvme_enable_dma(true)
+}
 #[inline(never)]
 unsafe fn run(regs:&MmioPage,db:&MmioPage,p:[u64;5], app:&mut [u8], app_len:&mut usize,catalog:&mut crate::files::Catalog)->bool {
+    if !recovery_test(regs,db,p) {return false;}
     let Some(mut backend)=open(regs,db,p) else {return false;};
     // Exercise the real split API on the first existing fixture read.
     // A second begin must not overwrite the outstanding command or DMA.
@@ -251,12 +314,12 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     let mut pages=[0u64;5];
     for p in &mut pages { let Some(base)=allocator.reserve(1) else { return None; }; if !paging::dma_identity_page(base) { return None; } *p=base; }
     serial::line("NVME_DMA_FRAMES_SELF_TEST_OK");
-    if !pci::nvme_enable_dma(true) { return None; }
+    if !pci::nvme_enable_dma(true) {let _=pci::nvme_enable_dma(false);return None;}
     let ok=paging::with_nvme_mmio(bar,|regs,db| {
         let passed=if diagnostic { run(regs,db,pages,app,app_len,catalog) }
             else { load_boot_data(regs,db,pages,app,catalog).map(|n|{*app_len=n;}).is_some() };
         // Never release reserved DMA memory, even on failure.
-        let stopped=regs.write32(0x14,0) && ready(regs,false);
+        let stopped=stop_controller(regs);
         if stopped { serial::line("NVME_STOP_SELF_TEST_OK"); }
         passed && stopped
     });
@@ -325,7 +388,7 @@ impl Runtime {
                 }
                 // Failed transport or an explicit write/readback session:
                 // stop before leaving MMIO. Never reuse uncertain DMA pages.
-                regs.write32(0x14,0) && ready(regs,false)
+                stop_controller(regs)
             });
             let disabled=pci::nvme_enable_dma(false);
             if !mapped || !disabled || !transport_ok {self.failed=true;return Err(E::Io);}

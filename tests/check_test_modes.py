@@ -240,6 +240,17 @@ assert 'self.pending=None;' in nvme and 'self.failed=true;serial::line("NVME COM
 assert nvme.index('self.pending=Some(Pending')<nvme.index('if !db.write32(self.id as usize*8,self.tail)')
 assert 'self.begin(regs,db,cmd) && self.wait(regs,db)' in nvme
 assert 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in nvme and 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in s and 'ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1' in linux
+# P3.3: real read-only controller error + intentional expiry, both reset
+# before the fresh normal read. Do not equate deadline injection with hang.
+assert 'unsafe fn recovery_test(' in nvme and 'if !recovery_test(regs,db,p)' in nvme
+assert 'command(2,1,backend.data,BLOCKS as u32' in nvme
+assert '(status>>17)&0x7ff!=0x80' in nvme
+assert 'while timer::tsc().wrapping_sub(token.start)<token.timeout' in nvme
+assert 'backend.io.pending!=Some(token)' in nvme
+assert nvme.count('let stopped=stop_controller(regs);')==3
+for marker in ('ZEROOS_P3_NVME_ERROR SC=128 CID=1','ZEROOS_P3_NVME_RECOVERY_STOP ERROR','ZEROOS_P3_NVME_AFTER_ERROR_READ_OK CID=1','ZEROOS_P3_NVME_DEADLINE_MS: ','ZEROOS_P3_NVME_RECOVERY_STOP DEADLINE'):
+    assert marker in nvme and marker in s and marker in linux
+assert s.count('-and $splitOk -and $recoveryOk')==2
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
