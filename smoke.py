@@ -96,6 +96,19 @@ with tempfile.TemporaryDirectory() as tmp:
         tail=result[last_progress:]
         if any(len(re.findall(rf'(?m)^(?:zero> )?TASK {pid} CANCELLED\r?$',tail))!=1 for pid in (1018,1019)) or not re.search(r'TASK REAPED: 2\r?\n[\s\S]*TASK TABLE EMPTY',tail):
             raise RuntimeError('EXEC task table not drained')
+        beg=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_BEGIN CID=(\d+)\r?$',result))
+        done=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_DONE COUNT=32 CID=(\d+) FNV32=86269381\r?$',result))
+        bounds=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_WORKERS_(START|END)\r?$',result))
+        workers=list(re.finditer(r'(?m)^ZEROOS_P3_ASYNC_WORKER PHASE=(START|END) PID=(\d+) SLICES=(\d+) DATA=(\d+)\r?$',result))
+        if len(beg)!=1 or len(done)!=1 or [m[1] for m in bounds]!=['START','END'] or len(workers)!=4:
+            raise RuntimeError('missing asynchronous NVMe evidence')
+        if not (beg[0].start()<bounds[0].start()<done[0].start()<bounds[1].start() and int(done[0][1])==(int(beg[0][1])+32)%65536):
+            raise RuntimeError('invalid asynchronous NVMe boundaries')
+        for pid in (1018,1019):
+            before=[m for m in workers if m[1]=='START' and int(m[2])==pid]
+            after=[m for m in workers if m[1]=='END' and int(m[2])==pid]
+            if len(before)!=1 or len(after)!=1 or not (beg[0].start()<before[0].start()<bounds[0].start() and done[0].start()<after[0].start()<bounds[1].start() and int(before[0][3])<int(after[0][3]) and int(before[0][4])<int(after[0][4])):
+                raise RuntimeError('worker stalled during asynchronous NVMe read')
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

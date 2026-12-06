@@ -325,14 +325,115 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     });
     let disabled=pci::nvme_enable_dma(false);
     if !ok || !disabled {return None;}
-    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None})
+    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None})
 }
 
 /// BSP-owned disposable QEMU fixture. Persist only fully acknowledged
-/// read queue state across calls. No MMIO mapping or bus mastering remains
-/// enabled between sessions. Writes/readback use independent reset sessions.
-pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue> }
+/// read queue state across calls. MMIO never spans a scheduler iteration.
+/// Bus mastering stays enabled ONLY during a reserved-buffer async request.
+/// Writes/readback use independent reset sessions.
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead> }
+const ASYNC_SECTORS:u32=32;
+struct AsyncRead {io:Queue,start:u32,done:u32,hash:u32}
+impl AsyncRead {
+    fn lba(&self)->u64 {if self.done%2==0 {7} else {23}}
+    unsafe fn post(&mut self,regs:&MmioPage,db:&MmioPage,data:u64)->bool {
+        if !self.io.quiescent() {return false;}
+        for i in 0..PAGE {write_volatile((data+i) as *mut u8,0xa5);}
+        self.io.begin(regs,db,command(2,1,data,self.lba() as u32,0,0))
+    }
+}
 impl Runtime {
+    fn owns_controller(&self)->bool {
+        let flags:u64;
+        unsafe {asm!("pushfq","pop {}",out(reg) flags,options(preserves_flags));}
+        flags&0x200==0 && unsafe {paging::current_cr3()}==self.root
+            && (core::arch::x86_64::__cpuid(1).ebx>>24) as u8==self.owner
+    }
+    fn valid_read_queue(&self,regs:&MmioPage,io:&Queue)->bool {
+        regs.read32(0x14)==Some(0x0046_0001)
+            && regs.read32(0x1c).is_some_and(|s|s&3==1)
+            && io.id==1 && io.sq==self.pages[2] && io.cq==self.pages[3]
+            && io.head<DEPTH && io.quiescent() && io.phase<=1
+    }
+    pub(crate) fn async_active(&self)->bool {self.async_read.is_some()}
+    // Bounded fixture batch, no user pointer or general write permission.
+    // Initialization may be synchronous if the controller is stopped.
+    pub(crate) fn start_async(&mut self)->Result<(),()> {
+        if self.failed || self.async_active() || !self.owns_controller() {return Err(());}
+        let mut saved=self.read_queue.take();
+        let mut request=None;
+        let mapped=unsafe {
+            if !pci::nvme_enable_dma(true) {
+                self.failed=true;let _=pci::nvme_enable_dma(false);return Err(());
+            }
+            paging::with_nvme_mmio(self.bar,|regs,db| {
+                let io=match saved.take() {
+                    Some(io) if self.valid_read_queue(regs,&io)=>Some(io),
+                    Some(_)=>None,
+                    None=>open(regs,db,self.pages).map(|b|b.io),
+                };
+                if let Some(io)=io {
+                    let start=io.cid;
+                    let mut state=AsyncRead{io,start,done:0,hash:2166136261};
+                    if state.post(regs,db,self.pages[4]) {
+                        request=Some(state);return true;
+                    }
+                }
+                let _=stop_controller(regs);false
+            })
+        };
+        if !mapped || request.is_none() {
+            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(());
+        }
+        let state=request.unwrap();
+        serial::line("");
+        serial::write("ZEROOS_P3_ASYNC_BEGIN CID=");serial::number(state.start as u64);serial::line("");
+        self.async_read=Some(state);
+        Ok(())
+    }
+    // Called after the scheduler runs. Observe one CQE, optionally submit
+    // the next read, release the MMIO aliases, and return to the event loop.
+    // All DMA addresses belong to the five permanently reserved frames.
+    pub(crate) fn poll_async(&mut self)->Result<bool,()> {
+        if !self.owns_controller() || self.failed {return Err(());}
+        let Some(mut state)=self.async_read.take() else {return Err(());};
+        let mapped=unsafe {paging::with_nvme_mmio(self.bar,|regs,db| {
+            let ok=match state.io.poll(regs,db) {
+                Ok(false)=>true,
+                Ok(true)=>{
+                    let lba=state.lba();
+                    let data=self.pages[4];
+                    if (0..512).any(|i|byte(data,i)!=((lba*31+i*17+(i>>8)*13) as u8))
+                        || (512..PAGE).any(|i|byte(data,i)!=0xa5) {false}
+                    else {
+                        for i in 0..512 {state.hash=(state.hash^u32::from(byte(data,i))).wrapping_mul(16777619);}
+                        state.done+=1;
+                        if state.done==ASYNC_SECTORS {state.io.quiescent()}
+                        else {state.post(regs,db,data)}
+                    }
+                },
+                Err(())=>false,
+            };
+            if !ok {let _=stop_controller(regs);}
+            ok
+        })};
+        if !mapped {
+            self.failed=true;unsafe {let _=pci::nvme_enable_dma(false);}return Err(());
+        }
+        if state.done!=ASYNC_SECTORS {self.async_read=Some(state);return Ok(false);}
+        if !unsafe {pci::nvme_enable_dma(false)} {self.failed=true;return Err(());}
+        if state.hash!=86269381 || state.io.cid!=(state.start+ASYNC_SECTORS)&0xffff {
+            self.failed=true;return Err(());
+        }
+        serial::line("");
+        serial::write("ZEROOS_P3_ASYNC_DONE COUNT=");serial::number(state.done as u64);
+        serial::write(" CID=");serial::number(state.io.cid as u64);
+        serial::write(" FNV32=");serial::number(state.hash as u64);serial::line("");
+        self.read_queue=Some(state.io);
+        Ok(true)
+    }
+
     fn with_device<T>(&mut self, operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         self.with_device_mode(u64::MAX,operation)
     }
@@ -345,10 +446,7 @@ impl Runtime {
     #[inline(never)]
     fn with_session<T>(&mut self,target:u64,persistent:bool,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         use crate::vfs::Error as E;
-        let flags:u64;
-        unsafe {asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));}
-        if self.failed || flags&0x200!=0 || unsafe {paging::current_cr3()}!=self.root
-            || (core::arch::x86_64::__cpuid(1).ebx>>24) as u8!=self.owner
+        if self.failed || self.async_active() || !self.owns_controller()
             || (persistent && target!=u64::MAX) {return Err(E::Io);}
         let mut result=Err(E::Io);
         let mut transport_ok=false;
@@ -363,10 +461,7 @@ impl Runtime {
             let mapped=paging::with_nvme_mmio(self.bar,|regs,db| {
                 let backend=if reused {
                     let io=saved.take().unwrap();
-                    if regs.read32(0x14)==Some(0x0046_0001)
-                        && regs.read32(0x1c).is_some_and(|s|s&3==1)
-                        && io.id==1 && io.sq==self.pages[2] && io.cq==self.pages[3]
-                        && io.head<DEPTH && io.quiescent() && io.phase<=1 {
+                    if self.valid_read_queue(regs,&io) {
                         Some(Nvme{regs,db,io,data:self.pages[4],commands:0,failed:false,write_target:u64::MAX})
                     } else {None}
                 } else {open(regs,db,self.pages)};
@@ -455,6 +550,7 @@ impl Runtime {
     // Writes a known pattern to one sector of the disposable snapshot only.
     // Two separate controller sessions prove data survives a controller reset.
     pub fn write_check(&mut self)->Result<u32,crate::vfs::Error>{
+        if self.async_active() {return Err(crate::vfs::Error::Io);}
         let result=self.write_check_inner();
         if result.is_err(){self.failed=true;}
         result
@@ -500,6 +596,7 @@ impl Runtime {
     /// Overwrite a single preallocated FAT16 file, fixed at 64 bytes.
     /// Never updates directory metadata or FAT allocation tables.
     pub fn save_note(&mut self,text:&[u8])->Result<u32,crate::vfs::Error>{
+        if self.async_active() {return Err(crate::vfs::Error::Io);}
         use crate::vfs::Error as E;
         if text.is_empty() || text.len()>64 || !text.iter().all(|b|(32..=126).contains(b)){return Err(E::Buffer);}
         let mut expected=[0u8;512];expected[..64].fill(b' ');expected[..text.len()].copy_from_slice(text);
@@ -532,6 +629,7 @@ impl Runtime {
         })
     }
     pub fn save_settings(&mut self, value:crate::settings::Settings)->Result<(),crate::vfs::Error>{
+        if self.async_active() {return Err(crate::vfs::Error::Io);}
         use crate::vfs::Error as E;
         let expected=value.sector();
         let result:Result<(),E>=(|| {

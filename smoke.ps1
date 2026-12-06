@@ -181,6 +181,24 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             }
         }
         if (@($ids | Sort-Object -Unique).Count -ne $Cpus) {return $false}
+        $beg=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_BEGIN CID=([0-9]+)\r?$'))
+        $done=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_DONE COUNT=32 CID=([0-9]+) FNV32=86269381\r?$'))
+        $startEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_WORKERS_(START|END)\r?$'))
+        $workers=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_ASYNC_WORKER PHASE=(START|END) PID=([0-9]+) SLICES=([0-9]+) DATA=([0-9]+)\r?$'))
+        if ($beg.Count -ne 1 -or $done.Count -ne 1 -or $startEnd.Count -ne 2 -or $workers.Count -ne 2*$count -or
+            $startEnd[0].Groups[1].Value -cne 'START' -or $startEnd[1].Groups[1].Value -cne 'END' -or
+            $beg[0].Index -le $lastProgress -or $startEnd[0].Index -le $beg[0].Index -or
+            $done[0].Index -le $startEnd[0].Index -or $startEnd[1].Index -le $done[0].Index -or
+            [int]$done[0].Groups[1].Value -ne (([int]$beg[0].Groups[1].Value+32)%65536)) {return $false}
+        foreach ($id in $first..($first+$count-1)) {
+            $before=@($workers|Where-Object {$_.Groups[1].Value -ceq 'START' -and [int]$_.Groups[2].Value -eq $id})
+            $after=@($workers|Where-Object {$_.Groups[1].Value -ceq 'END' -and [int]$_.Groups[2].Value -eq $id})
+            if ($before.Count -ne 1 -or $after.Count -ne 1 -or
+                $before[0].Index -le $beg[0].Index -or $before[0].Index -ge $startEnd[0].Index -or
+                $after[0].Index -le $done[0].Index -or $after[0].Index -ge $startEnd[1].Index -or
+                [uint64]$after[0].Groups[3].Value -le [uint64]$before[0].Groups[3].Value -or
+                [uint64]$after[0].Groups[4].Value -le [uint64]$before[0].Groups[4].Value) {return $false}
+        }
         $tail=$Data.Substring($lastProgress)
         foreach ($id in $first..($first+$count-1)) {
             if ([regex]::Matches($tail,("(?m)^(?:zero> )?TASK $id CANCELLED\r?$")).Count -ne 1) {return $false}

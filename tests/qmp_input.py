@@ -269,9 +269,11 @@ def exercise(port, log):
                 wait_guest(f'TASK ELF SPAWN: {pid}')
                 wait_guest(f'ZEROOS_P2_EXEC_ADMIT PID={pid} APIC=')
                 wait_guest(f'TASK {"ELF" if pid==1018 else "AP"} PREEMPT: {pid}')
+            keyseq((*'nvread','ret'));wait_guest('ZEROOS_P3_ASYNC_WORKERS_START')
             for i in range(20):
                 call('input-send-event', {'events':[{'type':'rel','data':{'axis':'x','value':1 if i%2==0 else -1}}]})
                 time.sleep(.06)
+            wait_guest('ZEROOS_P3_ASYNC_WORKERS_END')
             time.sleep(.8)
             data=log.read_text(encoding='ascii',errors='replace').splitlines()
             reaps=data.count('TASK REAPED: 2')

@@ -130,12 +130,15 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 if ([int]$row.Groups[1].Value -eq $bsp) {Wait-Guest "TASK ELF PREEMPT: $id"}
                 else {$apPids+= $id; Wait-Guest "TASK AP PREEMPT: $id"}
             }
+            Send-Keys @('n','v','r','e','a','d','ret')
+            Wait-Guest 'ZEROOS_P3_ASYNC_WORKERS_START'
             # Exercise IRQ input while all ordinary workers are runnable.
             foreach ($i in 0..19) {
                 $dx=if ($i%2 -eq 0) {1} else {-1}
                 Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}} | Out-Null
                 Start-Sleep -Milliseconds 60
             }
+            Wait-Guest 'ZEROOS_P3_ASYNC_WORKERS_END'
             Start-Sleep -Milliseconds 800
             $data=Get-Content -LiteralPath $Log -Raw
             $reapCount=[regex]::Matches($data,("(?m)^TASK REAPED: $count\r?$")).Count

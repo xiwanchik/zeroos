@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -16,6 +16,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"mem") { Command::Memory }
     else if line.eq_ignore_ascii_case(b"idle") { Command::Idle }
     else if line.eq_ignore_ascii_case(b"perf") { Command::Perf }
+    else if line.eq_ignore_ascii_case(b"nvread") { Command::NvRead }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -291,6 +292,13 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             match tasks.service_ap_runtime() {Ok(worked)=>worked,Err(())=>{serial::line("AP_RUNTIME_SELF_TEST_FAILED");crate::halt();}}
         } else {false};
         let scheduled=scheduled || ap_scheduled;
+        if storage.async_active() {
+            match storage.poll_async() {
+                Ok(true)=>tasks.report_io_workers("END"),
+                Ok(false)=>{},
+                Err(())=>{serial::line("NVME_ASYNC_SELF_TEST_FAILED");crate::halt();},
+            }
+        }
         let mut incoming=None;
         let raw_input=events.pump(ps2,mouse_ready);
         match events.next() {
@@ -504,6 +512,11 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
+                    Command::NvRead => {
+                        if storage.async_active() {console.line("NVMe busy.");}
+                        else if storage.start_async().is_ok() {tasks.report_io_workers("START");}
+                        else {console.line("NVMe async read unavailable.");}
+                    }
                     Command::Perf => {
                         let elapsed=unsafe {crate::timer::tsc()}.wrapping_sub(idle_epoch);
                         let rate=unsafe {crate::timer::calibrated_tsc_rate()};
@@ -699,7 +712,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else{console.line("GPU benchmark rejected or failed");}
                     }
                     Command::GpuStop => { if gpu.stop() {console.line("GPU stopped");} else {console.line("GPU stop rejected or failed");} }
-                    Command::Halt => { console.line("CPU halted. Close the VM."); crate::halt(); }
+                    Command::Halt => { if storage.async_active() {console.line("NVMe busy.");} else {console.line("CPU halted. Close the VM."); crate::halt();} }
                     Command::Unknown => console.line("Unknown command. Type HELP."),
                 }
                 console.write(PROMPT);
