@@ -69,6 +69,13 @@ assert 'extended_timed_probe: bool' in user and 'ResumeContext::timed(a.entry,a.
 assert 'read_volatile(addr_of!(CONTEXT_YIELDED))!=2' in user
 assert 'counts[0]<4 || counts[1]<4' in user
 assert 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in s and 'ZEROOS_P2_USER_XSTATE_TIMER_OK' in linux
+# Extended migration retains original legacy pass and exact ownership ACK.
+migration=(r/'src/tasktable_migration.rs').read_text()
+ap=(r/'src/ap_ring3.rs').read_text()
+assert 'start_migration_kind(frames,false)' in migration and 'start_migration_kind(frames,true)' in migration
+assert 'ack.extended!=(pid==EXTENDED_PID)' in migration
+assert 'xrstor64 [r8]' in ap and 'with_ap_extended(index' in ap
+assert 'ZEROOS_P2_XSTATE_MIGRATION_OK' in s and 'ZEROOS_P2_XSTATE_MIGRATION_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

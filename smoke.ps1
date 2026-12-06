@@ -69,6 +69,22 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ($count -lt 4 -or $count -gt 8) { return $false }
         }
     } elseif ($userXs -ne 0 -or $userTimerXs -ne 0 -or $timerRows.Count -ne 0) { return $false }
+    $migrationXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION_OK\r?$').Count
+    $migrationRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=([0-9]+) PID=46 GEN=([0-9]+) ROOT=([0-9]+) VALUE=([0-9]+)\r?$'))
+    if ($ExpectedXstateMode -ceq '2' -and $Cpus -gt 1) {
+        if ($migrationXs -ne 1 -or $migrationRows.Count -ne 6) { return $false }
+        $events = @($migrationRows | ForEach-Object {$_.Groups[1].Value})
+        $values = @($migrationRows | ForEach-Object {$_.Groups[5].Value})
+        if (($events -join ',') -cne 'BSP_YIELD,BSP_ACK,AP_POST,AP_EXIT,AP_ACK,RECLAIM' -or ($values -join ',') -cne '46,0,0,46,0,6') {return $false}
+        $bsp = $migrationRows[0].Groups[2].Value; $ap = $migrationRows[2].Groups[2].Value
+        $gen = [uint64]$migrationRows[0].Groups[3].Value; $root = $migrationRows[0].Groups[4].Value
+        if ($bsp -ceq $ap -or $gen -eq 0 -or $root -ceq '0') {return $false}
+        for ($i=0; $i -lt 6; $i++) {
+            $expectedCpu = if ($i -lt 2) {$bsp} else {$ap}
+            $expectedGen = if ($i -lt 2) {$gen} else {$gen+1}
+            if ($migrationRows[$i].Groups[2].Value -cne $expectedCpu -or [uint64]$migrationRows[$i].Groups[3].Value -ne $expectedGen -or $migrationRows[$i].Groups[4].Value -cne $root) {return $false}
+        }
+    } elseif ($migrationXs -ne 0 -or $migrationRows.Count -ne 0) {return $false}
     $expected = @{1='326839680,1247256920';2='1574096600,8166883406';4='9740980006,65210724254'}
     $rounds = @([regex]::Matches($Data,'(?m)^SMP RUNTIME ROUND CPUS: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })
     $sums = @([regex]::Matches($Data,'(?m)^SMP RUNTIME CHECKSUM: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })

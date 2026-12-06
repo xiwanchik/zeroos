@@ -107,3 +107,8 @@ pub(crate) unsafe fn user_probe_mode()->Option<usize> {
 pub(crate) unsafe fn with_user_extended(work:impl FnOnce()->bool)->bool {
     xstate_probe::with_extended(0,work)
 }
+
+// Owner AP only, IF=0; prove local layout before restoring a transferred image.
+pub(crate) unsafe fn with_ap_extended(index:usize, work:impl FnOnce()->bool)->bool {
+    index!=0 && xstate_probe::run(index,0)==Some(2) && xstate_probe::with_extended(index,work)
+}

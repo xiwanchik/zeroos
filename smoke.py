@@ -77,6 +77,15 @@ with tempfile.TemporaryDirectory() as tmp:
         timer_rows=re.findall(r'(?m)^ZEROOS_P2_USER_XSTATE_TIMER PID=(\d+) SLICES=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_USER_XSTATE_TIMER_OK')!=1 or [p for p,n in timer_rows]!=['83','101'] or any(not 4<=int(n)<=8 for p,n in timer_rows):
             raise RuntimeError('missing bounded BSP user XSAVE timer preemption evidence')
+        migration_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=(\d+) PID=46 GEN=(\d+) ROOT=(\d+) VALUE=(\d+)\r?$',result)
+        if result.splitlines().count('ZEROOS_P2_XSTATE_MIGRATION_OK')!=1 or len(migration_rows)!=6:
+            raise RuntimeError('missing extended migration evidence')
+        if [x[0] for x in migration_rows]!=['BSP_YIELD','BSP_ACK','AP_POST','AP_EXIT','AP_ACK','RECLAIM'] or [x[4] for x in migration_rows]!=['46','0','0','46','0','6']:
+            raise RuntimeError('invalid extended migration sequence')
+        bsp,ap=migration_rows[0][1],migration_rows[2][1]
+        gen,root=int(migration_rows[0][2]),migration_rows[0][3]
+        if bsp==ap or gen==0 or root=='0' or any(x[1]!=(bsp if i<2 else ap) or int(x[2])!=gen+(i>=2) or x[3]!=root for i,x in enumerate(migration_rows)):
+            raise RuntimeError('invalid extended migration ownership')
         if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
             raise RuntimeError('invalid per-CPU runtime context evidence')
         if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:

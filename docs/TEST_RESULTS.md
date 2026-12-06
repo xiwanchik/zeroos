@@ -1,3 +1,9 @@
+# P2-RUNTIME-4f — bounded BSP-to-AP extended migration candidate
+
+4e manually accepted (7a984b5): ZeroOS-logs-20261206-143007.zip, FULL 6/6, 24 productive timer slices, Rust 16.51 s, smoke 270.04 s. Candidate retains legacy migration and adds immutable XSAVE transfer through same lease/ACK path. Host checks exact PID 46 sequence and kernel restore before reclaim. Payload assembled with Clang, no relocations; new Rust/QEMU results pending. P2 open.
+
+---
+
 # P2-RUNTIME-4e — scoped BSP timer-driven extended context candidate
 
 4d manually accepted (be75fdf): ZeroOS-logs-20261206-131504.zip, FULL 6/6, three scoped user XSAVE markers, 14 real switch rows, Rust 13.74 s, smoke 262.00 s, six unchanged NVMe hashes. Candidate uses real one-shot LAPIC IRQ to preempt two independent CPU-bound Ring-3 contexts with distinct PID/complement tags, verifies per-slice progress and saved YMM15, and reclaims both only after the scoped ABI is restored. Host requires >=4 productive IRQ slices per task and exact marker presence in diagnostics only. Payload assembled separately; new Rust/QEMU results pending. No general user AVX or AP migration.

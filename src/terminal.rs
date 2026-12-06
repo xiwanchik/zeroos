@@ -198,6 +198,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut ap_pair_wait=None;
     let mut ap_migration=None;
     let mut ap_migration_wait=None;
+    let mut ap_migration_extended=false;
     let mut ap_tlb=None;
     let mut ap_tlb_wait=None;
     serial::line("TERMINAL_READY");
@@ -238,7 +239,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             if (unsafe { crate::timer::tsc() }).wrapping_sub(since)>=(unsafe { crate::timer::calibrated_tsc_rate() }).saturating_mul(2) {
                 serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt();
             }
-            match tasks.start_migration(frames) {
+            match if ap_migration_extended {tasks.start_extended_migration(frames)} else {tasks.start_migration(frames)} {
                 Ok(Some(probe))=>{ ap_migration=Some(probe); ap_migration_wait=None; },
                 Ok(None)=>{ idle.wait(); continue; },
                 Err(())=>{ serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt(); },
@@ -246,7 +247,17 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         }
         if let Some(probe)=ap_migration.as_ref() {
             match tasks.poll_migration(frames,probe) {
-                Ok(true)=>{ ap_migration=None; ap_tlb_wait=Some(unsafe { crate::timer::tsc() }); },
+                Ok(true)=>{
+                    ap_migration=None;
+                    if ap_migration_extended {ap_tlb_wait=Some(unsafe {crate::timer::tsc()});}
+                    else {
+                        match unsafe {crate::runtime_context::user_probe_mode()} {
+                            Some(2)=>{ap_migration_extended=true; ap_migration_wait=Some(unsafe {crate::timer::tsc()});},
+                            Some(1)=>{ap_tlb_wait=Some(unsafe {crate::timer::tsc()});},
+                            _=>{serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt();},
+                        }
+                    }
+                },
                 Ok(false)=>{ idle.wait(); continue; },
                 Err(())=>{ serial::line("TASKTABLE_MIGRATION_FAILED"); crate::halt(); },
             }

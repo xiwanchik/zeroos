@@ -1644,7 +1644,7 @@ impl TaskTable {
         t.process.state=ProcessState::Running;
         self.next_execution=next;
         let job=crate::ap_ring3::ElfJob { key:crate::ap_ring3::ElfKey { apic, pid, generation, root:lease.root },
-            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false, resume:None };
+            entry:t.process.entry, stack:t.process.space.stack_top, code_phys:t.process.space.code_phys, stack_phys:t.process.space.stack_phys, pair:false, resume:None, extended:None };
         serial::line("");
         serial::line("TASKTABLE_B_BEGIN");
         if !crate::smp::post_elf(job) {

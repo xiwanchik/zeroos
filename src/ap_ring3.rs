@@ -124,7 +124,10 @@ unsafe extern "efiapi" fn exit() {
         "mov rax, [rsp + 8]", "mov [r11 + 24], rax", "mov rax, [rsp + 24]", "mov [r11 + 32], rax",
         "mov rax, [rsp + 32]", "mov [r11 + 40], rax", "mov [r11 + 48], rsp", "mov rax, [rsp + 16]", "mov [r11 + 56], rax",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
-        "mov rsp, [r11]", "fxrstor64 [rsp]", "add rsp, 512",
+        "mov rsp, [r11]", "mov rax, cr4", "test eax, 0x40000", "jz 6f",
+        "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]", "6:",
+        "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "cli", "8:", "hlt", "jmp 8b",
         base = sym crate::timer::MMIO_BASE, records = sym EXITS,
@@ -162,6 +165,28 @@ unsafe extern "efiapi" fn resume(_record:*mut Exit, _saved:u64) {
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
     );
 }
+// Extended migration has its own entry; never call this with IF=1.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn resume_extended(_record:*mut Exit,_saved:u64,_xs:*const ExtendedMigration) {
+    naked_asm!(
+        "pushfq", "push rbx", "push rbp", "push rdi", "push rsi",
+        "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 512", "fxsave64 [rsp]", "mov [rcx], rsp",
+        "mov rsi, rdx", "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
+        "vzeroall", "mov eax, 7", "xrstor64 [r8]",
+        "lea rsp, [rsi + 512]",
+        "mov ax, 0x2b", "mov ds, ax", "mov es, ax",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
+    );
+}
+#[derive(Clone, Copy)]
+#[repr(C,align(64))]
+pub(crate) struct ExtendedMigration(pub [u8;832]);
+const _:()=assert!(core::mem::size_of::<ExtendedMigration>()==832);
+
 // A saved IRQ frame must not remain on the shared per-CPU RSP0 stack:
 // entering a different user job would overwrite it. These two aligned buffers
 // live on the owning AP's supervisor dispatcher stack, not in user memory.
@@ -187,6 +212,15 @@ impl MigrationFrame {
     }
     fn valid_migration(&self, job: &ElfJob) -> bool {
         let f=&self.0.0[64..];
+        if let Some(xs)=job.extended.as_ref() {
+            return job.key.pid==crate::user::migration::EXTENDED_PID
+                && f[11]==job.key.pid && f[12]==!job.key.pid && f[14]==0
+                && f[15]==job.entry+crate::user::migration::EXTENDED_YIELD
+                && f[16]==0x33 && f[17]&0x3202==2 && f[18]==job.stack && f[19]==0x2b
+                && xs.0[512]&6==6 && xs.0[513..576].iter().all(|&b|b==0)
+                && xs.0[400..408]==job.key.pid.to_le_bytes() && xs.0[408..416]==[0;8]
+                && xs.0[816..824]==(!job.key.pid).to_le_bytes() && xs.0[824..832]==[0;8];
+        }
         f[..14].iter().enumerate().all(|(i,&v)| v==job.key.pid+i as u64+1)
             && f[14]==0 && f[15]==job.entry+crate::user::migration::YIELD_RETURN
             && f[16]==0x33 && f[17]&0x3243==0x43
@@ -312,12 +346,13 @@ pub(crate) struct ElfKey { pub apic: u8, pub pid: u64, pub generation: u64, pub 
 pub(crate) struct ElfJob {
     pub key: ElfKey, pub entry: u64, pub stack: u64, pub code_phys: u64, pub stack_phys: u64, pub pair: bool,
     pub resume: Option<MigrationFrame>,
+    pub extended: Option<ExtendedMigration>,
 }
 #[derive(Clone, Copy)]
 struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
 impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0, since:0, rate:0 } } }
 #[derive(Clone, Copy)]
-pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool }
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
 const ELF_RUNNING: usize = 2;
@@ -419,7 +454,8 @@ unsafe extern "efiapi" fn elf_gate() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "jne 1f", "mov rax, rdx", "jmp {exit_gate}",
-        "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        // Extended migration may only exit on AP.
+        "1:", "push rax", "mov rax, cr4", "test eax, 0x40000", "jnz 9f", "pop rax", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
         "sub rsp, 512", "fxsave64 [rsp]", "cld", "sub rsp, 32", "mov rcx, rax", "call {syscall}",
         "mov [rsp + 656], rax", "add rsp, 32", "fxrstor64 [rsp]", "add rsp, 512",
@@ -440,12 +476,14 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let old=paging::current_cr3();
         let raw=if job.pair { crate::user::pair::AP_ELF } else { crate::elf::HELLO };
         let migration=job.resume.is_some();
+        let extended=job.extended.is_some();
+        if extended && !migration {return None;}
         if actual_id!=id || actual_id!=job.key.apic || old==job.key.root || index==0
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
             || (!migration && job.entry!=crate::elf::parse(raw)?.entry)
             || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0 { return None; }
         if let Some(saved)=job.resume.as_ref() {
-            if job.pair || job.key.pid!=crate::user::migration::PID || job.entry!=crate::elf::BASE
+            if job.pair || job.key.pid!=(if extended {crate::user::migration::EXTENDED_PID} else {crate::user::migration::PID}) || job.entry!=crate::elf::BASE
                 || !saved.valid_migration(&job) { return None; }
         }
         let mut output=ElfOutput::new();
@@ -460,7 +498,12 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         cpu::set_ap_user_gate(index-1,Some(elf_gate));
         paging::switch_test_root(job.key.root);
         if let Some(saved)=job.resume.as_ref() {
-            resume(record,saved.0.0.as_ptr() as u64);
+            if let Some(xs)=job.extended.as_ref() {
+                if !crate::runtime_context::with_ap_extended(index,|| {
+                    resume_extended(record,saved.0.0.as_ptr() as u64,xs);
+                    true
+                }) { return None; }
+            } else { resume(record,saved.0.0.as_ptr() as u64); }
         } else {
             enter(job.entry,job.stack,record,0,2);
         }
@@ -480,7 +523,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let (progress,bytes)=if migration {
             // The existing resume payload exits with PID only after checking
             // saved GPRs, flags, both SSE registers, x87 and its private stack.
-            if rip!=job.entry+crate::user::migration::EXIT_RETURN
+            if rip!=job.entry+(if extended {crate::user::migration::EXTENDED_EXIT} else {crate::user::migration::EXIT_RETURN})
                 || output.write_calls!=0 || output.len!=0 { return None; }
             (progress,[0;19])
         } else if job.pair {
@@ -492,7 +535,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
                 || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
             (progress,output.bytes[..output.len].try_into().ok()?)
         };
-        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration })
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended })
     })();
     let ok=ack.is_some();
     addr_of_mut!(ELF_ACK).write(ack);
