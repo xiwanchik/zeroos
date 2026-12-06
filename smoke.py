@@ -82,6 +82,8 @@ with tempfile.TemporaryDirectory() as tmp:
         table_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_TASKTABLE PID=(\d+) MODE=([12]) SLICES=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_XSTATE_TASKTABLE_OK')!=1 or [(p,m) for p,m,n in table_rows]!=[('181','2'),('182','1'),('183','2')] or any(not 4<=int(n)<=8 for p,m,n in table_rows):
             raise RuntimeError('missing mixed TaskTable XSAVE/FXSAVE qualification')
+        if result.splitlines().count('ZEROOS_P2_XSTATE_RUNTIME_ELF_OK')!=1:
+            raise RuntimeError('missing runtime ELF XSAVE exit/fault qualification')
         migration_rows=re.findall(r'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=(\d+) PID=46 GEN=(\d+) ROOT=(\d+) VALUE=(\d+)\r?$',result)
         if result.splitlines().count('ZEROOS_P2_XSTATE_MIGRATION_OK')!=1 or len(migration_rows)!=6:
             raise RuntimeError('missing extended migration evidence')

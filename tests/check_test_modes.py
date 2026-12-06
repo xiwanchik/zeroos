@@ -98,6 +98,12 @@ assert 'with_user_extended(|| t.process.execute_inner(Some(c)))' in user
 assert 'context.use_xsave=extended' in migration
 assert 'with_user_extended' not in migration
 assert 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in s and 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in linux
+# Disk/terminal ELF admission uses qualified CPU policy; legacy fixtures stay explicit.
+assert 'self.spawn_elf_mode(frames,raw,false)' in user
+assert 'self.spawn_elf_mode(frames,raw,use_xsave)' in user
+assert 'tasks.spawn_runtime_elf(frames, &read_buffer[..n])' in (r/'src/terminal.rs').read_text()
+assert 'f[0]!=6 || f[2]!=t.process.entry+RUNTIME_XSTATE_EXIT_GATE' in user
+assert 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in s and 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

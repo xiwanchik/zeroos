@@ -731,7 +731,22 @@ impl TaskTable {
     }
     // Native static ELF, bounded existing one/three-segment ABI. No host files.
     // Only the BSP owns the scheduler; no graphics capability granted.
+    // Existing legacy-only fixtures retain their explicit mode.
     pub fn spawn_elf(&mut self, frames: &mut crate::allocator::Frames, raw: &[u8]) -> Option<u64> {
+        self.spawn_elf_mode(frames,raw,false)
+    }
+    // Runtime ELF admission chooses the qualified local ABI, not a filename
+    // or an instruction scan. No unsupported XCR0 bits are enabled.
+    pub fn spawn_runtime_elf(&mut self, frames: &mut crate::allocator::Frames, raw: &[u8]) -> Option<u64> {
+        self.guard();
+        let use_xsave=match unsafe {crate::runtime_context::user_probe_mode()} {
+            Some(1)=>false,
+            Some(2)=>true,
+            _=>return None,
+        };
+        self.spawn_elf_mode(frames,raw,use_xsave)
+    }
+    fn spawn_elf_mode(&mut self, frames: &mut crate::allocator::Frames, raw: &[u8], use_xsave:bool) -> Option<u64> {
         self.guard();
         let index = self.slots.iter().position(Option::is_none)?;
         let pid = self.next_pid;
@@ -751,7 +766,8 @@ impl TaskTable {
             return None;
         }
         unsafe { cpu::reset_task_entry_stack(index); }
-        let context = ResumeContext::timed(entry, process.space.stack_top);
+        let mut context = ResumeContext::timed(entry, process.space.stack_top);
+        context.use_xsave=use_xsave;
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
             progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, exit_status: None, owner: None, affinity_apic: self.controller_apic });
         self.next_pid = next;
@@ -1224,6 +1240,81 @@ unsafe fn extended_tasktable_self_test(frames:&mut crate::allocator::Frames)->bo
         serial::write(" SLICES="); serial::number(n as u64); serial::line("");
     }
     serial::line("ZEROOS_P2_XSTATE_TASKTABLE_OK");
+    runtime_elf_xstate_self_test(frames)
+}
+
+// Actual ELF admission path used by the terminal. The test image derives its
+// PID from the syscall, not a host-seeded private register or stack word.
+const RUNTIME_XSTATE_ELF_CODE:&[u8]=&[0xb8,0x27,0x00,0x00,0x00,0xcd,0x80,0x48,0x89,0xc3,0x48,0x89,0xda,0x48,0xf7,0xd2,0xc4,0x61,0xf9,0x6e,0xfb,0xc4,0xe1,0xf9,0x6e,0xc2,0xc4,0x63,0x05,0x18,0xf8,0x01,0xb8,0x27,0x00,0x00,0x00,0xcd,0x80,0x48,0x39,0xd8,0x75,0x30,0xb8,0x18,0x00,0x00,0x00,0xcd,0x80,0xc4,0x61,0xf9,0x7e,0xf8,0x48,0x39,0xd8,0x75,0x1f,0xc4,0x63,0x7d,0x19,0xf8,0x01,0xc4,0xe1,0xf9,0x7e,0xc0,0x48,0x39,0xd0,0x75,0x0f,0x48,0x89,0x5c,0x24,0xf0,0x48,0x89,0xda,0xb8,0x3c,0x00,0x00,0x00,0xcd,0x80,0x0f,0x0b];
+const RUNTIME_XSTATE_YIELD:u64=51;
+const RUNTIME_XSTATE_EXIT_GATE:u64=90;
+const RUNTIME_XSTATE_EXIT:u64=92;
+unsafe fn runtime_elf_xstate_self_test(frames:&mut crate::allocator::Frames)->bool {
+    let before=frames.remaining();
+    let Some(allocated)=frames.audit_allocated() else {return false;};
+    let mut table=TaskTable::new();
+    table.next_pid=191;
+    if table.spawn_runtime_elf(frames,b"not ELF").is_some() || frames.remaining()!=before {return false;}
+    let template=crate::elf::HELLO;
+    if crate::elf::parse(template).is_none() || template.len()<4096 {return false;}
+    let mut raw=[0u8;4096+RUNTIME_XSTATE_ELF_CODE.len()];
+    raw[..4096].copy_from_slice(&template[..4096]);
+    raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+    raw[40..48].fill(0); raw[58..64].fill(0);
+    let len=(RUNTIME_XSTATE_ELF_CODE.len() as u64).to_le_bytes();
+    raw[96..104].copy_from_slice(&len); raw[104..112].copy_from_slice(&len);
+    raw[4096..].copy_from_slice(RUNTIME_XSTATE_ELF_CODE);
+    if table.spawn_runtime_elf(frames,&raw)!=Some(191) {return false;}
+    // Only the final exit instruction changes. A fault before this site or
+    // before the validated progress store is NOT the expected fault.
+    let at=4096+RUNTIME_XSTATE_EXIT_GATE as usize;
+    raw[at..at+2].copy_from_slice(&[0x0f,0x0b]);
+    if table.spawn_runtime_elf(frames,&raw)!=Some(192) || frames.remaining()!=before-12 {return false;}
+    let a=table.slots[0].as_ref().unwrap();
+    let b=table.slots[1].as_ref().unwrap();
+    if a.process.space.root==b.process.space.root
+        || a.process.space.pages.iter().any(|p|b.process.space.pages.contains(p)) {return false;}
+    let mut yielded=[false;2];
+    let mut done=[false;2];
+    for _ in 0..32 {
+        if done.iter().all(|&v|v) {break;}
+        let Some((pid,state))=table.dispatch() else {return false;};
+        if !(191..=192).contains(&pid) {return false;}
+        let i=(pid-191) as usize;
+        let t=table.slots[i].as_ref().unwrap();
+        let c=t.context.as_ref().unwrap();
+        if done[i] || !c.use_xsave || t.owner.is_some() || !cpu::user_abi_bounded()
+            || !cpu::default_entry_stack_selected() || paging::current_cr3()!=table.kernel_root
+            || read_active_context_slot(execution_apic_id())!=Some(0) {return false;}
+        let reason=read_volatile(addr_of!(CONTEXT_YIELDED));
+        match state {
+            "PREEMPTED" if reason==2 => {},
+            "PREEMPTED" if reason==1 => {
+                if yielded[i] || !c.valid(&t.process) || c.frame[15]!=t.process.entry+RUNTIME_XSTATE_YIELD
+                    || c.extended.0[512]&6!=6
+                    || c.extended.0[400..408]!=pid.to_le_bytes() || c.extended.0[408..416]!=[0;8]
+                    || c.extended.0[816..824]!=(!pid).to_le_bytes() || c.extended.0[824..832]!=[0;8] {return false;}
+                yielded[i]=true;
+            },
+            "EXITED" if i==0 => {
+                let f=read_volatile(addr_of!(RETURN_FRAME));
+                if !yielded[i] || t.exit_status!=Some(pid) || t.process.data()!=pid
+                    || f[0]!=pid || f[1]!=t.process.entry+RUNTIME_XSTATE_EXIT {return false;}
+                done[i]=true;
+            },
+            "FAULTED" if i==1 => {
+                let f=read_volatile(addr_of!(PROCESS_FAULT));
+                if !yielded[i] || t.exit_status.is_some() || t.process.data()!=pid
+                    || f[0]!=6 || f[2]!=t.process.entry+RUNTIME_XSTATE_EXIT_GATE {return false;}
+                done[i]=true;
+            },
+            _=>return false,
+        }
+    }
+    if !done.iter().all(|&v|v) || table.auto_slice() || table.reap(frames)!=2
+        || table.list().count()!=0 || frames.remaining()!=before
+        || frames.audit_allocated()!=Some(allocated) {return false;}
+    serial::line("ZEROOS_P2_XSTATE_RUNTIME_ELF_OK");
     true
 }
 

@@ -541,7 +541,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         // Bounded input; only explicitly selected local files, no graphics capability.
                         let read = if path.starts_with("/apps/") { crate::vfs::read_boot_app(path, &mut read_buffer) }
                             else { storage.read(path, &mut read_buffer) };
-                        if let Some(pid) = read.ok().and_then(|n| tasks.spawn_elf(frames, &read_buffer[..n])) {
+                        if let Some(pid) = read.ok().and_then(|n| tasks.spawn_runtime_elf(frames, &read_buffer[..n])) {
                             console.write("TASK ELF SPAWN: "); console.number(pid); console.line("");
                         } else { console.line("TASK ELF SPAWN: INVALID OR FULL"); }
                     }

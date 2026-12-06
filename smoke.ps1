@@ -84,6 +84,10 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ([int]$tableRows[$i].Groups[1].Value -ne 181+$i -or $tableRows[$i].Groups[2].Value -cne $mode -or $count -lt 4 -or $count -gt 8) {return $false}
         }
     } elseif ($tableXs -ne 0 -or $tableRows.Count -ne 0) {return $false}
+    $runtimeElfXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_RUNTIME_ELF_OK\r?$').Count
+    if ($ExpectedXstateMode -ceq '2') {
+        if ($runtimeElfXs -ne 1) {return $false}
+    } elseif ($runtimeElfXs -ne 0) {return $false}
     $migrationXs = [regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION_OK\r?$').Count
     $migrationRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=([0-9]+) PID=46 GEN=([0-9]+) ROOT=([0-9]+) VALUE=([0-9]+)\r?$'))
     $apTimerRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_AP_TIMER APIC=([0-9]+) PID=46 SLICES=([0-9]+)\r?$'))

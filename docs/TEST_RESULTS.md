@@ -1,3 +1,9 @@
+# P2-RUNTIME-4j — runtime ELF XSAVE admission and exit/fault
+
+Manual 4i accepted (613faaf): ZeroOS-logs-20261206-161131.zip, FULL 6/6, 36 productive mixed TaskTable slices, 16.54 s build, 270.91 s smoke, six unchanged NVMe hashes. Candidate connects terminal ELF admission to qualified mask-7 scope and tests actual ELF yield/resume, returning syscall, exit, expected fault and exact reclaim. Local assembly verified; new Rust/QEMU results pending.
+
+---
+
 # P2-RUNTIME-4i — task-owned XSAVE policy and mixed TaskTable dispatch
 
 Manual 4h accepted (cd8ff80): ZeroOS-logs-20261206-155034.zip, FULL 6/6, 14 ALL_YMM rows, 263.77 s smoke, six unchanged NVMe hashes. Candidate selects saved-image format within TaskTable, verifies mixed AVX/legacy round-robin and exact reclaim. Existing probes and strict migration gates retained. New Rust/QEMU qualification pending.
