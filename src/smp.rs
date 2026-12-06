@@ -667,6 +667,13 @@ impl RuntimeProbe {
                 line("SMP RUNTIME BSP POLLS: ",self.polls);
                 line("SMP RUNTIME ROUND CPUS: ",cpus as u64);
                 line("SMP RUNTIME CHECKSUM: ",checksum);
+                let mode=crate::runtime_context::xstate_mode(0);
+                if mode!=1 && mode!=2 { return false; }
+                for index in 0..cpus {
+                    if crate::runtime_context::xstate_mode(index)!=mode { return false; }
+                    serial::write("ZEROOS_P2_XSTATE CPU="); serial::number(index as u64);
+                    line(" MODE=",mode as u64);
+                }
                 line("SMP RUNTIME CONTEXT CPUS: ",cpus as u64);
                 line("SMP RUNTIME CONTEXT SWITCHES: ",6*cpus as u64);
                 if self.round==0 {

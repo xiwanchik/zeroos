@@ -66,6 +66,76 @@ with tempfile.TemporaryDirectory() as tmp:
         polls = [int(n) for n in re.findall(r'(?m)^SMP RUNTIME BSP POLLS: (\d+)\r?$', result)]
         if len(polls)!=2 or polls[0]<1 or polls[1]<3 or result.splitlines().count('SMP_RUNTIME_AP_ASYNC_OK')!=1:
             raise SystemExit('FAIL: asynchronous AP controller polling')
+        xs = re.findall(r'(?m)^ZEROOS_P2_XSTATE CPU=(\d+) MODE=([12])\r? (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
+            raise RuntimeError('invalid per-CPU runtime context evidence')
+        if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:
+            raise SystemExit('FAIL: runtime SMP mailbox accounting')
+        count = re.search(r"(?m)^LAPIC TIMER IRQ COUNT: (\d+)\r?$", result)
+        if any(len(re.findall(rf'(?m)^SMP PREEMPT WORK {task}: [1-9][0-9]*\r?$', result)) != 2 for task in 'AB'):
+            raise SystemExit('FAIL: missing per-CPU preemption work')
+        devices = re.findall(r'(?m)^PCI DEVICE ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) ID=[0-9a-f]{4}:[0-9a-f]{4} CLASS=([0-9a-f]{6}) HDR=[0-9a-f]{2} CMD=[0-9a-f]{4}\r?$', result)
+        pci_count = re.search(r'(?m)^PCI DEVICES: (\d+)\r?$', result)
+        if not pci_count or int(pci_count[1]) != len(devices) or len({d[0] for d in devices}) != len(devices) or not any(a == '00:00.0' and c.startswith('0600') for a,c in devices) or ('00:1f.2','010601') not in devices:
+            raise SystemExit('FAIL: PCI inventory mismatch')
+        ecam = re.findall(r'(?m)^PCI ECAM MATCH ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\r?$', result)
+        ecam_count = re.search(r'(?m)^PCI ECAM MATCHED DEVICES: (\d+)\r?$', result)
+        if not ecam_count or int(ecam_count[1]) != len(ecam) or sorted(ecam) != sorted(d[0] for d in devices if d[0].startswith('00:')) or not all(re.search(rf'(?m)^PCI ECAM AHCI EXT {offset}: [0-9a-f]{{8}}\r?$', result) for offset in ('100','FFC')):
+            raise SystemExit('FAIL: ECAM inventory mismatch')
+        pi = re.search(r'(?m)^AHCI PI: ([0-9a-f]{8})\r?$', result)
+        ports = [int(x) for x in re.findall(r'(?m)^AHCI PORT ([0-5]) SIG=[0-9a-f]{8} SSTS=[0-9a-f]{8}\r?$', result)]
+        bar = re.search(r'(?m)^AHCI MMIO BASE: ([0-9a-f]{16})\r?$', result)
+        pci_bar = re.search(r'(?m)^PCI BAR 00:1f\.2 INDEX=5 TYPE=MEM32 BASE=([0-9a-f]{16})\r?$', result)
+        nports = re.search(r'(?m)^AHCI PORTS IMPLEMENTED: ([1-6])\r?$', result)
+        if not pi or not 1 <= int(pi[1],16) <= 63 or ports != [i for i in range(6) if int(pi[1],16) & (1<<i)] or not bar or not pci_bar or bar[1] != pci_bar[1] or not nports or int(nports[1]) != len(ports) or not re.search(r'(?m)^AHCI VS: 0001[0-9a-f]{4}\r?$',result):
+            raise SystemExit('FAIL: MMIO register inventory mismatch')
+        sectors = re.search(r'(?m)^AHCI IDENTIFY SECTORS: ([1-9][0-9]*)\r?$', result)
+        size = re.search(r'(?m)^AHCI IDENTIFY SECTOR BYTES: ([1-9][0-9]*)\r?$', result)
+        capacity = re.search(r'(?m)^AHCI IDENTIFY CAPACITY BYTES: ([1-9][0-9]*)\r?$', result)
+        if not sectors or not size or not capacity or int(size[1]) < 512 or int(sectors[1])*int(size[1]) != int(capacity[1]) or not re.search(r'(?m)^AHCI IDENTIFY MODEL: [ -~]+\r?$', result) or not re.search(r'(?m)^AHCI IDENTIFY PRDBC: 512\r?$', result) or not re.search(r'(?m)^AHCI IDENTIFY LBA48: [01]\r?$', result):
+            raise SystemExit('FAIL: AHCI IDENTIFY data mismatch')
+        if re.findall(r'(?m)^AHCI READ LBA: [^\r\n]+', result) != ['AHCI READ LBA: 7 COUNT: 1 PRDBC: 512 FNV32: 3265553861', 'AHCI READ LBA: 23 COUNT: 2 PRDBC: 1024 FNV32: 3274928325', 'AHCI READ LBA: 7 COUNT: 1 PRDBC: 512 FNV32: 3265553861'] or not re.search(r'(?m)^AHCI READ TOTAL BYTES: 2048\r?$', result):
+            raise SystemExit('FAIL: AHCI read data mismatch')
+        if not all(re.search(rf'(?m)^BLOCK {label}: {value}\r?$', result) for label,value in [('REJECTED REQUESTS',9),('BACKEND READ COMMANDS',6),('DELIVERED BYTES',2616)]):
+            raise SystemExit('FAIL: block counts mismatch')
+        if re.findall(r'(?m)^APPS LIVE LAUNCHES: ([0-9]+)\r?$',result)!=['1','2'] or len(re.findall(r'(?m)^Hello from NVMe FAT16!\r?$',result))!=3 or len(re.findall(r'(?m)^APPS_LIVE_RECLAIM_OK\r?$',result))!=2 or 'APPS_SELF_TEST_FAILED' in result or 'FILES_SELF_TEST_FAILED' in result:
+            raise SystemExit('FAIL: application launch accounting')
+        if len(re.findall(r"(?m)^STORAGE_LIVE_STOP_OK\r?$",result))!=14 or len(re.findall(r"(?m)^STORAGE LIVE DMA COMMANDS: [1-9][0-9]*\r?$",result))!=14:
+            raise SystemExit("FAIL: runtime storage session accounting")
+        if re.findall(r'(?m)^STORAGE LIVE DMA COMMANDS: ([0-9]+)\r?$',result)[:2]!=['72','70'] or 'STORAGE_WRITE_SELF_TEST_FAILED' in result or 'FILE_SAVE_SELF_TEST_FAILED' in result or 'SETTINGS_OPERATION_FAILED' in result or 'SETTINGS_SELF_TEST_FAILED' in result:
+            raise SystemExit('FAIL: write session accounting')
+        damage = re.search(r'(?m)^COMPOSITOR DAMAGE PIXELS: ([1-9][0-9]*)\r?$', result)
+        screen = re.search(r'(?m)^COMPOSITOR SCREEN PIXELS: ([1-9][0-9]*)\r?$', result)
+        gpu_bytes = [int(x) for x in re.findall(r'(?m)^VIRTIO GPU UPDATE BYTES: ([1-9][0-9]*)\r?$', result)]
+        gpu_ticks = re.findall(r'(?m)^VIRTIO GPU UPDATE TSC: ([1-9][0-9]*)\r?$', result)
+        if len(gpu_bytes) < 5 or len(gpu_ticks) != len(gpu_bytes) or max(gpu_bytes) > 4096000 or 185600 not in gpu_bytes:
+            raise SystemExit('FAIL: GPU partial transfer metrics')
+        for mode,expected_bytes in [('FULL',32768000),('PARTIAL',1484800)]:
+            samples=[int(x) for x in re.findall(rf'(?m)^GPU BENCH {mode} TSC: ([1-9][0-9]*)\r?$',result)]
+            if len(samples)!=8 or f'GPU BENCH {mode} TOTAL TSC: {sum(samples)}\n' not in result or f'GPU BENCH {mode} BYTES: {expected_bytes}\n' not in result:
+                raise SystemExit('FAIL: GPU benchmark accounting')
+        if 'GPU BENCH SAMPLES PER MODE: 8\n' not in result or not re.search(r'(?m)^GPU BENCH TSC HZ: [1-9][0-9]*\r?$',result):
+            raise SystemExit('FAIL: GPU benchmark sample count or calibration')
+        spin_hashes=re.findall(r'(?m)^GPU3D SPIN RGB FNV32: ([0-9]+)\r?$',result)
+        spin_ticks=[int(x) for x in re.findall(r'(?m)^GPU3D SPIN FRAME TSC: ([1-9][0-9]*)\r?$',result)]
+        spin_hz=re.search(r'(?m)^GPU3D SPIN TSC HZ: ([1-9][0-9]*)\r?$',result)
+        spin_fps=re.search(r'(?m)^GPU3D SPIN FPS MILLI: ([0-9]+)\r?$',result)
+        if ','.join(spin_hashes)!='313432413,1571631936,1877846077,3541966083,3907738321,1765578720,3036058081,1077044853' or len(spin_ticks)!=8 or not spin_hz or not spin_fps or int(spin_fps[1])!=int(spin_hz[1])*8000//sum(spin_ticks) or f'GPU3D SPIN TOTAL TSC: {sum(spin_ticks)}\n' not in result or 'GPU3D SPIN FRAMES: 8\n' not in result:
+            raise SystemExit('FAIL: spin benchmark accounting')
+        if not damage or not screen or int(damage[1]) >= int(screen[1]) or 'COMPOSITOR_SELF_TEST_FAILED' in result or 'WM_SELF_TEST_FAILED' in result or 'DESKTOP_SELF_TEST_FAILED' in result or 'MOUSE_SELF_TEST_FAILED' in result or 'TERMINAL_SELF_TEST_FAILED' in result or 'DISK_APP_SELF_TEST_FAILED' in result or 'DISK_APP_READ_SELF_TEST_FAILED' in result or 'FAT16_SELF_TEST_FAILED' in result or 'NVME_SELF_TEST_FAILED' in result or 'AHCI_READ_SELF_TEST_FAILED' in result or 'AHCI_IDENTIFY_SELF_TEST_FAILED' in result or 'MMIO_SELF_TEST_FAILED' in result or 'PCI_ECAM_SELF_TEST_FAILED' in result or 'PCI_SELF_TEST_FAILED' in result or 'ELF_MULTI_SELF_TEST_FAILED' in result or 'ELF_SELF_TEST_FAILED' in result or not all(marker in result for marker in markers) or not count or not 4 <= int(count[1]) <= 7:
+            raise SystemExit('FAIL: missing boot markers')
+        print('PASS: firmware exit and kernel entry confirmed by serial log')
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired: p.kill(); p.wait()
+
+        if hashlib.sha256(backing.read_bytes()).digest()!=backing_hash:
+            raise SystemExit('FAIL: NVMe backing image was modified')
+        print('NVME_BACKING_SHA256_OK')
+, result)
+        if len(xs)!=4 or [a for a,b in xs]!=['0','1','0','1'] or len({b for a,b in xs})!=1:
+            raise RuntimeError('invalid per-CPU XSAVE capability evidence')
         if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
             raise RuntimeError('invalid per-CPU runtime context evidence')
         if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:

@@ -3,10 +3,14 @@
 use core::{arch::{asm, x86_64::__cpuid}, cell::UnsafeCell, ptr::{addr_of_mut, read_volatile, write_volatile}, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
 use crate::{cpu, paging, smp::MAX_CPUS, thread::{self, Context, Stack}};
 
+#[path = "xstate_probe.rs"]
+mod xstate_probe;
+
 struct Lane {
     owner: AtomicUsize,
     tag: AtomicU64,
     phase: AtomicUsize,
+    xstate: AtomicUsize,
     dispatcher: UnsafeCell<Context>,
     worker: UnsafeCell<Context>,
     stack: UnsafeCell<Stack>,
@@ -16,7 +20,7 @@ struct Lane {
 unsafe impl Sync for Lane {}
 impl Lane {
     const fn new() -> Self { Self { owner: AtomicUsize::new(0), tag: AtomicU64::new(0),
-        phase: AtomicUsize::new(0), dispatcher: UnsafeCell::new(Context::ZERO),
+        phase: AtomicUsize::new(0), xstate: AtomicUsize::new(0), dispatcher: UnsafeCell::new(Context::ZERO),
         worker: UnsafeCell::new(Context::ZERO), stack: UnsafeCell::new(Stack::ZERO) } }
 }
 static LANES: [Lane; MAX_CPUS] = [const { Lane::new() }; MAX_CPUS];
@@ -65,6 +69,7 @@ pub(crate) unsafe fn run(index: usize, id: u8, epoch: u64) -> bool {
     let tag = 0x51ac_0000_0000_0000u64 | ((epoch & 0xffff_ffff) << 16) | ((index as u64) << 8);
     lane.tag.store(tag,Ordering::Relaxed);
     lane.phase.store(0,Ordering::Relaxed);
+    lane.xstate.store(0,Ordering::Relaxed);
     lane.worker.get().write(Context::ZERO);
     thread::prepare(lane.worker.get(),lane.stack.get(),worker);
     for phase in 1..=3usize {
@@ -75,6 +80,13 @@ pub(crate) unsafe fn run(index: usize, id: u8, epoch: u64) -> bool {
     // Never release ownership until the last worker is suspended forever and
     // the dispatcher is back on its original stack and address space.
     if !cpu::runtime_entry_state(index) { return false; }
+    let Some(mode)=xstate_probe::run(index,epoch) else { return false; };
+    lane.xstate.store(mode,Ordering::Release);
     lane.owner.store(0,Ordering::Release);
     true
+}
+
+/// BSP reads only after exact runtime completion; zero is never accepted.
+pub(crate) fn xstate_mode(index: usize) -> usize {
+    LANES.get(index).map_or(0,|l| l.xstate.load(Ordering::Acquire))
 }

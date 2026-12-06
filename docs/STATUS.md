@@ -1,12 +1,11 @@
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 
-P2 remains OPEN. P2.4e/A1/A2/B/C/P2-RUNTIME-1/P2-RUNTIME-2 accepted. Last independently accepted source: `2a107720c938f78d50fec2893e8aeaca19b0fc83`; review https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6206853070; FAST 2/2 FULL 6/6, evidence https://github.com/xiwanchik/zeroos/pull/3#issuecomment-7447611722. Accepted migration is a bounded real ELF transfer, not a general AP scheduler.
+P2 remains OPEN. P2.4e/A1/A2/B/C/P2-RUNTIME-1/2/3 accepted. Last independently accepted source: 6bdca62e5c8bcaf526351c28c27eed67a8712306; review https://github.com/xiwanchik/zeroos/pull/3#pullrequestreview-6206986753; FAST 2/2 FULL 6/6.
 
-Active candidate P2-RUNTIME-3: bounded runtime supervisor-alias shootdown after the migration on diagnostic 2/4 vCPU. BSP and one AP access a dedicated shared-kernel VA backed by two runtime-allocated RAM frames. AP primes old value, BSP remaps and publishes generation 2, deliberately withholds the doorbell through a short ACK deadline to demonstrate stale generation 1 is insufficient and both frames remain owned, then delivers the request. AP invalidates locally and reads new value before release ACK; BSP unmaps, requests generation 3 and frees both frames only after exact unmap ACK and allocator audit. Unacknowledged frames retained on real error/timeout; terminal fails closed. Existing boot shootdown, B/C/affinity/migration, and runtime mailbox tests unchanged. No general arbitrary-root or running CPL3 shootdown claimed. New UART gate ZEROOS_P2_TLB only in diagnostic 2/4 vCPU. Fresh build, static/native/import, FAST/FULL and independent review required; no new guest PASS claimed. Extended context, IRQ input, idle/latency, 30 min mixed load and final FULL remain open.
+Manual candidate P2-RUNTIME-4a: bounded CPL0 XSAVE capability/isolation probe on every CPU in the existing runtime-context rounds. CPUID standard x87/SSE/YMM layout, 64-byte alignment, XCR0=7 readback and size 832 are checked before using two independent save areas. Distinct YMM0/YMM15 values restored and compared; original legacy/extended state and CR4 restored before continuing. UART evidence MODE=1 is legacy fallback, MODE=2 is successful AVX probe. No user/IRQ/tasktable/migration XSAVE conversion yet; P2-RUNTIME-4 remains open. Guest AVX availability, Rust build, FAST/FULL and manual evidence pending. Existing QEMU CPU profile and master roadmap unchanged.
 
-Historical sections below do not override the current reviewed state.
-
+Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
 <!-- zeroos-state-v1:end -->
 
 # ZeroOS — STATUS

@@ -784,3 +784,8 @@ No phase is accepted by Bridge. Next: independent review of the evidence; do not
 - Host evidence ZIP SHA256 `8ef95a90acc72a3bf1808ac6624741ff56c8a9ab09e17585cd35a56d87b2f8ca`; static/build/native/import PASS; FAST 2/2 and FULL 6/6. B markers in diagnostic 2/4-vCPU runs show APIC 1, BSP 0, PID/progress/exit 42, exact ACK and reclaim. NORMAL and 1-vCPU exclude B.
 - Qualified EFI SHA256 `76910415c311949ae9a1e00394d512fbeca642be53817ede8008d99de2c38f67`; native ELF SHA256 `073190e13b3d8da6f4d0b3840ed4fb59d6d0bca25338dce51a3d4b259683db30`. Only documentation differs from the qualified code tree.
 - B is a bounded one-shot HELLO execution; C overlap and fault containment and remaining P2 gates are open. No AI executor, no merge or automatic acceptance.
+
+
+### P2-RUNTIME-4a candidate — manual
+
+Base 6bdca62e5c8bcaf526351c28c27eed67a8712306. Local GNU assembler accepted the naked probe instruction sequence; no Rust compilation, QEMU, guest XSAVE or fresh FAST/FULL results claimed. MODE=1 is fallback, not proof of AVX. Required: real guest logs for 1/2/4 CPUs and both existing profiles; then continue actual user-context conversion and migration verification.

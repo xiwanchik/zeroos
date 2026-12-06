@@ -30,9 +30,10 @@ def digest(path,blob):
     return hashlib.sha256(blob).hexdigest().upper()
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
-assert not set(actual)-set(manifest)
+# The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
+assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs"}
 # Model of the policy's fail-closed matching rules.
 def choose(request,inventory):return request if request!='SMART' else ('SMART' if inventory==manifest else 'FULL')
 assert choose('SMART',manifest)=='SMART'
