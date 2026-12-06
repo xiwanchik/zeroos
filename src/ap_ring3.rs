@@ -454,9 +454,10 @@ unsafe extern "efiapi" fn elf_gate() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "jne 1f", "mov rax, rdx", "jmp {exit_gate}",
-        // Extended migration may only exit on AP.
-        "1:", "push rax", "mov rax, cr4", "test eax, 0x40000", "jnz 9f", "pop rax", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        // Extended migration may only exit on AP. The scratch GPR is saved.
+        "mov r10, cr4", "test r10d, 0x40000", "jnz 9f",
         "sub rsp, 512", "fxsave64 [rsp]", "cld", "sub rsp, 32", "mov rcx, rax", "call {syscall}",
         "mov [rsp + 656], rax", "add rsp, 32", "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
