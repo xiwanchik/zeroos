@@ -73,3 +73,5 @@ Rust recovery for source `2c44bc6cff98b1af57160a4a1ee36464874678f0`. Original FA
 Actual host default Rust installation: NOT_AVAILABLE. Actual explicit CARGO_HOME and fallback: PASS. Private profile default-layout test with copied real verified proxies and existing RUSTUP_HOME: PASS. This is supplementary functional evidence, NOT a host default-install PASS. Independent reviewer must decide if this satisfies the configuration criterion; no stage acceptance claimed.
 
 No phase is accepted by Bridge. Next: independent review of the evidence; do not advance to TaskTable without acceptance.
+
+Manual P2-RUNTIME-7c-2 static-check correction: owner uploaded the source archive f258d03 (SHA256 23e8328c905c124167caad2482d517e68dfacbeb06b52c13ed6e4ab9a3a14625, CRC valid), not a runtime report. Local AP wait payload byte check and Python syntax checks passed. check_test_modes.py had a stale literal PowerShell assertion after conversion to parameterized PID checks; corrected assertion and retained explicit QMP PID1012 check. Full static policy suite passed locally after correction. No kernel changes, no Rust/QEMU results; 7c-2 remains pending FULL.

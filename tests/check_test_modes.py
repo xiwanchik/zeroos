@@ -158,7 +158,8 @@ assert 'static ELF_STATE:[AtomicUsize;MAX_CPUS]' in ap
 assert 'RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel)' in ap and 'RUNTIME_ACTIVE.fetch_and(!bit,Ordering::AcqRel)' in ap
 assert 'ZEROOS_P2_AP_PARALLEL_OK' in user and 'ZEROOS_P2_AP_PARALLEL_OK' in s
 assert 'tasks.spawn_ap_runtime(frames' in (r/'src/terminal.rs').read_text()
-assert 'TASK AP PREEMPT: 1012' in s and 'TASK AP PREEMPT: 1012' in linux
+assert 'TASK AP PREEMPT: $pidValue' in s and 'TASK AP PREEMPT: 1012' in linux
+assert "Wait-Guest 'TASK AP PREEMPT: 1012'" in q
 # Idle-lane migration requires an exact consumed ACK and no live owner.
 assert 'worked |= self.rebalance_ap_runtime()?' in user
 assert 't.last_ap_ack=Some(f.lease)' in user and 't.ap_move=Some(old)' in user
