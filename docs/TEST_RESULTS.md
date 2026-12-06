@@ -1,3 +1,9 @@
+# P2-RUNTIME-4b-fix2 — QEMU OSXSAVE compatibility test
+
+Prior fc10d71 report ZeroOS-logs-20261206-071528.zip: Rust build 18.20 s; FULL 3/6 TCG; smoke 149.95 s; normal cases PASS; all three diagnostic cases FAIL at SMP_RUNTIME_PROBE_OK, trace abcdA. Six unchanged NVMe backing hashes. EFI SHA256 22FCC0B98BF4BE70BF00EC9C951A0B003BAB6E3B95EC02D40C8ACDA31EFAD080. QEMU issue #4750 describes erroneous CR4.OSXSAVE reserved mask when FEAT_XSAVE is zero and reports successful OSXSAVE with +xgetbv1. Dec 1 2026 proposed patch addresses pure XSAVE CPU. Hypothesis: pinned TCG has the same defect. Candidate adds only +xgetbv1 to diagnostic profiles, preserving mandatory MODE=2, all previous checks, guest source and SMART baseline. New qualification pending; no kernel phase closed.
+
+---
+
 # P2-RUNTIME-4b-fix1 — repair and instruction-stage diagnostics
 
 4b report ZeroOS-logs-20261206-065527.zip (bf64da1): FULL 3/6, all normal PASS, all AVX diagnostic FAIL at QMP guest marker SMP_RUNTIME_PROBE_OK. Diagnostic UART ends after smp command without XSTATE rows; 1 CPU reproduces. All NVMe backing hashes unchanged. Candidate moves probe workspace off the stack, restores full enabled state before restoring prior XCR0 and CR4, adds BSP-only debugcon trace (a/b/c/d, A..O, e/f; x/y/X indicate rejected state). This is a targeted repair with instrumentation, not a proven root cause. No new VM result yet; previous host validators still require MODE=2 on every diagnostic CPU in both rounds.

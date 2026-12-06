@@ -148,9 +148,11 @@ foreach ($case in $cases) {
         $argsLine = "-machine q35 -accel tcg -m $($case.Ram)M -smp $($case.Cpu) -drive $($flash.Code) -drive $($flash.Vars) -drive $($flash.Esp) -drive $($flash.Fixture) -device ide-hd,drive=zero_fixture,bus=ide.1 -drive $($flash.Nvme) -device nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0 -vga std -device virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu -net none -serial file:$log -monitor none -qmp tcp:127.0.0.1:${qmpPort},server=on,wait=off -display none -no-reboot -no-shutdown"
         # Keep the normal/optional WHPX CPU profile unchanged. Diagnostic TCG
         # must actually expose XSAVE+AVX; no silent fallback to MODE=1.
+        # XGETBV1 is an emulator compatibility flag: QEMU issue #4750.
+        # The guest still uses standard XSAVE/XRSTOR and XGETBV with ECX=0.
         $expectedXstateMode = if ($case.Whpx) { '' } elseif ($case.Normal) { '1' } else { '2' }
         if ($case.Normal) { $argsLine = $argsLine.Replace('-display none','-display sdl,gl=off') }
-        else { $argsLine += ' -cpu qemu64,+xsave,+avx,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic'; $argsLine += " -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9" }
+        else { $argsLine += ' -cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic'; $argsLine += " -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9" }
         Write-Host "XSAVE qualification expected MODE=$expectedXstateMode"
         if ($case.Whpx) { $argsLine = $argsLine.Replace('-accel tcg','-accel whpx') }
         Write-Host "QEMU arguments: $argsLine"

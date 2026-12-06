@@ -35,12 +35,12 @@ assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf
 assert not set(manifest)-set(actual)
 assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
-assert "-cpu qemu64,+xsave,+avx,enforce=on -fw_cfg" in s
+assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
 assert "$expectedXstateMode = if ($case.Whpx) { '' } elseif ($case.Normal) { '1' } else { '2' }" in s
 assert s.count("Test-RuntimeSmp $data $case.Cpu $expectedXstateMode)")==3
 linux=(r/'smoke.py').read_text()
-assert "'-cpu', 'qemu64,+xsave,+avx,enforce=on'" in linux and "any(b!='2' for a,b in xs)" in linux
+assert "'-cpu', 'qemu64,+xsave,+avx,+xgetbv1,enforce=on'" in linux and "any(b!='2' for a,b in xs)" in linux
 # CPU-owned probe buffers and diagnostic trace are not PASS evidence.
 xs_source=(r/'src/xstate_probe.rs').read_text()
 assert 'static WORK:' in xs_source and 'write_bytes(ptr,0,1)' in xs_source
