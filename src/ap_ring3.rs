@@ -396,7 +396,7 @@ pub(crate) struct RuntimeAck {
     pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault
     pub frame:Option<MigrationFrame>,
     pub extended:Option<ExtendedMigration>,
-    pub bytes:[u8;128], pub len:usize,
+    pub bytes:[u8;128], pub len:usize, pub overlap:bool,
 }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
@@ -404,54 +404,55 @@ const ELF_RUNNING: usize = 2;
 const ELF_DONE: usize = 3;
 const ELF_FAILED: usize = 4;
 const ELF_CONSUMED: usize = 5;
-static ELF_STATE: AtomicUsize = AtomicUsize::new(ELF_IDLE);
-static ELF_TARGET: AtomicUsize = AtomicUsize::new(256);
-// Single BSP publication before READY, exactly one AP reader/writer until DONE.
-// BSP reads ACK only after DONE (Acquire). Reuse requires consumption of the
-// exact previous ACK and a strictly newer lease generation; the SMP caller
-// additionally checks that the owner AP has returned to idle before publication.
-static mut ELF_JOB: Option<ElfJob> = None;
-static mut ELF_OUTPUT: ElfOutput = ElfOutput::new();
-static mut ELF_ACK: Option<ElfAck> = None;
+// Each logical AP has its own immutable publication, private syscall output
+// and exact completion. Index 0 is unused. BSP alone publishes/consumes.
+static ELF_STATE:[AtomicUsize;MAX_CPUS]=[const {AtomicUsize::new(ELF_IDLE)};MAX_CPUS];
+static mut ELF_JOB:[Option<ElfJob>;MAX_CPUS]=[None;MAX_CPUS];
+static mut ELF_OUTPUT:[ElfOutput;MAX_CPUS]=[ElfOutput::new();MAX_CPUS];
+static mut ELF_ACK:[Option<ElfAck>;MAX_CPUS]=[None;MAX_CPUS];
+static RUNTIME_ACTIVE:AtomicUsize=AtomicUsize::new(0);
 
-pub(crate) fn elf_busy() -> bool {
-    !matches!(ELF_STATE.load(Ordering::Acquire), ELF_IDLE | ELF_CONSUMED)
+pub(crate) fn elf_lane_busy(index:usize)->bool {
+    index==0 || index>=MAX_CPUS || !matches!(ELF_STATE[index].load(Ordering::Acquire),ELF_IDLE|ELF_CONSUMED)
 }
-pub(crate) fn elf_pending(id: u8) -> bool {
-    ELF_STATE.load(Ordering::Acquire)==ELF_READY && ELF_TARGET.load(Ordering::Relaxed)==id as usize
+pub(crate) fn elf_busy()->bool {
+    (1..MAX_CPUS).any(elf_lane_busy)
 }
-// Caller is the sole BSP controller and has already claimed the real Task.
-pub(crate) unsafe fn publish_elf_job(job: ElfJob) -> bool {
-    let state=ELF_STATE.load(Ordering::Acquire);
-    if !matches!(state, ELF_IDLE | ELF_CONSUMED) || job.key.generation==0 || job.key.pid==0
+pub(crate) fn elf_pending(id:u8)->bool {
+    crate::smp::runtime_ap_index(id).is_some_and(|i|ELF_STATE[i].load(Ordering::Acquire)==ELF_READY)
+}
+pub(crate) unsafe fn publish_elf_job(job:ElfJob)->bool {
+    let Some(index)=crate::smp::runtime_ap_index(job.key.apic) else {return false;};
+    let state=ELF_STATE[index].load(Ordering::Acquire);
+    if !matches!(state,ELF_IDLE|ELF_CONSUMED) || job.key.generation==0 || job.key.pid==0
         || job.key.root==0 || job.key.root==paging::current_cr3()
-        || job.key.apic==(__cpuid(1).ebx>>24) as u8 { return false; }
+        || job.key.apic==(__cpuid(1).ebx>>24) as u8 {return false;}
+    let slot=addr_of_mut!(ELF_JOB).cast::<Option<ElfJob>>().add(index);
     if state==ELF_CONSUMED {
-        let Some(previous)=core::ptr::addr_of!(ELF_JOB).read() else { return false; };
-        if job.key.generation<=previous.key.generation { return false; }
+        let Some(previous)=slot.read() else {return false;};
+        if job.key.generation<=previous.key.generation {return false;}
     }
-    // The old AP completed before DONE and BSP consumed its exact ACK.
-    // No old reader remains; reset the completion before publishing READY.
-    addr_of_mut!(ELF_ACK).write(None);
-    addr_of_mut!(ELF_JOB).write(Some(job));
-    ELF_TARGET.store(job.key.apic as usize,Ordering::Relaxed);
-    ELF_STATE.store(ELF_READY,Ordering::Release);
+    addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(None);
+    slot.write(Some(job));
+    ELF_STATE[index].store(ELF_READY,Ordering::Release);
     true
 }
-// Return None while in flight; never manufacture an acknowledgement on failure.
-pub(crate) fn elf_ack() -> Result<Option<ElfAck>,()> {
-    match ELF_STATE.load(Ordering::Acquire) {
-        ELF_READY | ELF_RUNNING => Ok(None),
-        ELF_DONE => unsafe { Ok(core::ptr::addr_of!(ELF_ACK).read()) },
-        _ => Err(()),
+pub(crate) fn elf_ack_for(index:usize)->Result<Option<ElfAck>,()> {
+    if index==0 || index>=MAX_CPUS {return Err(());}
+    match ELF_STATE[index].load(Ordering::Acquire) {
+        ELF_READY|ELF_RUNNING=>Ok(None),
+        ELF_DONE=>unsafe {Ok(core::ptr::addr_of!(ELF_ACK).cast::<Option<ElfAck>>().add(index).read())},
+        _=>Err(()),
     }
 }
-// BSP consumes only the exact completion, after matching Task.owner.
-pub(crate) fn consume_elf_ack(key: ElfKey) -> bool {
-    if ELF_STATE.load(Ordering::Acquire)!=ELF_DONE { return false; }
-    let Some(ack)=(unsafe { core::ptr::addr_of!(ELF_ACK).read() }) else { return false; };
-    if ack.key!=key { return false; }
-    ELF_STATE.store(ELF_CONSUMED,Ordering::Release);
+// Existing boot diagnostics deliberately remain on lane 1.
+pub(crate) fn elf_ack()->Result<Option<ElfAck>,()> {elf_ack_for(1)}
+pub(crate) fn consume_elf_ack(key:ElfKey)->bool {
+    let Some(index)=crate::smp::runtime_ap_index(key.apic) else {return false;};
+    if ELF_STATE[index].load(Ordering::Acquire)!=ELF_DONE {return false;}
+    let Some(ack)=(unsafe {core::ptr::addr_of!(ELF_ACK).cast::<Option<ElfAck>>().add(index).read()}) else {return false;};
+    if ack.key!=key {return false;}
+    ELF_STATE[index].store(ELF_CONSUMED,Ordering::Release);
     true
 }
 
@@ -464,10 +465,12 @@ fn elf_read_phys(job: ElfJob, ptr: u64) -> Option<u64> {
     p.checked_add(delta%4096)
 }
 unsafe extern "efiapi" fn elf_syscall(number:u64, ptr:u64, len:u64) -> u64 {
-    let Some(job)=core::ptr::addr_of!(ELF_JOB).read() else { return (-38i64) as u64; };
-    if ELF_STATE.load(Ordering::Acquire)!=ELF_RUNNING || job.key.apic!=(__cpuid(1).ebx>>24) as u8
-        || paging::current_cr3()!=job.key.root { return (-38i64) as u64; }
-    let out=&mut *addr_of_mut!(ELF_OUTPUT);
+    let id=(__cpuid(1).ebx>>24) as u8;
+    let Some(index)=crate::smp::runtime_ap_index(id) else {return (-38i64) as u64;};
+    if ELF_STATE[index].load(Ordering::Acquire)!=ELF_RUNNING {return (-38i64) as u64;}
+    let Some(job)=core::ptr::addr_of!(ELF_JOB).cast::<Option<ElfJob>>().add(index).read() else {return (-38i64) as u64;};
+    if job.key.apic!=id || paging::current_cr3()!=job.key.root {return (-38i64) as u64;}
+    let out=&mut *addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index);
     if job.pair && number==crate::user::pair::SYSCALL {
         return crate::user::pair::ap_step(job,ptr,len,out.since,out.rate);
     }
@@ -561,9 +564,10 @@ unsafe fn extended_migration_slices(index:usize, job:&ElfJob, record:*mut Exit,
 // Owner AP only, IF=0. On successful return record actual identity, status,
 // progress and frame evidence AFTER restoring this AP's kernel state.
 pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
-    if !elf_pending(id) || ELF_STATE.compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() { return false; }
+    if crate::smp::runtime_ap_index(id)!=Some(index) || !elf_pending(id)
+        || ELF_STATE[index].compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() {return false;}
     let ack=(|| -> Option<ElfAck> {
-        let job=core::ptr::addr_of!(ELF_JOB).read()?;
+        let job=core::ptr::addr_of!(ELF_JOB).cast::<Option<ElfJob>>().add(index).read()?;
         if job.runtime {return run_runtime_job(index,id,job);}
         let actual_id=(__cpuid(1).ebx>>24) as u8;
         let old=paging::current_cr3();
@@ -582,7 +586,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         let mut output=ElfOutput::new();
         output.since=crate::timer::tsc(); output.rate=crate::timer::calibrated_tsc_rate();
         if job.pair && output.rate==0 { return None; }
-        addr_of_mut!(ELF_OUTPUT).write(output);
+        addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index).write(output);
         let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
         record.write(Exit([0;8]));
         let top=cpu::ap_user_entry_top(index-1);
@@ -610,7 +614,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         asm!("mov {}, rsp",out(reg) after,options(nostack,preserves_flags));
         let Exit([saved,status,rip,cs,rsp,ss,handler,flags])=record.read();
         record.write(Exit([0;8]));
-        let output=core::ptr::addr_of!(ELF_OUTPUT).read();
+        let output=core::ptr::addr_of!(ELF_OUTPUT).cast::<ElfOutput>().add(index).read();
         let progress=read_volatile((job.stack_phys+4080) as *const u64);
         if saved==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
             || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
@@ -634,8 +638,8 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended, extended_slices, runtime:None })
     })();
     let ok=ack.is_some();
-    addr_of_mut!(ELF_ACK).write(ack);
-    ELF_STATE.store(if ok { ELF_DONE } else { ELF_FAILED },Ordering::Release);
+    addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(ack);
+    ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release);
     ok
 }
 
@@ -819,7 +823,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
         || job.pair || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0
         || !saved.valid_runtime(&job)
         || job.extended.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {return None;}
-    addr_of_mut!(ELF_OUTPUT).write(ElfOutput::new());
+    addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index).write(ElfOutput::new());
     let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
     record.write(Exit([0;8]));
     let top=cpu::ap_user_entry_top(index-1);
@@ -828,10 +832,17 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     cpu::set_ap_user_gate(index-1,Some(runtime_gate));
     for (vector,handler) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,Some(handler));}
     paging::switch_test_root(job.key.root);
-    let execute=|| {
+    let bit=1usize<<index;
+    let mut overlap=false;
+    let mut execute=|| {
         if !crate::timer::start_ap_user_slice(index,if extended {extended_slice_irq} else {slice_irq}) {return false;}
+        let active=RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel);
+        if active&bit!=0 {crate::halt();}
+        overlap=active&!bit!=0;
         if let Some(xs)=job.extended.as_ref() {resume_extended(record,saved.0.0.as_ptr() as u64,xs);}
         else {resume(record,saved.0.0.as_ptr() as u64);}
+        let active=RUNTIME_ACTIVE.fetch_and(!bit,Ordering::AcqRel);
+        overlap|=active&!bit!=0;
         crate::timer::stop_smp_preempt(index);
         true
     };
@@ -846,7 +857,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     record.write(Exit([0;8]));
     if !ran || sp==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
         || cpu::read_active_context_slot(id)!=Some(0) {return None;}
-    let output=core::ptr::addr_of!(ELF_OUTPUT).read();
+    let output=core::ptr::addr_of!(ELF_OUTPUT).cast::<ElfOutput>().add(index).read();
     let (reason,status,frame,xstate)=if cs==0 && handler==0 && (rip==0 || rip==1) && value==top-SLICE_FRAME_BYTES {
         let mut frame=MigrationFrame(SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]));
         core::ptr::copy_nonoverlapping(value as *const u64,frame.0.0.as_mut_ptr(),frame.0.0.len());
@@ -866,5 +877,5 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     // the old hardware frame. Validate the CPU only after copying it.
     if !cpu::runtime_entry_state(index) {return None;}
     Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
-        runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len})})
+        runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len,overlap})})
 }

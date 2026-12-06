@@ -49,10 +49,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 if p.poll() is not None: break
                 time.sleep(.1)
         print(result)
-        ap_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=(\d+) PID=1012 MODE=([12])\r?$',result)
-        if len(ap_rows)!=1 or ap_rows[0][0]=='0' or ap_rows[0][1]!='2':
-            raise RuntimeError('missing actual AP ELF timer progress')
-        for marker in ('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012'):
+        ap_rows=re.findall(r'(?m)^ZEROOS_P2_AP_ELF APIC=(\d+) PID=(101[23]) MODE=([12])\r?$',result)
+        if len(ap_rows)!=2 or {row[1] for row in ap_rows}!={'1012','1013'} or len({row[0] for row in ap_rows})!=1 or any(row[0]=='0' or row[2]!='2' for row in ap_rows):
+            raise RuntimeError('missing fair AP ELF timer progress')
+        if 'ZEROOS_P2_AP_PARALLEL_OK' in result:
+            raise RuntimeError('unexpected multi-AP overlap on 2 CPUs')
+        for marker in ('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP PREEMPT: 1013','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012','TASK AP RECLAIM_OK PID=1013'):
             if result.splitlines().count(marker)!=1:
                 raise RuntimeError('missing AP ELF lifecycle: '+marker)
         for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZEROOS_P2_INPUT_MOUSE_OK','ZEROOS_P2_INPUT_IRQ_WAKE_OK'):

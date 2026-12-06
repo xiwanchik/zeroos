@@ -65,9 +65,20 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($Cpus -eq 1) {
             if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF_UNAVAILABLE\r?$').Count -ne 1 -or $Data -match '(?m)^ZEROOS_P2_AP_ELF APIC=') {return $false}
         } else {
-            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=1012 MODE=([12])\r?$'))
-            if ($apRows.Count -ne 1 -or [int]$apRows[0].Groups[1].Value -eq 0 -or ($ExpectedXstateMode -and $apRows[0].Groups[2].Value -cne $ExpectedXstateMode)) {return $false}
-            foreach ($m in @('TASK AP EXIT: 1011 STATUS: 1','TASK AP PREEMPT: 1012','TASK AP RECLAIM_OK PID=1011','TASK AP RECLAIM_OK PID=1012')) {
+            $apRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_ELF APIC=([0-9]+) PID=(101[234]) MODE=([12])\r?$'))
+            $workers=if ($Cpus -eq 4) {3} else {2}
+            if ($apRows.Count -ne $workers) {return $false}
+            $ids=@($apRows | ForEach-Object {[int]$_.Groups[1].Value} | Sort-Object -Unique)
+            if ($ids.Count -ne ($Cpus-1) -or $ids -contains 0) {return $false}
+            if (@($apRows | Where-Object {$ExpectedXstateMode -and $_.Groups[3].Value -cne $ExpectedXstateMode}).Count -ne 0) {return $false}
+            if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_AP_PARALLEL_OK\r?$').Count -ne $(if ($Cpus -eq 4) {1} else {0})) {return $false}
+            foreach ($pidValue in 1012..(1011+$workers)) {
+                if (@($apRows | Where-Object {[int]$_.Groups[2].Value -eq $pidValue}).Count -ne 1) {return $false}
+                foreach ($m in @("TASK AP PREEMPT: $pidValue","TASK AP RECLAIM_OK PID=$pidValue")) {
+                    if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
+                }
+            }
+            foreach ($m in @('TASK AP EXIT: 1011 STATUS: 1','TASK AP RECLAIM_OK PID=1011')) {
                 if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($m)+'\r?$')).Count -ne 1) {return $false}
             }
         }

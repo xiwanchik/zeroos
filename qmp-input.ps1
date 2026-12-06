@@ -68,8 +68,18 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest 'TASK AP SPAWN: 1011'; Wait-Guest 'TASK AP EXIT: 1011 STATUS: 1'
             Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
             Wait-Guest 'TASK AP SPAWN: 1012'; Wait-Guest 'TASK AP PREEMPT: 1012'
-            Send-Keys @('k','i','l','l','spc','1','0','1','2','ret'); Wait-Guest 'TASK 1012 CANCELLED'
-            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK AP RECLAIM_OK PID=1011'; Wait-Guest 'TASK AP RECLAIM_OK PID=1012'
+            $last=if ($data -match '(?m)^SMP ONLINE CPUS: 4\r?$') {1014} else {1013}
+            foreach ($id in 1013..$last) {
+                Send-Keys @('e','x','e','c','a','p','spc','slash','a','p','p','s','slash','a','dot','e','l','f','ret')
+                Wait-Guest "TASK AP SPAWN: $id"; Wait-Guest "TASK AP PREEMPT: $id"
+            }
+            if ($last -eq 1014) {Wait-Guest 'ZEROOS_P2_AP_PARALLEL_OK'}
+            foreach ($id in 1012..$last) {
+                Send-Keys (@('k','i','l','l','spc') + @($id.ToString().ToCharArray() | ForEach-Object { [string]$_ }) + @('ret'))
+                Wait-Guest "TASK $id CANCELLED"
+            }
+            Send-Keys @('r','e','a','p','ret')
+            foreach ($id in 1011..$last) {Wait-Guest "TASK AP RECLAIM_OK PID=$id"}
         }
         function Test-ResumeTasks([int]$First, [int]$Second, [int]$ReapOccurrences) {
             Send-Keys @('s','p','a','w','n','r','ret'); Wait-Guest "TASK RESUME SPAWN: $First"

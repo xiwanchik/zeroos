@@ -996,20 +996,34 @@ pub(crate) fn elf_target() -> Option<u8> {
     if slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) {return None;}
     Some(id)
 }
-pub(crate) fn first_runtime_ap()->Option<u8> {
-    if RUNTIME_CPUS.load(Ordering::Acquire)<2 {return None;}
+pub(crate) fn runtime_ap_id(index:usize)->Option<u8> {
+    if index==0 || index>=MAX_CPUS || index>=RUNTIME_CPUS.load(Ordering::Acquire) as usize {return None;}
+    let id=SLOTS[index-1].id.load(Ordering::Acquire);
+    (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
+}
+pub(crate) fn runtime_ap_index(id:u8)->Option<usize> {
+    (1..MAX_CPUS).find(|&index|runtime_ap_id(index)==Some(id))
+}
+pub(crate) fn acknowledged_ap(index:usize)->Option<u8> {
+    let id=runtime_ap_id(index)?;
     let completed=runtime_completed_command(RUNTIME_SEQ.load(Ordering::Acquire));
-    let slot=&SLOTS[0];
-    // Admission also works after a completed runtime probe, but never while
-    // a new probe command is outstanding. Publication separately requires HLT.
+    let slot=&SLOTS[index-1];
     if slot.command.load(Ordering::Acquire)!=completed
         || slot.completed.load(Ordering::Acquire)!=completed {return None;}
-    let id=slot.id.load(Ordering::Acquire);
-    (id<256 && id!=BSP_ID.load(Ordering::Relaxed)).then_some(id as u8)
+    Some(id)
+}
+pub(crate) fn first_runtime_ap()->Option<u8> {acknowledged_ap(1)}
+pub(crate) fn runtime_elf_target(index:usize)->Option<u8> {
+    let id=acknowledged_ap(index)?;
+    if crate::ap_ring3::elf_lane_busy(index) {return None;}
+    let slot=&SLOTS[index-1];
+    if slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) {return None;}
+    Some(id)
 }
 pub(crate) fn has_runtime_ap() -> bool { RUNTIME_CPUS.load(Ordering::Acquire)>1 }
 pub(crate) fn post_elf(job:crate::ap_ring3::ElfJob) -> bool {
-    if elf_target()!=Some(job.key.apic) || unsafe { paging::current_cr3() }!=SHARED.root.load(Ordering::Acquire)
+    let target=if job.runtime {runtime_ap_index(job.key.apic).and_then(runtime_elf_target)} else {elf_target()};
+    if target!=Some(job.key.apic) || unsafe { paging::current_cr3() }!=SHARED.root.load(Ordering::Acquire)
         || (__cpuid(1).ebx>>24) as u64!=BSP_ID.load(Ordering::Relaxed) { return false; }
     let rate=unsafe { timer::calibrated_tsc_rate() };
     if rate==0 { return false; }

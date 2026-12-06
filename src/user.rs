@@ -681,7 +681,8 @@ pub struct TaskTable {
     kernel_root: u64,
     controller_apic: u8,
     next_execution: u64,
-    ap_flight:Option<RuntimeFlight>, ap_last_pid:u64,
+    ap_flight:[Option<RuntimeFlight>;crate::smp::MAX_CPUS], ap_last_pid:[u64;crate::smp::MAX_CPUS],
+    ap_overlap_reported:bool,
 }
 impl ProcessState {
     fn name(self) -> &'static str {
@@ -693,7 +694,7 @@ impl TaskTable {
     pub fn new() -> Self {
         Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
             kernel_root: unsafe { paging::current_cr3() },
-            controller_apic: execution_apic_id(), next_execution: 1, ap_flight:None, ap_last_pid:0 }
+            controller_apic: execution_apic_id(), next_execution: 1, ap_flight:[None;crate::smp::MAX_CPUS], ap_last_pid:[0;crate::smp::MAX_CPUS], ap_overlap_reported:false }
     }
     fn guard(&self) {
         let flags: u64;
@@ -1893,15 +1894,18 @@ impl TaskTable {
 }
 
 
-// P2-RUNTIME-7a: the terminal explicitly pins ordinary one-segment ELF
-// tasks to the first runtime AP. A single immutable job/ACK is in flight.
+// P2-RUNTIME-7b-1: least-loaded AP admission and independent per-AP
+// round-robin leases. BSP retains all task/page ownership.
 impl TaskTable {
     pub(crate) fn ap_runtime_busy(&self)->bool {
-        self.ap_flight.is_some() || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
+        self.ap_flight.iter().any(Option::is_some) || self.slots.iter().flatten().any(|t|t.ap_runtime && !finished(t.process.state))
     }
     pub(crate) fn spawn_ap_runtime(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64> {
         self.guard();
-        let Some(apic)=crate::smp::first_runtime_ap() else {
+        let target=(1..crate::smp::MAX_CPUS).filter_map(|index|crate::smp::acknowledged_ap(index).map(|id|(index,id)))
+            .min_by_key(|&(index,id)|(self.slots.iter().flatten().filter(|t|t.ap_runtime && !finished(t.process.state)
+                && t.permits_cpu(id)).count(),index));
+        let Some((_,apic))=target else {
             serial::line("AP ELF REJECT: no acknowledged runtime AP");return None;
         };
         if crate::elf::parse(raw).is_none() {
@@ -1917,20 +1921,21 @@ impl TaskTable {
     }
     pub(crate) fn request_ap_cancel(&mut self,pid:u64)->bool {
         self.guard();
-        if let Some(f)=self.ap_flight.as_mut().filter(|f|f.lease.pid==pid) {f.cancel=true;true} else {false}
+        if let Some(f)=self.ap_flight.iter_mut().flatten().find(|f|f.lease.pid==pid) {f.cancel=true;true} else {false}
     }
     pub(crate) fn service_ap_runtime(&mut self)->Result<bool,()> {
         self.guard();
         let mut worked=false;
-        if let Some(f)=self.ap_flight {
+        for index in 1..crate::smp::MAX_CPUS {
+            let Some(f)=self.ap_flight[index] else {continue;};
             if unsafe {crate::timer::tsc()}.wrapping_sub(f.since)>=f.rate.saturating_mul(2) {return Err(());}
-            let Some(ack)=crate::ap_ring3::elf_ack()? else {return Ok(false);};
+            let Some(ack)=crate::ap_ring3::elf_ack_for(index)? else {continue;};
             let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
             let reply=ack.runtime.ok_or(())?;
             let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or(())?;
             // Validate the entire task and lease before borrowing its context.
             if !t.ap_runtime || t.owner!=Some(f.lease) || t.process.state!=ProcessState::Running
-                || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=1
+                || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=index
                 || reply.len>reply.bytes.len() {return Err(());}
             let c=t.context.as_mut().ok_or(())?;
             if ack.extended!=c.use_xsave {return Err(());}
@@ -1945,7 +1950,7 @@ impl TaskTable {
                 _=>return Err(()),
             }
             if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}
-            self.ap_flight=None;
+            self.ap_flight[index]=None;
             t.owner=None;
             for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
             t.process.state=match reply.reason {
@@ -1958,6 +1963,10 @@ impl TaskTable {
             let pid=key.pid;
             if t.process.state==ProcessState::Ready && reply.reason==1 && unsafe {t.process.data()}>f.before {
                 t.progress_slices=t.progress_slices.saturating_add(1);
+                if reply.overlap && !self.ap_overlap_reported {
+                    self.ap_overlap_reported=true;
+                    serial::line("");serial::line("ZEROOS_P2_AP_PARALLEL_OK");
+                }
                 if t.progress_slices==2 {
                     serial::line("");serial::write("TASK AP PREEMPT: ");serial::number(pid);serial::line("");
                     serial::write("ZEROOS_P2_AP_ELF APIC=");serial::number(key.apic as u64);
@@ -1981,11 +1990,13 @@ impl TaskTable {
             }
             worked=true;
         }
-        let Some(apic)=crate::smp::elf_target() else {return Ok(worked);};
-        let last=self.ap_last_pid;
+        for index in 1..crate::smp::MAX_CPUS {
+        if self.ap_flight[index].is_some() {continue;}
+        let Some(apic)=crate::smp::runtime_elf_target(index) else {continue;};
+        let last=self.ap_last_pid[index];
         let Some(t)=self.slots.iter_mut().flatten().filter(|t|t.ap_runtime && t.owner.is_none()
             && t.process.state==ProcessState::Ready && t.permits_cpu(apic))
-            .min_by_key(|t|(t.process.pid<=last,t.process.pid)) else {return Ok(worked);};
+            .min_by_key(|t|(t.process.pid<=last,t.process.pid)) else {continue;};
         let c=t.context.as_ref().ok_or(())?;
         if !c.timed || !c.valid(&t.process) || t.process.space.extra.iter().any(|&p|p!=0) {return Err(());}
         let generation=self.next_execution;
@@ -2003,11 +2014,13 @@ impl TaskTable {
         t.process.state=ProcessState::Running;
         if !crate::smp::post_elf(job) {
             // post_elf false is strictly before publication.
-            t.owner=None;t.process.state=ProcessState::Ready;return Ok(worked);
+            t.owner=None;t.process.state=ProcessState::Ready;continue;
         }
         self.next_execution=next;
-        self.ap_last_pid=lease.pid;
-        self.ap_flight=Some(RuntimeFlight{lease,since:unsafe {crate::timer::tsc()},rate,before,cancel:false});
-        Ok(true)
+        self.ap_last_pid[index]=lease.pid;
+        self.ap_flight[index]=Some(RuntimeFlight{lease,since:unsafe {crate::timer::tsc()},rate,before,cancel:false});
+        worked=true;
+        }
+        Ok(worked)
     }
 }

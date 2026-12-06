@@ -152,7 +152,11 @@ for marker in ('ZEROOS_P2_INPUT_QUEUE_SELF_TEST_OK','ZEROOS_P2_INPUT_KEY_OK','ZE
 assert 'if job.runtime {return run_runtime_job(index,id,job);}' in ap
 assert 'runtime:Some(RuntimeAck' in ap and 'set_ap_fault_gate' in ap
 assert 'if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}' in user
-assert 'self.ap_flight=Some(RuntimeFlight' in user and 'request_ap_cancel' in user
+assert 'self.ap_flight[index]=Some(RuntimeFlight' in user and 'request_ap_cancel' in user
+assert 'elf_ack_for(index)' in user and 'runtime_elf_target(index)' in user
+assert 'static ELF_STATE:[AtomicUsize;MAX_CPUS]' in ap
+assert 'RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel)' in ap and 'RUNTIME_ACTIVE.fetch_and(!bit,Ordering::AcqRel)' in ap
+assert 'ZEROOS_P2_AP_PARALLEL_OK' in user and 'ZEROOS_P2_AP_PARALLEL_OK' in s
 assert 'tasks.spawn_ap_runtime(frames' in (r/'src/terminal.rs').read_text()
 assert 'TASK AP PREEMPT: 1012' in s and 'TASK AP PREEMPT: 1012' in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
