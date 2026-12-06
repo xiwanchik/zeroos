@@ -86,6 +86,8 @@ with tempfile.TemporaryDirectory() as tmp:
         gen,root=int(migration_rows[0][2]),migration_rows[0][3]
         if bsp==ap or gen==0 or root=='0' or any(x[1]!=(bsp if i<2 else ap) or int(x[2])!=gen+(i>=2) or x[3]!=root for i,x in enumerate(migration_rows)):
             raise RuntimeError('invalid extended migration ownership')
+        if re.findall(r'(?m)^ZEROOS_P2_XSTATE_AP_TIMER APIC=(\d+) PID=46 SLICES=(\d+)\r?$',result)!=[(ap,'4')]:
+            raise RuntimeError('missing AP AVX timer evidence')
         if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
             raise RuntimeError('invalid per-CPU runtime context evidence')
         if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:

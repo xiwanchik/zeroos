@@ -165,7 +165,34 @@ unsafe extern "efiapi" fn resume(_record:*mut Exit, _saved:u64) {
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
     );
 }
-// Extended migration has its own entry; never call this with IF=1.
+// AP extended timer: save the standard image below the existing FX/GPR
+// snapshot on the CPU's private RSP0 stack. Kernel IRQs only acknowledge.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn extended_slice_irq() {
+    naked_asm!(
+        "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "sub rsp, 512", "fxsave64 [rsp]", "mov r8, rsp",
+        "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
+        "mov r11, [rip + {base}]", "mov dword ptr [r11 + 0xb0], 0",
+        "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
+        "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
+        "mov [r11 + 8], r8", "mov qword ptr [r11 + 16], 0",
+        "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
+        "mov rsp, [r11]", "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]",
+        "fxrstor64 [rsp]", "add rsp, 512",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
+        "9:", "push rax", "mov rax, [rip + {base}]", "mov dword ptr [rax + 0xb0], 0", "pop rax", "iretq",
+        "8:", "cli", "7:", "hlt", "jmp 7b",
+        base = sym crate::timer::MMIO_BASE, records = sym EXITS,
+    );
+}
+
+// Extended migration has its own entry; caller IF=0, saved user IF may be set.
 #[unsafe(naked)]
 unsafe extern "efiapi" fn resume_extended(_record:*mut Exit,_saved:u64,_xs:*const ExtendedMigration) {
     naked_asm!(
@@ -352,7 +379,7 @@ pub(crate) struct ElfJob {
 struct ElfOutput { bytes: [u8;128], len: usize, pid_calls: u64, write_calls: u64, since: u64, rate: u64 }
 impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls:0, write_calls:0, since:0, rate:0 } } }
 #[derive(Clone, Copy)]
-pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool }
+pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool, pub extended_slices: usize }
 const ELF_IDLE: usize = 0;
 const ELF_READY: usize = 1;
 const ELF_RUNNING: usize = 2;
@@ -467,6 +494,52 @@ unsafe extern "efiapi" fn elf_gate() {
     );
 }
 
+// Stay on this AP and on the leased root for the whole bounded sequence.
+ // Copy each IRQ image before re-entering the same RSP0 stack.
+unsafe fn extended_migration_slices(index:usize, job:&ElfJob, record:*mut Exit,
+    top:u64, saved:&MigrationFrame, xs:&ExtendedMigration)->Option<usize> {
+    let mut frame=saved.0;
+    let mut image=*xs;
+    let pid=job.key.pid;
+    let counter=(job.stack_phys+4072) as *mut u64;
+    let stop=(job.stack_phys+4064) as *mut u64;
+    if read_volatile(counter)!=0 || read_volatile(stop)!=0 {return None;}
+    let mut progress=0u64;
+    let mut slices=0usize;
+    for _ in 0..8 {
+        frame.0[81]|=0x200;
+        record.write(Exit([0;8]));
+        if !crate::timer::start_ap_user_slice(index,extended_slice_irq) {return None;}
+        resume_extended(record,frame.0.as_ptr() as u64,&image);
+        crate::timer::stop_smp_preempt(index);
+        let Exit([kernel_sp,irq_sp,irq_exit,_,_,_,_,_])=record.read();
+        if kernel_sp==0 || irq_exit!=0 || irq_sp!=top-SLICE_FRAME_BYTES || paging::current_cr3()!=job.key.root {return None;}
+        core::ptr::copy_nonoverlapping(irq_sp as *const u64,frame.0.as_mut_ptr(),frame.0.len());
+        let xs_ptr=((irq_sp-832)&!63) as *const ExtendedMigration;
+        core::ptr::copy_nonoverlapping(xs_ptr,&mut image,1);
+        let f=&frame.0[64..];
+        if f[11]!=pid || f[12]!=!pid || f[15]<job.entry+crate::user::migration::EXTENDED_YIELD
+            || f[15]>=job.entry+crate::user::migration::EXTENDED_LOOP_END
+            || f[16]!=0x33 || f[17]&0x3202!=0x202 || f[18]!=job.stack || f[19]!=0x2b
+            || image.0[512]&6!=6 || image.0[513..576].iter().any(|&v|v!=0)
+            || image.0[400..408]!=pid.to_le_bytes() || image.0[408..416]!=[0;8]
+            || image.0[816..824]!=(!pid).to_le_bytes() || image.0[824..832]!=[0;8]
+            || read_volatile(stop)!=0 || read_volatile((job.stack_phys+4080) as *const u64)!=0 {return None;}
+        let now=read_volatile(counter);
+        if now<progress {return None;}
+        if now>progress {slices+=1; progress=now;}
+        if slices==4 {break;}
+    }
+    if slices!=4 {return None;}
+    // Last resume is non-timed; only the trusted payload's exit can finish.
+    frame.0[81]&=!0x200;
+    core::ptr::write_volatile(stop,1);
+    record.write(Exit([0;8]));
+    resume_extended(record,frame.0.as_ptr() as u64,&image);
+    if read_volatile(counter)<=progress || read_volatile(stop)!=1 {return None;}
+    Some(slices)
+}
+
 // Owner AP only, IF=0. On successful return record actual identity, status,
 // progress and frame evidence AFTER restoring this AP's kernel state.
 pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
@@ -498,11 +571,14 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         asm!("mov {}, rsp",out(reg) before,options(nostack,preserves_flags));
         cpu::set_ap_user_gate(index-1,Some(elf_gate));
         paging::switch_test_root(job.key.root);
+        let mut extended_slices=0usize;
         if let Some(saved)=job.resume.as_ref() {
             if let Some(xs)=job.extended.as_ref() {
                 if !crate::runtime_context::with_ap_extended(index,|| {
-                    resume_extended(record,saved.0.0.as_ptr() as u64,xs);
-                    true
+                    if let Some(slices)=extended_migration_slices(index,&job,record,top,saved,xs) {
+                        extended_slices=slices;
+                        true
+                    } else {false}
                 }) { return None; }
             } else { resume(record,saved.0.0.as_ptr() as u64); }
         } else {
@@ -536,7 +612,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
                 || &output.bytes[..output.len]!=b"Hello from ELF64!\r\n" { return None; }
             (progress,output.bytes[..output.len].try_into().ok()?)
         };
-        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended })
+        Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended, extended_slices })
     })();
     let ok=ack.is_some();
     addr_of_mut!(ELF_ACK).write(ack);

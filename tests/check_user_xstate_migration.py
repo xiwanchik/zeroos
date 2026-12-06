@@ -8,9 +8,9 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(['clang','-c',str(r/'tests/user_xstate_migration_payload.S'),'-o',str(d/'p.o')],check=True)
     subprocess.run(['objcopy','-O','binary','-j','.text',str(d/'p.o'),str(d/'p.bin')],check=True)
     expected=bytes(int(v,0) for v in re.search(r'const EXTENDED_PAYLOAD:&\[u8\]=&\[([^\]]+)\]',s)[1].split(','))
-    assert expected==(d/'p.bin').read_bytes() and len(expected)==77
+    assert expected==(d/'p.bin').read_bytes() and len(expected)==95
     nm=subprocess.check_output(['nm','-n',str(d/'p.o')],text=True)
-    for symbol,constant in [('after_yield','EXTENDED_YIELD'),('after_exit','EXTENDED_EXIT')]:
+    for symbol,constant in [('after_yield','EXTENDED_YIELD'),('after_exit','EXTENDED_EXIT'),('loop_end','EXTENDED_LOOP_END')]:
         assert int(re.search(r'^([0-9a-f]+) T '+symbol+'$',nm,re.M)[1],16)==int(re.search(constant+r':u64=(\d+)',s)[1])
     assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(d/'p.o')],text=True)
 print('PASS: extended migration payload assembly/offsets (not runtime)')

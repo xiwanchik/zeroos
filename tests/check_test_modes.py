@@ -74,6 +74,9 @@ migration=(r/'src/tasktable_migration.rs').read_text()
 ap=(r/'src/ap_ring3.rs').read_text()
 assert 'start_migration_kind(frames,false)' in migration and 'start_migration_kind(frames,true)' in migration
 assert 'ack.extended!=(pid==EXTENDED_PID)' in migration
+assert 'ack.extended_slices!=(if pid==EXTENDED_PID {4} else {0})' in migration
+assert 'start_ap_user_slice(index,extended_slice_irq)' in ap and 'slices!=4' in ap
+assert 'ZEROOS_P2_XSTATE_AP_TIMER' in s and 'ZEROOS_P2_XSTATE_AP_TIMER' in linux
 assert 'xrstor64 [r8]' in ap and 'with_ap_extended(index' in ap
 assert 'ZEROOS_P2_XSTATE_MIGRATION_OK' in s and 'ZEROOS_P2_XSTATE_MIGRATION_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.

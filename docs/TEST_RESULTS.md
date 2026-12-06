@@ -1,3 +1,9 @@
+# P2-RUNTIME-4g — migrated AP extended timer candidate
+
+Manual 4f accepted (5fc7d4c), ZeroOS-logs-20261206-144831.zip: FULL 6/6, two verified migrations CPU0->CPU1, same root, six frames reclaimed each; Rust 22.70 s, smoke 270.52 s. Candidate extends PID46 with four productive real AP timer IRQ suspensions, verifies saved YMM15 and private progress, preserves exact migration ACK and reclaim. Payload Clang assembled, offsets 34/73/93, no relocations. No new Rust/QEMU results claimed.
+
+---
+
 # P2-RUNTIME-4f — bounded BSP-to-AP extended migration candidate
 
 4e manually accepted (7a984b5): ZeroOS-logs-20261206-143007.zip, FULL 6/6, 24 productive timer slices, Rust 16.51 s, smoke 270.04 s. Candidate retains legacy migration and adds immutable XSAVE transfer through same lease/ACK path. Host checks exact PID 46 sequence and kernel restore before reclaim. Payload assembled with Clang, no relocations; new Rust/QEMU results pending. P2 open.
