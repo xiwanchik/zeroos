@@ -393,7 +393,7 @@ impl ElfOutput { const fn new() -> Self { Self { bytes:[0;128], len:0, pid_calls
 pub(crate) struct ElfAck { pub key: ElfKey, pub status: u64, pub progress: u64, pub index: usize, pub output: [u8;19], pub pair: bool, pub resumed: bool, pub extended: bool, pub extended_slices: usize, pub runtime: Option<RuntimeAck> }
 #[derive(Clone,Copy)]
 pub(crate) struct RuntimeAck {
-    pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault, 5=sleep, 6=waitpid
+    pub reason:u8, // 1=timer, 2=yield, 3=exit, 4=fault, 5=sleep, 6=waitpid, 7=I/O wait
     pub frame:Option<MigrationFrame>,
     pub extended:Option<ExtendedMigration>,
     pub bytes:[u8;128], pub len:usize, pub overlap:bool, pub fault_rip:Option<u64>,
@@ -698,7 +698,7 @@ unsafe extern "efiapi" fn runtime_gate() {
     naked_asm!(
         "cmp qword ptr [rsp + 8],0x33","jne 9f",
         "cmp rax,60","jne 7f","mov rax,rdx","jmp {exit_gate}",
-        "7:","cmp rax,24","je 2f","cmp rax,35","je 2f","cmp rax,61","jne 1f","2:",
+        "7:","cmp rax,24","je 2f","cmp rax,35","je 2f","cmp rax,61","je 2f","cmp rax,0x5b01","jne 1f","2:",
         "push rax","mov rax,cr4","test eax,0x40000","pop rax","jnz 8f","jmp {yield_legacy}",
         "8:","jmp {yield_extended}",
         "1:", "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
@@ -871,7 +871,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
             // Software gate saved the actual syscall number in RAX. Only
             // the scheduler may determine the eventual blocking return value.
             let reason=if rip==0 {1} else {
-                let reason=match frame.0.0[78] {24=>2,35=>5,61=>6,_=>return None};
+                let reason=match frame.0.0[78] {24=>2,35=>5,61=>6,0x5b01=>7,_=>return None};
                 frame.0.0[78]=0;
                 reason
             };

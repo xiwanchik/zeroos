@@ -833,7 +833,7 @@ impl TaskTable {
     }
     // Dedicated trusted fixture: int80(0x5b01,0), exit with returned RAX.
     // The test receives a digest, never raw disk data or DMA addresses.
-    pub(crate) fn spawn_io_probe(&mut self,frames:&mut crate::allocator::Frames)->Option<u64> {
+    pub(crate) fn spawn_io_probe(&mut self,frames:&mut crate::allocator::Frames,on_ap:bool)->Option<u64> {
         self.guard();
         if self.slots.iter().flatten().any(|t|t.io_probe) {return None;}
         const CODE:[u8;21]=[0xb8,0x01,0x5b,0,0,0x31,0xd2,0xcd,0x80,0x48,0x89,0xc2,0xb8,0x3c,0,0,0,0xcd,0x80,0x0f,0x0b];
@@ -847,7 +847,7 @@ impl TaskTable {
         let size=(CODE.len() as u64).to_le_bytes();
         raw[96..104].copy_from_slice(&size);raw[104..112].copy_from_slice(&size);
         raw[4096..].copy_from_slice(&CODE);
-        let pid=self.spawn_runtime_elf(frames,&raw)?;
+        let pid=if on_ap {self.spawn_ap_runtime(frames,&raw)?} else {self.spawn_runtime_elf(frames,&raw)?};
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         t.io_probe=true;
         Some(pid)
@@ -2176,7 +2176,7 @@ impl TaskTable {
             let c=t.context.as_mut().ok_or(())?;
             if ack.extended!=c.use_xsave || (reply.reason!=4 && reply.fault_rip.is_some()) {return Err(());}
             match reply.reason {
-                1|2|5|6=>{
+                1|2|5|6|7=>{
                     reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
                     if c.use_xsave {c.extended.0=reply.extended.ok_or(())?.0;}
                     else if reply.extended.is_some() {return Err(());}
@@ -2194,7 +2194,7 @@ impl TaskTable {
             t.stress_progress=unsafe {t.process.data()};
             for &byte in &reply.bytes[..reply.len] {serial::write_byte(byte);}
             t.process.state=match reply.reason {
-                1|2|5|6 if f.cancel=>ProcessState::Cancelled,
+                1|2|5|6|7 if f.cancel=>ProcessState::Cancelled,
                 1|2=>ProcessState::Ready,
                 5|6=>{
                     t.blocked=resolve_block(t.process.pid,c.frame[12],if reply.reason==5 {3} else {4},&states,&mut c.frame[14]);
@@ -2207,6 +2207,19 @@ impl TaskTable {
                         }
                         ProcessState::Blocked
                     } else {ProcessState::Ready}
+                },
+                7=>{
+                    if t.io_probe && c.frame[12]==0 {
+                        t.blocked=Some(Block::IoRead(f.lease.generation));
+                        serial::line("");serial::write("ZEROOS_P3_IO_BLOCK PID=");serial::number(key.pid);
+                        serial::write(" TOKEN=");serial::number(f.lease.generation);
+                        serial::write(" SLICES=");serial::number(t.progress_slices);serial::line("");
+                        serial::write("ZEROOS_P3_IO_AP_BLOCK PID=");serial::number(key.pid);
+                        serial::write(" TOKEN=");serial::number(f.lease.generation);
+                        serial::write(" APIC=");serial::number(key.apic as u64);
+                        serial::write(" MODE=");serial::number(if c.use_xsave {2} else {1});serial::line("");
+                        ProcessState::Blocked
+                    } else {c.frame[14]=-38i64 as u64;ProcessState::Ready}
                 },
                 3=>{t.exit_status=Some(ack.status);ProcessState::Exited},
                 4=>ProcessState::Faulted,
@@ -2243,6 +2256,11 @@ impl TaskTable {
                 ProcessState::Exited=>{
                     serial::line("");serial::write("TASK AP EXIT: ");serial::number(pid);
                     serial::write(" STATUS: ");serial::number(ack.status);serial::line("");
+                    if t.io_probe {
+                        serial::write("ZEROOS_P3_IO_AP_EXIT PID=");serial::number(pid);
+                        serial::write(" APIC=");serial::number(key.apic as u64);
+                        serial::write(" MODE=");serial::number(if c.use_xsave {2} else {1});serial::line("");
+                    }
                 },
                 ProcessState::Faulted=>{
                     serial::line("");serial::write("TASK AP FAULT: ");serial::number(pid);

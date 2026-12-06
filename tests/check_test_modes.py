@@ -174,7 +174,7 @@ assert "Wait-Guest 'TASK AP PREEMPT: 1015'" in q and "Wait-Guest 'ZEROOS_P2_AP_R
 # AP blocking syscalls preserve the frame and share BSP's blocking policy.
 assert '24=>2,35=>5,61=>6' in ap
 assert 'frame.0.0[78]=0' in ap
-assert '1|2|5|6 if f.cancel=>ProcessState::Cancelled' in user
+assert '1|2|5|6|7 if f.cancel=>ProcessState::Cancelled' in user
 assert user.count('resolve_block(')==3
 assert 'let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]' in user
 assert 'TASK BLOCK: $sleepPid' in q and 'TASK WAKE: $sleepPid' in q
@@ -279,6 +279,14 @@ assert 'tasks.finish_io_wait(pid,token,hash as u64)' in terminal
 assert 'tasks.finish_io_wait(pid,token,-5i64 as u64)' in terminal
 for marker in ('ZEROOS_P3_IO_SPAWN PID=','ZEROOS_P3_IO_BLOCK PID=','ZEROOS_P3_IO_SUBMIT PID=','ZEROOS_P3_IO_COMPLETE PID=','ZEROOS_P3_IO_WAKE PID=','ZEROOS_P3_IO_PEER PHASE='):
     assert (marker in user or marker in terminal) and marker in s and marker in linux
+# P3.5b: AP saved syscall -> exact ACK -> BSP-owned blocked token.
+assert '61=>6,0x5b01=>7' in ap and '"cmp rax,0x5b01"' in ap
+assert 'Some(Block::IoRead(f.lease.generation))' in user
+assert user.index('self.ap_flight[index]=None;')<user.index('Some(Block::IoRead(f.lease.generation))')
+assert 'spawn_io_probe(frames,cmd==Command::IoWaitAp)' in terminal
+assert 'ZEROOS_P3_IO_AP_BLOCK PID=' in user and 'ZEROOS_P3_IO_AP_EXIT PID=' in user
+for marker in ('ZEROOS_P3_IO_AP_BLOCK PID=','ZEROOS_P3_IO_AP_EXIT PID=','ZEROOS_P3_IO_AP_UNAVAILABLE'):
+    assert marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
