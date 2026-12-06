@@ -1952,6 +1952,20 @@ impl TaskTable {
         }
         serial::line("ZEROOS_P2_STRESS_END");
     }
+    // Read only controller-owned progress counters; never inspect a live
+    // AP stack. No markers during ordinary GUI runs without live tasks.
+    pub(crate) fn report_gui_workers(&self,phase:&str) {
+        self.guard();
+        if !self.slots.iter().flatten().any(|t|!finished(t.process.state)) {return;}
+        serial::line("");
+        for t in self.slots.iter().flatten().filter(|t|!finished(t.process.state)) {
+            serial::write("ZEROOS_P2_GUI_WORKER PHASE=");serial::write(phase);
+            serial::write(" PID=");serial::number(t.process.pid);
+            serial::write(" SLICES=");serial::number(t.progress_slices);
+            serial::write(" DATA=");serial::number(t.stress_progress);serial::line("");
+        }
+        serial::write("ZEROOS_P2_GUI_LOAD_");serial::line(phase);
+    }
     pub(crate) fn report_perf(&self,bsp_idle:u64) {
         self.guard();
         let rate=unsafe {crate::timer::calibrated_tsc_rate()};

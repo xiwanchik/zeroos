@@ -208,6 +208,14 @@ assert 'mouse_count=self.mouse_count.saturating_add(1)' in (r/'src/input.rs').re
 assert 'while ($clock.Elapsed.TotalSeconds -lt 1800 -or $guestSeconds -lt 1800 -or $cycles -lt 30)' in q
 assert 'ZEROOS_HOST_ENDURANCE_OK' in q and '$final.Free -ne $base.Free' in q
 assert '-Endurance:($effectiveMode -eq \'FULL\')' in s and '$guestSeconds -ge 1800' in s
+# Final P2 audit supplement: IRQ timestamps survive FIFO/decoder delivery;
+# both host gates require latency, and endurance validates GUI worker progress.
+assert keyboard.count('raw_time=sym RAW_TIME')==2
+assert keyboard.count('"lfence","rdtsc"')==2
+assert 'self.key_latency.add(start,now)' in inp and 'self.mouse_latency.add(start,now)' in inp
+assert 'ZEROOS_P2_INPUT_LATENCY TYPE=' in inp and 'ZEROOS_P2_INPUT_LATENCY TYPE=' in s and 'ZEROOS_P2_INPUT_LATENCY TYPE=' in linux
+assert 'ZEROOS_P2_GUI_WORKER PHASE=' in user and 'ZEROOS_P2_GUI_WORKER PHASE=' in q and 'ZEROOS_P2_GUI_WORKER PHASE=' in s
+assert 'Stress GUI worker stalled' in q and 'Stress GUI coverage incomplete' in q
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

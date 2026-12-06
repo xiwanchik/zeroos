@@ -166,6 +166,13 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF_CPU CPU=([0-9]+) APIC=([0-9]+) N=([0-9]+) TOTAL=([0-9]+) P50_US=([0-9]+) P95_US=([0-9]+) P99_US=([0-9]+) ELAPSED_US=([0-9]+) IDLE_PERMILLE=([0-9]+)\r?$'))
         $end=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_PERF_END\r?$'))
         if ($clock.Count -ne 1 -or $end.Count -ne 1 -or $rows.Count -ne $Cpus) {return $false}
+        $inputRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P2_INPUT_LATENCY TYPE=(KEY|MOUSE) N=([0-9]+) TOTAL=([0-9]+) P50_US=([0-9]+) P95_US=([0-9]+) P99_US=([0-9]+)\r?$'))
+        if ($inputRows.Count -ne 2 -or $inputRows[0].Groups[1].Value -cne 'KEY' -or $inputRows[1].Groups[1].Value -cne 'MOUSE') {return $false}
+        foreach ($r in $inputRows) {
+            $n=[uint64]$r.Groups[2].Value; $total=[uint64]$r.Groups[3].Value
+            $p50=[uint64]$r.Groups[4].Value; $p95=[uint64]$r.Groups[5].Value; $p99=[uint64]$r.Groups[6].Value
+            if ($n -lt 16 -or $n -ne [Math]::Min([uint64]64,$total) -or $p50 -gt $p95 -or $p95 -gt $p99 -or $p99 -eq 0 -or $r.Index -ge $clock[0].Index) {return $false}
+        }
         $perfIds=@()
         for ($i=0;$i -lt $Cpus;$i++) {
             $r=$rows[$i]
@@ -390,7 +397,16 @@ foreach ($case in $cases) {
                             $stressOk=($guestSeconds -ge 1800 -and $first.Groups[6].Value -eq '0' -and $final.Groups[6].Value -eq '0' -and
                                 $first.Groups[3].Value -eq $final.Groups[3].Value -and $loaded.Groups[3].Value -eq $last.Groups[3].Value)
                         }
-                        $pass=$pass -and $stressOk
+                        $guiOpen=@([regex]::Matches($data,'(?m)^ZEROOS_P2_GUI_LOAD_OPEN\r?$'))
+                        $guiClose=@([regex]::Matches($data,'(?m)^ZEROOS_P2_GUI_LOAD_CLOSE\r?$'))
+                        $guiRows=@([regex]::Matches($data,'(?m)^ZEROOS_P2_GUI_WORKER PHASE=(OPEN|CLOSE) PID=([0-9]+) SLICES=([0-9]+) DATA=([0-9]+)\r?$'))
+                        $guiOk=$guiOpen.Count -ge 3 -and $guiOpen.Count -eq $guiClose.Count -and $guiRows.Count -eq (2*$guiOpen.Count*[Math]::Min(3,$case.Cpu))
+                        if ($guiOk) {
+                            for ($i=0;$i -lt $guiOpen.Count;$i++) {
+                                if ($guiOpen[$i].Index -ge $guiClose[$i].Index -or ($i -gt 0 -and $guiClose[$i-1].Index -ge $guiOpen[$i].Index)) {$guiOk=$false;break}
+                            }
+                        }
+                        $pass=$pass -and $stressOk -and $guiOk
                     }
                     $reason = "Normal runtime/profile verification failed; unexpected=$unexpected"
                     ("{0} boot={1:F2}s qmp={2:F2}s" -f $name,$bootSeconds,$inputElapsed.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'

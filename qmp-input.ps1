@@ -130,7 +130,12 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 if ([int]$row.Groups[1].Value -eq $bsp) {Wait-Guest "TASK ELF PREEMPT: $id"}
                 else {$apPids+= $id; Wait-Guest "TASK AP PREEMPT: $id"}
             }
-            # Keep all ordinary workers runnable long enough for real samples.
+            # Exercise IRQ input while all ordinary workers are runnable.
+            foreach ($i in 0..19) {
+                $dx=if ($i%2 -eq 0) {1} else {-1}
+                Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}} | Out-Null
+                Start-Sleep -Milliseconds 60
+            }
             Start-Sleep -Milliseconds 800
             $data=Get-Content -LiteralPath $Log -Raw
             $reapCount=[regex]::Matches($data,("(?m)^TASK REAPED: $count\r?$")).Count
@@ -211,6 +216,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             $previous=$loaded
             $clock=[Diagnostics.Stopwatch]::StartNew()
             $cycles=0
+            $guiRuns=0
             $guestSeconds=0.0
             $onAp=($cpus -gt 1)
             while ($clock.Elapsed.TotalSeconds -lt 1800 -or $guestSeconds -lt 1800 -or $cycles -lt 30) {
@@ -237,6 +243,33 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 $dx=if ($cycles%2 -eq 0) {1} else {-1}
                 Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}} | Out-Null
                 Send-StressReap 1
+                # Open the existing real window manager with persistent ELF
+                # workers still live; compare their actual progress while open.
+                if ($cycles%10 -eq 0) {
+                    $data=Get-Content -LiteralPath $Log -Raw
+                    $readyCount=[regex]::Matches($data,'(?m)^VIRTIO_GPU_COMPOSITOR_READY_OK\r?$').Count
+                    Send-Keys @('w','i','n','d','o','w','s','ret') | Out-Null
+                    Wait-Guest 'VIRTIO_GPU_COMPOSITOR_READY_OK' ($readyCount+1) | Out-Null
+                    Wait-Guest 'ZEROOS_P2_GUI_LOAD_OPEN' ($guiRuns+1) | Out-Null
+                    foreach ($i in 0..3) {
+                        $dx=if ($i%2 -eq 0) {2} else {-2}
+                        Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=$dx}})}} | Out-Null
+                        Start-Sleep -Milliseconds 80
+                    }
+                    Start-Sleep -Milliseconds 500
+                    Send-Keys @('esc') | Out-Null
+                    Wait-Guest 'ZEROOS_P2_GUI_LOAD_CLOSE' ($guiRuns+1) | Out-Null
+                    $data=Get-Content -LiteralPath $Log -Raw
+                    foreach ($id in $workers) {
+                        $open=@([regex]::Matches($data,("(?m)^ZEROOS_P2_GUI_WORKER PHASE=OPEN PID=$id SLICES=([0-9]+) DATA=([0-9]+)\r?$")))
+                        $close=@([regex]::Matches($data,("(?m)^ZEROOS_P2_GUI_WORKER PHASE=CLOSE PID=$id SLICES=([0-9]+) DATA=([0-9]+)\r?$")))
+                        if ($open.Count -ne ($guiRuns+1) -or $close.Count -ne ($guiRuns+1) -or
+                            $open[-1].Index -ge $close[-1].Index -or
+                            [uint64]$open[-1].Groups[1].Value -ge [uint64]$close[-1].Groups[1].Value -or
+                            [uint64]$open[-1].Groups[2].Value -ge [uint64]$close[-1].Groups[2].Value) {throw "Stress GUI worker stalled: $id"}
+                    }
+                    $guiRuns++
+                }
                 $snap=Get-StressSnapshot
                 if ($snap.Rate -ne $loaded.Rate -or $snap.Tsc -le $previous.Tsc -or
                     $snap.Free -ne $loaded.Free -or $snap.Rows.Count -ne $workerCount -or
@@ -252,6 +285,8 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 if ($cycles%10 -eq 0) {Write-Host ("P2 ENDURANCE CPU={0} cycles={1} host_s={2:F1} guest_s={3:F1}" -f $cpus,$cycles,$clock.Elapsed.TotalSeconds,$guestSeconds)}
             }
             $hostSeconds=$clock.Elapsed.TotalSeconds
+            if ($guiRuns -lt 3) {throw 'Stress GUI coverage incomplete'}
+            Write-Host "ZEROOS_HOST_GUI_LOAD_OK CPUS=$cpus CYCLES=$guiRuns"
             foreach ($id in $workers) {Send-StressKill $id}
             Send-StressReap $workerCount
             $final=Get-StressSnapshot

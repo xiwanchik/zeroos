@@ -10,6 +10,8 @@ static TAIL:AtomicU64=AtomicU64::new(0);
 static DROPS:AtomicU64=AtomicU64::new(0);
 static USER_HITS:AtomicU64=AtomicU64::new(0);
 static mut RAW:[u16;256]=[0;256];
+// Same BSP TSC for IRQ publication and decoded event consumption.
+static mut RAW_TIME:[u64;256]=[0;256];
 static mut LIVE_REPORTED:bool=false;
 static mut USER_REPORTED:bool=false;
 // Separate CPL3 accounting, shared FIFO. Bit 9 identifies the aux channel.
@@ -31,6 +33,8 @@ unsafe extern "efiapi" fn keyboard_irq() {
         "mov rax,[rip + {head}]","mov r9,rax","sub r9,[rip + {tail}]",
         "cmp r9,256","jae 3f","and eax,255",
         "lea r10,[rip + {raw}]","mov [r10 + rax*2],cx",
+        "mov r9,rax","lfence","rdtsc","shl rdx,32","or rax,rdx",
+        "lea r10,[rip + {raw_time}]","mov [r10 + r9*8],rax",
         "inc qword ptr [rip + {head}]",
         "test byte ptr [rsp + 56],3","jz 4f",
         "inc qword ptr [rip + {user}]","jmp 4f",
@@ -40,7 +44,7 @@ unsafe extern "efiapi" fn keyboard_irq() {
         "5:","mov ecx,0x80b","xor eax,eax","xor edx,edx","wrmsr",
         "6:","pop r10","pop r9","pop r8","pop rdx","pop rcx","pop rax","iretq",
         head=sym HEAD,tail=sym TAIL,raw=sym RAW,drops=sym DROPS,user=sym USER_HITS,
-        base=sym crate::timer::MMIO_BASE,
+        base=sym crate::timer::MMIO_BASE,raw_time=sym RAW_TIME,
     );
 }
 
@@ -56,6 +60,8 @@ unsafe extern "efiapi" fn mouse_irq() {
         "mov rax,[rip + {head}]","mov r9,rax","sub r9,[rip + {tail}]",
         "cmp r9,256","jae 3f","and eax,255",
         "lea r10,[rip + {raw}]","mov [r10 + rax*2],cx",
+        "mov r9,rax","lfence","rdtsc","shl rdx,32","or rax,rdx",
+        "lea r10,[rip + {raw_time}]","mov [r10 + r9*8],rax",
         "inc qword ptr [rip + {head}]",
         "test byte ptr [rsp + 56],3","jz 4f",
         "inc qword ptr [rip + {user}]","jmp 4f",
@@ -65,7 +71,7 @@ unsafe extern "efiapi" fn mouse_irq() {
         "5:","mov ecx,0x80b","xor eax,eax","xor edx,edx","wrmsr",
         "6:","pop r10","pop r9","pop r8","pop rdx","pop rcx","pop rax","iretq",
         head=sym HEAD,tail=sym TAIL,raw=sym RAW,drops=sym DROPS,user=sym AUX_USER_HITS,
-        base=sym crate::timer::MMIO_BASE,
+        base=sym crate::timer::MMIO_BASE,raw_time=sym RAW_TIME,
     );
 }
 
@@ -198,7 +204,7 @@ fn irq_marker(marker:&str) {
     crate::serial::line("");
     crate::serial::line(marker);
 }
-pub(crate) enum Raw {Byte{aux:bool,byte:u8,valid:bool},Reset}
+pub(crate) enum Raw {Byte{aux:bool,byte:u8,valid:bool,tsc:u64},Reset}
 pub(crate) fn pending()->bool {
     HEAD.load(Ordering::Acquire)!=TAIL.load(Ordering::Relaxed) || DROPS.load(Ordering::Relaxed)!=0
 }
@@ -214,6 +220,7 @@ pub(crate) fn dequeue_byte()->Option<Raw> {
         let tail=TAIL.load(Ordering::Relaxed);
         if tail==HEAD.load(Ordering::Acquire) {return None;}
         let item=read_volatile(addr_of!(RAW).cast::<u16>().add((tail%CAPACITY) as usize));
+        let tsc=read_volatile(addr_of!(RAW_TIME).cast::<u64>().add((tail%CAPACITY) as usize));
         TAIL.store(tail.wrapping_add(1),Ordering::Release);
         let aux=item&0x200!=0;
         let valid=item&0x100==0;
@@ -238,7 +245,7 @@ pub(crate) fn dequeue_byte()->Option<Raw> {
                 }
             }
         }
-        Some(Raw::Byte{aux,byte:item as u8,valid})
+        Some(Raw::Byte{aux,byte:item as u8,valid,tsc})
     }
 }
 pub struct Decoder { shift: u8, caps: bool, extended: bool, pause: u8 }

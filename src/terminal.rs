@@ -457,7 +457,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             continue;
         }
         if wm.is_some() {
-            if byte == 27 { if gpu.compositor_active(){let _=gpu.stop();} wm=None; wm_resumed=true; console.restore(); serial::line("WM_LIVE_RETURN_OK"); }
+            if byte == 27 { if gpu.compositor_active(){let _=gpu.stop();} wm=None; wm_resumed=true; console.restore(); serial::line("WM_LIVE_RETURN_OK"); tasks.report_gui_workers("CLOSE"); }
             if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
             continue;
         }
@@ -507,6 +507,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::Perf => {
                         let elapsed=unsafe {crate::timer::tsc()}.wrapping_sub(idle_epoch);
                         let rate=unsafe {crate::timer::calibrated_tsc_rate()};
+                        events.report_latency(rate);
                         tasks.report_perf(crate::timer::pack_idle(idle.hlt_tsc,elapsed,rate));
                     }
                     Command::StressStat => {
@@ -659,7 +660,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             console.write(PROMPT);
                             if !manager.draw(f,frames.remaining()/256) {serial::line("WM_SELF_TEST_FAILED");crate::halt();}
                             if gpu.begin_compositor(&manager,width,height,frames.remaining()/256){gpu_cursor(&pointer);serial::line("VIRTIO_GPU_COMPOSITOR_READY_OK");}
-                    wm=Some(manager); serial::line("WM_LIVE_OPEN_OK");
+                    wm=Some(manager); serial::line("WM_LIVE_OPEN_OK"); tasks.report_gui_workers("OPEN");
                             if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
                             continue;
                         } else {console.line("Windows requires a 640x480 framebuffer.");}

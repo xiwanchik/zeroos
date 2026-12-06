@@ -101,6 +101,13 @@ with tempfile.TemporaryDirectory() as tmp:
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))
         if len(clocks)!=1 or len(ends)!=1 or len(perf)!=2:
             raise RuntimeError('missing scheduler measurements')
+        input_rows=list(re.finditer(r'(?m)^ZEROOS_P2_INPUT_LATENCY TYPE=(KEY|MOUSE) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+)\r?$',result))
+        if [row[1] for row in input_rows]!=['KEY','MOUSE']:
+            raise RuntimeError('missing input latency')
+        for row in input_rows:
+            n,total,p50,p95,p99=map(int,row.groups()[1:])
+            if not (16<=n==min(64,total) and 0<=p50<=p95<=p99 and p99>0 and row.start()<clocks[0].start()):
+                raise RuntimeError('invalid input latency: '+row[0])
         for index,row in enumerate(perf):
             cpu,apic,n,total,p50,p95,p99,elapsed,idle=map(int,row.groups())
             if not (clocks[0].start()<row.start()<ends[0].start() and cpu==index and apic==int(bsp_rows[0] if index==0 else ap_rows[0][0]) and 16<=n==min(64,total) and 0<=p50<=p95<=p99 and p99>0 and elapsed>0 and 1<=idle<=1000):
