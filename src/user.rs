@@ -123,13 +123,20 @@ unsafe extern "efiapi" fn user_pf() {
 // P1 resumable context: trusted BSP-only slices; IF=1 only for timed user tasks.
 // Hardware return frame follows the 15 saved GPRs. The FX image is aligned.
 // No suspended kernel frames: a slice returns to the caller before another runs.
+#[repr(C, align(64))]
+struct UserExtended([u8;832]);
 #[repr(C, align(16))]
-struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool }
+struct ResumeContext { frame: [u64; 20], fx: [u8; 512], timed: bool, extended: UserExtended }
+const _: () = {
+    assert!(core::mem::offset_of!(ResumeContext,fx)==160);
+    assert!(core::mem::offset_of!(ResumeContext,extended)==704);
+    assert!(core::mem::align_of::<ResumeContext>()==64);
+};
 static mut CONTEXT_YIELDED: u64 = 0;
 static mut CONTEXT_ENTRY_SP: u64 = 0;
 impl ResumeContext {
     fn new(entry: u64, stack: u64) -> Self {
-        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false };
+        let mut c = Self { frame: [0; 20], fx: [0; 512], timed: false, extended:UserExtended([0;832]) };
         c.frame[15..].copy_from_slice(&[entry, 0x33, 2, stack, 0x2b]);
         c.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         c.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -155,7 +162,16 @@ unsafe extern "efiapi" fn resume_enter(_context: *mut ResumeContext) {
         "pushfq", "push rbx", "push rbp", "push rdi", "push rsi",
         "push r12", "push r13", "push r14", "push r15",
         "sub rsp, 512", "fxsave64 [rsp]", "mov [rip + {saved}], rsp",
-        "mov rsi, rcx", "fxrstor64 [rsi + 160]", "sub rsp, 160",
+        "mov rsi, rcx",
+        // OSXSAVE is live only in the bounded, non-timed BSP probe. Keep the
+        // legacy saved RSP; place an aligned standard image immediately below.
+        "mov rax, cr4", "test eax, 0x40000", "jz 2f",
+        "lea r10, [rsp - 832]", "and r10, -64", "mov rsp, r10",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
+        "mov eax, 7", "xrstor64 [rsi + 704]", "jmp 3f",
+        "2:", "fxrstor64 [rsi + 160]",
+        "3:", "sub rsp, 160",
         "mov rdi, rsp", "mov ecx, 20", "cld", "rep movsq",
         "mov ax, 0x2b", "mov ds, ax", "mov es, ax",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
@@ -178,9 +194,15 @@ unsafe extern "efiapi" fn yield_finish() {
         "4:", "cmp qword ptr [rsp + 112], 61", "jne 5f", "mov qword ptr [rip + {yielded}], 4", "5:",
         "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
         "fxsave64 [rdi + 160]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 7f",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rdi + 704]", "7:",
         "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
-        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "mov rsp, [rip + {saved}]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 8f",
+        "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]", "8:",
+        "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "ud2",
         active = sym crate::cpu::ACTIVE_CONTEXT_SLOTS, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
@@ -202,13 +224,19 @@ unsafe extern "efiapi" fn user_timer_irq() {
         "test rdi, rdi", "je 9f",
         "lea rax, [rsp + 120]", "mov [rip + {entry_sp}], rax",
         "fxsave64 [rdi + 160]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 7f",
+        "mov eax, 7", "xor edx, edx", "xsave64 [rdi + 704]", "7:",
         "mov rsi, rsp", "mov ecx, 20", "cld", "rep movsq",
         "mov rax, qword ptr [rip + {base}]", "test rax, rax", "jz 2f",
         "mov dword ptr [rax + 0xb0], 0", "jmp 3f",
         "2:", "mov ecx, 0x80b", "xor eax, eax", "xor edx, edx", "wrmsr",
         "3:", "mov qword ptr [rip + {yielded}], 2",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
-        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "mov rsp, [rip + {saved}]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 8f",
+        "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]", "8:",
+        "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "ud2",
         active = sym crate::cpu::ACTIVE_CONTEXT_SLOTS, yielded = sym CONTEXT_YIELDED, saved = sym KERNEL_SP,
@@ -234,8 +262,23 @@ unsafe extern "efiapi" fn user_exit() {
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
         // TSS stack top is 16-byte aligned; hardware frame 40 + 15*8 = 160.
         // 32-byte EFI shadow space followed by an aligned 512-byte FX image.
-        "sub rsp, 544", "fxsave64 [rsp + 32]", "cld", "mov rcx, rax", "call {dispatch}",
-        "mov [rsp + 656], rax", "fxrstor64 [rsp + 32]", "add rsp, 544",
+        "sub rsp, 544", "fxsave64 [rsp + 32]", "cld", "mov rcx, rax",
+        "mov r10, cr4", "test r10d, 0x40000", "jz 5f",
+        // All user GPRs are already saved. RBX carries the original syscall
+        // stack across the EFI call; R11 temporarily preserves argument RDX.
+        "mov rbx, rsp", "lea r10, [rsp - 832]", "and r10, -64",
+        "mov rsp, r10", "sub rsp, 32",
+        "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
+        "mov r11, rdx", "mov eax, 7", "xor edx, edx",
+        "xsave64 [rsp + 32]", "mov rdx, r11",
+        // Deliberately clobber the probe register after saving it, so a
+        // missing restore cannot pass the returning-syscall test.
+        "vxorps ymm15, ymm15, ymm15",
+        "call {dispatch}", "mov [rbx + 656], rax",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [rsp + 32]",
+        "mov rsp, rbx", "jmp 6f",
+        "5:", "call {dispatch}", "mov [rsp + 656], rax",
+        "6:", "fxrstor64 [rsp + 32]", "add rsp, 544",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
         "2:", "mov [rip + {frame}], rdx", "mov rax, [rsp]", "mov [rip + {frame} + 8], rax",
@@ -244,7 +287,11 @@ unsafe extern "efiapi" fn user_exit() {
         "mov rax, [rsp + 32]", "mov [rip + {frame} + 32], rax",
         "mov [rip + {frame} + 40], rsp",
         "cld", "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
-        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "mov rsp, [rip + {saved}]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 8f",
+        "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]", "8:",
+        "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "ud2",
         frame = sym RETURN_FRAME, saved = sym KERNEL_SP, dispatch = sym syscall_dispatch,
@@ -377,7 +424,11 @@ unsafe extern "efiapi" fn process_fault_finish() {
         "mov rax, [rsp + 48]", "mov [rip + {record} + 40], rax",
         "mov [rip + {record} + 48], rsp", "mov rax, cr2", "mov [rip + {record} + 56], rax",
         "cld", "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
-        "mov rsp, [rip + {saved}]", "fxrstor64 [rsp]", "add rsp, 512",
+        "mov rsp, [rip + {saved}]",
+        "mov rax, cr4", "test eax, 0x40000", "jz 8f",
+        "lea r10, [rsp - 832]", "and r10, -64",
+        "mov eax, 7", "xor edx, edx", "xrstor64 [r10]", "8:",
+        "fxrstor64 [rsp]", "add rsp, 512",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         record = sym PROCESS_FAULT, saved = sym KERNEL_SP,
     );
@@ -405,6 +456,11 @@ impl Process {
         let apic = execution_apic_id();
         if self.state != ProcessState::Ready || read_active_context_slot(apic) != Some(0) { return false; }
         if context.as_ref().is_some_and(|c| !c.valid(self)) { return false; }
+        let cr4:u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nostack,preserves_flags));
+        // No non-resumable or timer-driven entry while extended user ABI is
+        // temporarily enabled. All normal tasks retain the existing ABI.
+        if cr4 & (1<<18)!=0 && !context.as_ref().is_some_and(|c| !c.timed) { return false; }
         let old = paging::current_cr3();
         let flags: u64;
         asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
@@ -967,6 +1023,49 @@ pub unsafe fn resume_context_self_test(frames: &mut crate::allocator::Frames) ->
     if !a.destroy(frames) || !b.destroy(frames) || frames.remaining() != before
         || paging::current_cr3() != kernel || read_active_context_slot(execution_apic_id()) != Some(0) { return false; }
     serial::line("USER_CONTEXT_RECLAIM_OK");
+    extended_resume_self_test(frames)
+}
+
+// Assembled from tests/user_xstate_payload.S. Trusted non-timed BSP only.
+const USER_XSTATE_PAYLOAD: &[u8] = &[0x48,0x8b,0x5c,0x24,0xf8,0xc4,0x61,0xf9,0x6e,0xfb,0xc4,0x43,0x05,0x18,0xff,0x01,0xb8,0x27,0x00,0x00,0x00,0xcd,0x80,0x48,0x39,0xd8,0x75,0x1b,0xe8,0x18,0x00,0x00,0x00,0xb8,0x18,0x00,0x00,0x00,0xcd,0x80,0xe8,0x0c,0x00,0x00,0x00,0x48,0x89,0xda,0xb8,0x3c,0x00,0x00,0x00,0xcd,0x80,0x0f,0x0b,0xc4,0x61,0xf9,0x7e,0xf8,0x48,0x39,0xd8,0x75,0xf4,0xc4,0x63,0x7d,0x19,0xf8,0x01,0xc4,0xe1,0xf9,0x7e,0xc0,0x48,0x39,0xd8,0x75,0xe4,0xc3];
+unsafe fn extended_resume_self_test(frames:&mut crate::allocator::Frames)->bool {
+    let before=frames.remaining();
+    let kernel=paging::current_cr3();
+    let mode=crate::runtime_context::user_probe_mode();
+    if mode==Some(1) { return true; }
+    if mode!=Some(2) { return false; }
+    // Allocate and construct private task contexts before enabling OSXSAVE.
+    let Some(mut a)=Process::create_payload(frames,81,USER_XSTATE_PAYLOAD) else { return false; };
+    let Some(mut b)=Process::create_payload(frames,97,USER_XSTATE_PAYLOAD) else { return false; };
+    if frames.remaining()!=before-12 || a.space.root==b.space.root
+        || a.space.pages.iter().any(|p|b.space.pages.contains(p)) { return false; }
+    let mut xa=ResumeContext::new(a.entry,a.space.stack_top);
+    let mut xb=ResumeContext::new(b.entry,b.space.stack_top);
+    let ok=crate::runtime_context::with_user_extended(|| {
+        let saved=|p:&Process,c:&ResumeContext| {
+            p.state==ProcessState::Ready && c.valid(p)
+                && c.frame[15]==p.space.code+40 && c.frame[18]==p.space.stack_top
+                && c.extended.0[512]&4!=0
+                && c.extended.0[400..408]==p.pid.to_le_bytes()
+                && c.extended.0[816..824]==p.pid.to_le_bytes()
+                && unsafe {read_volatile(addr_of!(CALLS))}==[1,0,0,0,0]
+        };
+        let exited=|p:&Process| {
+            let f=unsafe {read_volatile(addr_of!(RETURN_FRAME))};
+            p.state==ProcessState::Exited && f[0]==p.pid && f[1]==p.space.code+55
+                && f[2]==0x33 && f[3]==p.space.stack_top && f[4]==0x2b
+        };
+        unsafe {
+            a.execute_inner(Some(&mut xa)) && saved(&a,&xa)
+                && b.execute_inner(Some(&mut xb)) && saved(&b,&xb)
+                && a.execute_inner(Some(&mut xa)) && exited(&a)
+                && b.execute_inner(Some(&mut xb)) && exited(&b)
+        }
+    });
+    if !ok || !cpu::user_abi_bounded() || !a.destroy(frames) || !b.destroy(frames)
+        || frames.remaining()!=before || paging::current_cr3()!=kernel
+        || read_active_context_slot(execution_apic_id())!=Some(0) { return false; }
+    serial::line("ZEROOS_P2_USER_XSTATE_OK");
     true
 }
 

@@ -98,3 +98,12 @@ pub(crate) unsafe fn run(index: usize, id: u8, epoch: u64) -> bool {
 pub(crate) fn xstate_mode(index: usize) -> usize {
     LANES.get(index).map_or(0,|l| l.xstate.load(Ordering::Acquire))
 }
+
+// Boot diagnostic only, on BSP with IF=0 and no active runtime lane.
+// Separate capability proof before allocating/running the scoped user pair.
+pub(crate) unsafe fn user_probe_mode()->Option<usize> {
+    xstate_probe::run(0,0)
+}
+pub(crate) unsafe fn with_user_extended(work:impl FnOnce()->bool)->bool {
+    xstate_probe::with_extended(0,work)
+}

@@ -58,6 +58,12 @@ assert 'xstate_probe::with_extended(index,switch_round)' in runtime
 assert 'tag^phase as u64^0x8000_0000_0000_0000' in runtime
 assert all((tag+phase)!=(tag^phase^0x8000000000000000) for tag in (0x51ac000000000000,0x51ac000000010100) for phase in (1,2))
 assert 'ZEROOS_P2_XSTATE_SWITCH CPU=' in s and 'ZEROOS_P2_XSTATE_SWITCH CPU=' in linux
+# Scoped BSP Ring-3 probe is separate from timer/AP migration.
+user=(r/'src/user.rs').read_text()
+assert 'xrstor64 [rsi + 704]' in user and 'xsave64 [rdi + 704]' in user
+assert 'vxorps ymm15, ymm15, ymm15' in user and 'xrstor64 [rsp + 32]' in user
+assert 'c.extended.0[816..824]' in user and 'with_user_extended' in runtime
+assert 'ZEROOS_P2_USER_XSTATE_OK' in s and 'ZEROOS_P2_USER_XSTATE_OK' in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

@@ -72,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
             raise RuntimeError('invalid per-CPU XSAVE/AVX evidence: MODE=2 required')
         if re.findall(r'(?m)^ZEROOS_P2_XSTATE_SWITCH CPU=(\d+)\r?$', result)!=['0','1','0','1']:
             raise RuntimeError('missing real extended context switch evidence')
+        if result.splitlines().count('ZEROOS_P2_USER_XSTATE_OK')!=1:
+            raise RuntimeError('missing scoped BSP user XSAVE evidence')
         if re.findall(r'(?m)^SMP RUNTIME CONTEXT CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CONTEXT SWITCHES: (\d+)\r?$',result)!=['12','12'] or result.splitlines().count('SMP_RUNTIME_CONTEXT_OK')!=1:
             raise RuntimeError('invalid per-CPU runtime context evidence')
         if re.findall(r'(?m)^SMP RUNTIME ROUND CPUS: (\d+)\r?$',result)!=['2','2'] or re.findall(r'(?m)^SMP RUNTIME CHECKSUM: (\d+)\r?$',result)!=['1574096600', '8166883406'] or result.splitlines().count('SMP RUNTIME READY CPUS: 2')!=1 or result.splitlines().count('SMP_RUNTIME_PROBE_OK')!=1:

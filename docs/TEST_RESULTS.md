@@ -1,3 +1,9 @@
+# P2-RUNTIME-4d — scoped BSP user extended context candidate
+
+4c manually accepted (93510f8): ZeroOS-logs-20261206-073432.zip, FULL 6/6, 14 real switch rows, Rust release 15.29 s, smoke 265.71 s, six unchanged NVMe hashes. Candidate exercises two independent non-timed user address spaces, returning syscall with deliberate YMM clobber, alternate yield/resume and exact exit. Extended state stays scoped; ordinary user ABI and AP paths unchanged. No new Rust or QEMU result claimed.
+
+---
+
 # P2-RUNTIME-4c — real cooperative extended context candidate
 
 Accepted manual 4b (456ca19): ZeroOS-logs-20261206-072352.zip, FULL 6/6, 14 MODE=2 and 14 MODE=1 CPU-round rows, Rust 17.15 s, smoke 283.63 s, six unchanged NVMe hashes. Candidate exercises XSAVE/XRSTOR inside existing kernel stack switch on each CPU under bounded mask 7, with YMM15 lower/upper tag checks and separate host evidence. Normal profile uses original legacy path; previous standalone probe retained. Ring 3, IRQs and user migration unchanged. New runtime evidence pending.
