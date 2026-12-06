@@ -210,6 +210,7 @@ def exercise(port, log):
             for pid in (1004,1005):wait_guest(f'TASK TIMER PROGRESS: {pid}')
             keyseq((*'ps','ret'))
             for pid in (1004,1005):wait_guest(f'TASK {pid} READY')
+            wait_guest('ZEROOS_P2_KEYBOARD_IRQ_USER_OK')
             for pid in (1004,1005):
                 keyseq((*'kill','spc',*str(pid),'ret'));wait_guest(f'TASK {pid} CANCELLED')
             keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',3)

@@ -156,6 +156,9 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     serial::line(if ps2 { "TERMINAL_PS2_READY" } else { "TERMINAL_PS2_UNAVAILABLE" });
     let mouse_ready = ps2 && keyboard::init_mouse();
     serial::line(if mouse_ready { "MOUSE_PS2_READY" } else { "MOUSE_PS2_UNAVAILABLE" });
+    if ps2 && !keyboard::enable_irq() {
+        serial::line("KEYBOARD_IRQ_SELF_TEST_FAILED");crate::halt();
+    }
     let mut keys = keyboard::Decoder::new();
     let mut mouse_decoder = mouse::Decoder::new();
     let mut console = Console::new(frame);

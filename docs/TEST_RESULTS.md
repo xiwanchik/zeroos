@@ -1,3 +1,9 @@
+# P2-RUNTIME-5a — hardware keyboard IRQ candidate
+
+4k-fix1 accepted (a1b65a7), ZeroOS-logs-20261206-165126.zip, FULL 6/6, 14.81 s build, 267.10 s smoke, three XSAVE audit passes, six initial ELF validations and unchanged NVMe hashes. Candidate routes Q35 GSI1 through IOAPIC to BSP, IRQ handler queues raw bytes and acknowledges LAPIC without SIMD, mouse retains polling. QMP requires real IRQ delivery during timed user execution; no overflow allowed. Rust/QEMU qualification pending. P2 remains open.
+
+---
+
 # P2-RUNTIME-4k-fix1 — repair initial XSAVE ELF audit
 
 4k FAIL (6ab90bd), ZeroOS-logs-20261206-163818.zip: FULL 3/6, build 13.89 s, smoke 368.90 s. All normal PASS and six unchanged NVMe hashes; all AVX diagnostic VMs fail after mixed TaskTable success, before runtime ELF marker. Actual failing assertion not known. Candidate uses explicit initial XSAVE state, scalar comparison of all saved YMM qwords and FP control defaults, and actual return/fault tracing. Both assemblers produced identical 328 bytes and no relocations. No new Rust/QEMU results claimed. Retain all original gates.

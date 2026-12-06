@@ -43,6 +43,9 @@ $displayHelp = & $pair.Qemu -display help
 if ($LASTEXITCODE -ne 0 -or ($displayHelp -join "`n") -notmatch '(?m)^\s*sdl\s*$') { throw 'QEMU SDL backend unavailable; no fallback.' }
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
 function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode) {
+    if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_KEYBOARD_IRQ_READY\r?$').Count -ne 1 -or
+        [regex]::Matches($Data,'(?m)^ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK\r?$').Count -ne 1 -or
+        $Data -match 'ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW') {return $false}
     $xs = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE CPU=([0-9]+) MODE=([12])\r?$'))
     if ($xs.Count -ne (2*$Cpus)) { return $false }
     $xsMode = $xs[0].Groups[2].Value

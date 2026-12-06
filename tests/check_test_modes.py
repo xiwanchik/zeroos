@@ -33,7 +33,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -115,6 +115,17 @@ assert 'image[512]&!7!=0' in xs_source and 'image[513..576]' in xs_source
 assert 'valid_xsave_image(&self.extended.0)' in user
 assert 'valid_xsave_image(&xs.0)' in ap and 'valid_xsave_image(&image.0)' in ap
 assert 'ZEROOS_P2_XSTATE_AUDIT_OK' in s and 'ZEROOS_P2_XSTATE_AUDIT_OK' in linux
+# Hardware keyboard path has exactly one live keyboard consumer.
+keyboard=(r/'src/keyboard.rs').read_text()
+assert 'io_write(0x12,(1<<16)|IRQ_VECTOR as u32)' in keyboard
+assert 'io_write(0x13,destination)' in keyboard
+assert 'io_write(0x12,IRQ_VECTOR as u32)' in keyboard
+assert 'test byte ptr [rsp + 56],3' in keyboard
+assert 'if status&0x21!=0x21 {return None;}' in keyboard
+assert 'keyboard::enable_irq()' in (r/'src/terminal.rs').read_text()
+assert 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK' in q and 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK' in (r/'tests/qmp_input.py').read_text()
+for marker in ('ZEROOS_P2_KEYBOARD_IRQ_READY','ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK','ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW'):
+    assert marker in s and marker in linux
 # Model exact two-round evidence; reject fallback, mixed, missing or wrong CPU rows.
 def xstate_valid(rows, cpus, mode):
     return rows==[(i,mode) for _ in range(2) for i in range(cpus)]

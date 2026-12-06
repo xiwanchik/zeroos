@@ -73,6 +73,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('s','p','a','w','n','p','ret'); Wait-Guest "TASK TIMER SPAWN: $Second"
             Wait-Guest "TASK TIMER PROGRESS: $First"; Wait-Guest "TASK TIMER PROGRESS: $Second"
             Send-Keys @('p','s','ret'); Wait-Guest "TASK $First READY"; Wait-Guest "TASK $Second READY"
+            Wait-Guest 'ZEROOS_P2_KEYBOARD_IRQ_USER_OK'
             foreach ($pidToKill in @($First,$Second)) {
                 $keys = @('k','i','l','l','spc') + @(([string]$pidToKill).ToCharArray() | ForEach-Object { [string]$_ }) + @('ret')
                 Send-Keys $keys; Wait-Guest "TASK $pidToKill CANCELLED"

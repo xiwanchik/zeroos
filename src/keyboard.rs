@@ -1,5 +1,88 @@
-//! QEMU Q35 PS/2 keyboard, polled with interrupts disabled. No USB support.
-use core::arch::asm;
+//! QEMU Q35 PS/2 keyboard via BSP IRQ1. Mouse still polled until 5b.
+use core::{arch::{asm,naked_asm,x86_64::__cpuid},ptr::{addr_of,read_volatile,write_volatile},sync::atomic::{AtomicU64,Ordering}};
+const IRQ_VECTOR:u8=0x55;
+const IOAPIC:u64=0xfec0_0000;
+const CAPACITY:u64=128;
+// Single producer (BSP IRQ1) and single consumer (BSP with IF=0).
+static HEAD:AtomicU64=AtomicU64::new(0);
+static TAIL:AtomicU64=AtomicU64::new(0);
+static DROPS:AtomicU64=AtomicU64::new(0);
+static USER_HITS:AtomicU64=AtomicU64::new(0);
+static mut RAW:[u16;128]=[0;128];
+static mut LIVE_REPORTED:bool=false;
+static mut USER_REPORTED:bool=false;
+
+// No Rust call, no SIMD, no user memory access, preserve every changed GPR.
+// Read only keyboard OBF; never steal the auxiliary channel's byte.
+// DPL=0 hardware gate, no error code, CS at original RSP+8.
+#[unsafe(naked)]
+unsafe extern "efiapi" fn keyboard_irq() {
+    naked_asm!(
+        "push rax","push rcx","push rdx","push r8","push r9","push r10",
+        "mov dx,0x64","in al,dx","test al,1","jz 4f",
+        "test al,0x20","jnz 4f","mov r8b,al",
+        "mov dx,0x60","in al,dx","movzx ecx,al",
+        "test r8b,0xc0","jz 1f","or ecx,0x100","1:",
+        "mov rax,[rip + {head}]","mov r9,rax","sub r9,[rip + {tail}]",
+        "cmp r9,128","jae 3f","and eax,127",
+        "lea r10,[rip + {raw}]","mov [r10 + rax*2],cx",
+        "inc qword ptr [rip + {head}]",
+        "test byte ptr [rsp + 56],3","jz 4f",
+        "inc qword ptr [rip + {user}]","jmp 4f",
+        "3:","inc qword ptr [rip + {drops}]",
+        "4:","mov rax,[rip + {base}]","test rax,rax","jz 5f",
+        "mov dword ptr [rax + 0xb0],0","jmp 6f",
+        "5:","mov ecx,0x80b","xor eax,eax","xor edx,edx","wrmsr",
+        "6:","pop r10","pop r9","pop r8","pop rdx","pop rcx","pop rax","iretq",
+        head=sym HEAD,tail=sym TAIL,raw=sym RAW,drops=sym DROPS,user=sym USER_HITS,
+        base=sym crate::timer::MMIO_BASE,
+    );
+}
+
+// Fixed Q35 GSI1, active-high edge-triggered, physical BSP destination.
+// Only the verified firmware identity mapping is used. No new MMIO alias,
+// no changes to other redirection entries, and IRQ12 remains masked at i8042.
+unsafe fn io_read(reg:u32)->u32 {
+    write_volatile(IOAPIC as *mut u32,reg);
+    read_volatile((IOAPIC+0x10) as *const u32)
+}
+unsafe fn io_write(reg:u32,value:u32) {
+    write_volatile(IOAPIC as *mut u32,reg);
+    write_volatile((IOAPIC+0x10) as *mut u32,value);
+}
+pub fn enable_irq()->bool {
+    unsafe {
+        if !crate::cpu::owns_runtime_idt(0) || !crate::paging::identity_writable(IOAPIC)
+            || !crate::paging::identity_writable(IOAPIC+0x10) {
+            crate::serial::line("KEYBOARD IRQ: IOAPIC mapping unavailable");return false;
+        }
+        let version=io_read(1);
+        if version==0 || version==u32::MAX || (version>>16)&0xff<1 {
+            crate::serial::line("KEYBOARD IRQ: invalid IOAPIC version");return false;
+        }
+        // Mask first; destination and vector are installed before unmask.
+        io_write(0x12,io_read(0x12)|(1<<16));
+        crate::cpu::install_irq(IRQ_VECTOR,keyboard_irq);
+        let destination=__cpuid(1).ebx & 0xff00_0000;
+        io_write(0x13,destination);
+        io_write(0x12,(1<<16)|IRQ_VECTOR as u32);
+        if io_read(0x13)&0xff00_0000!=destination || io_read(0x12)&0x1afff!=((1<<16)|IRQ_VECTOR as u32) {
+            crate::serial::line("KEYBOARD IRQ: route readback failed");return false;
+        }
+        // Initialization commands still run with interrupts off. After this
+        // configuration write, only the IRQ consumes live keyboard bytes.
+        if !send(0x64,0x20) {return false;}
+        let Some(config)=response_from(false) else {return false;};
+        if !send(0x64,0x60) || !send(0x60,(config|1)&!2) {return false;}
+        io_write(0x12,IRQ_VECTOR as u32);
+        if io_read(0x12)&0x1afff!=IRQ_VECTOR as u32 {
+            io_write(0x12,(1<<16)|IRQ_VECTOR as u32);return false;
+        }
+        crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_READY");
+        true
+    }
+}
+
 const WAIT: usize = 200_000;
 unsafe fn input(port: u16) -> u8 {
     let value: u8;
@@ -66,12 +149,34 @@ pub fn init_mouse() -> bool {
         ok
     }
 }
-// Returns (auxiliary channel, byte, valid). Only this function consumes live input.
-pub fn poll_byte() -> Option<(bool, u8, bool)> {
+// BSP with IF=0. Keyboard is dequeued, never polled from the data port.
+// The auxiliary channel stays on the existing polling path until 5b.
+pub fn poll_byte() -> Option<(bool,u8,bool)> {
     unsafe {
-        let status = input(0x64);
-        if status & 1 == 0 { return None; }
-        Some((status & 0x20 != 0, input(0x60), status & 0xc0 == 0))
+        if DROPS.swap(0,Ordering::Relaxed)!=0 {
+            TAIL.store(HEAD.load(Ordering::Acquire),Ordering::Release);
+            crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_OVERFLOW");
+            return Some((false,0,false));
+        }
+        let tail=TAIL.load(Ordering::Relaxed);
+        if tail!=HEAD.load(Ordering::Acquire) {
+            let item=read_volatile(addr_of!(RAW).cast::<u16>().add((tail%CAPACITY) as usize));
+            TAIL.store(tail.wrapping_add(1),Ordering::Release);
+            if item&0x100==0 {
+                if !LIVE_REPORTED {
+                    LIVE_REPORTED=true;
+                    crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_LIVE_OK");
+                }
+                if !USER_REPORTED && USER_HITS.load(Ordering::Relaxed)!=0 {
+                    USER_REPORTED=true;
+                    crate::serial::line("ZEROOS_P2_KEYBOARD_IRQ_USER_OK");
+                }
+            }
+            return Some((false,item as u8,item&0x100==0));
+        }
+        let status=input(0x64);
+        if status&0x21!=0x21 {return None;}
+        Some((true,input(0x60),status&0xc0==0))
     }
 }
 pub struct Decoder { shift: u8, caps: bool, extended: bool, pause: u8 }
