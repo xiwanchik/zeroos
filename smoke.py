@@ -146,6 +146,36 @@ with tempfile.TemporaryDirectory() as tmp:
                 reclaim=list(re.finditer(rf'(?m)^TASK AP RECLAIM_OK PID={waiter}\r?$',result))
                 if len(ap_block)!=1 or len(ap_exit)!=1 or len(reclaim)!=1 or not (block.start()<ap_block[0].start()<submit.start() and exit_row.start()<ap_exit[0].start()<reclaim[0].start() and ap_block[0][1]==block[1] and int(ap_block[0][2])!=int(bsp_rows[0]) and ap_block[0][2]==ap_exit[0][1] and ap_block[0][3]==ap_exit[0][2]=='2'):
                     raise RuntimeError('invalid AP I/O wait lease evidence')
+        old,new=1024,1025
+        patterns=(
+            rf'ZEROOS_P3_IO_CANCEL_BEGIN PID={old} FREE=([1-9]\d*)',
+            rf'ZEROOS_P3_IO_BLOCK PID={old} TOKEN=([1-9]\d*) SLICES=0',
+            rf'ZEROOS_P3_IO_SUBMIT PID={old} TOKEN=([1-9]\d*) CID=(\d+)',
+            rf'ZEROOS_P3_IO_CANCEL_REAP PID={old} TOKEN=([1-9]\d*) CID=(\d+) FREE=([1-9]\d*) NEXT={new}',
+            rf'ZEROOS_P3_IO_BLOCK PID={new} TOKEN=([1-9]\d*) SLICES=0',
+            rf'ZEROOS_P3_IO_COMPLETE PID={old} TOKEN=([1-9]\d*) CID=(\d+) FNV32=86269381',
+            rf'ZEROOS_P3_IO_STALE_REJECT PID={old} TOKEN=([1-9]\d*) NEXT={new} NEXT_TOKEN=([1-9]\d*)',
+            rf'ZEROOS_P3_IO_SUBMIT PID={new} TOKEN=([1-9]\d*) CID=(\d+)',
+            rf'ZEROOS_P3_IO_COMPLETE PID={new} TOKEN=([1-9]\d*) CID=(\d+) FNV32=86269381',
+            rf'ZEROOS_P3_IO_WAKE PID={new} TOKEN=([1-9]\d*) RESULT=86269381 SLICES=0',
+            rf'TASK ELF EXIT: {new} STATUS: 86269381',
+            r'ZEROOS_P3_IO_CANCEL_CLEAN FREE=([1-9]\d*)',
+        )
+        rows=[]
+        for pattern in patterns:
+            hits=list(re.finditer(r'(?m)^'+pattern+r'\r?$',result))
+            if len(hits)!=1 or (rows and hits[0].start()<=rows[-1].start()):
+                raise RuntimeError('invalid cancellation evidence: '+pattern)
+            rows.append(hits[0])
+        old_token,new_token=rows[1][1],rows[4][1]
+        if not (old_token!=new_token and rows[6][2]==new_token and
+                rows[0][1]==rows[3][3]==rows[11][1] and rows[2][2]==rows[3][2] and
+                int(rows[5][2])==(int(rows[2][2])+32)%65536 and rows[5][2]==rows[7][2] and
+                int(rows[8][2])==(int(rows[7][2])+32)%65536 and
+                all(rows[i][1]==old_token for i in (2,3,5,6)) and all(rows[i][1]==new_token for i in (7,8,9)) and
+                not re.search(rf'(?m)^(?:ZEROOS_P3_IO_WAKE PID={old} |TASK (?:ELF|AP) EXIT: {old} )',result) and
+                re.search(r'TASK REAPED: 1\r?\n[\s\S]*TASK TABLE EMPTY',result[rows[10].start():rows[11].start()])):
+            raise RuntimeError('cancellation token, CID or reclaim mismatch')
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

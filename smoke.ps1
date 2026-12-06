@@ -260,6 +260,40 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
                     ($ExpectedXstateMode -and $apBlock[0].Groups[3].Value -cne $ExpectedXstateMode)) {return $false}
             }
         }
+        $old=$first+$count+2*$ioRuns; $new=$old+1
+        $patterns=@(
+            "ZEROOS_P3_IO_CANCEL_BEGIN PID=$old FREE=([1-9][0-9]*)",
+            "ZEROOS_P3_IO_BLOCK PID=$old TOKEN=([1-9][0-9]*) SLICES=0",
+            "ZEROOS_P3_IO_SUBMIT PID=$old TOKEN=([1-9][0-9]*) CID=([0-9]+)",
+            "ZEROOS_P3_IO_CANCEL_REAP PID=$old TOKEN=([1-9][0-9]*) CID=([0-9]+) FREE=([1-9][0-9]*) NEXT=$new",
+            "ZEROOS_P3_IO_BLOCK PID=$new TOKEN=([1-9][0-9]*) SLICES=0",
+            "ZEROOS_P3_IO_COMPLETE PID=$old TOKEN=([1-9][0-9]*) CID=([0-9]+) FNV32=86269381",
+            "ZEROOS_P3_IO_STALE_REJECT PID=$old TOKEN=([1-9][0-9]*) NEXT=$new NEXT_TOKEN=([1-9][0-9]*)",
+            "ZEROOS_P3_IO_SUBMIT PID=$new TOKEN=([1-9][0-9]*) CID=([0-9]+)",
+            "ZEROOS_P3_IO_COMPLETE PID=$new TOKEN=([1-9][0-9]*) CID=([0-9]+) FNV32=86269381",
+            "ZEROOS_P3_IO_WAKE PID=$new TOKEN=([1-9][0-9]*) RESULT=86269381 SLICES=0",
+            "TASK ELF EXIT: $new STATUS: 86269381",
+            'ZEROOS_P3_IO_CANCEL_CLEAN FREE=([1-9][0-9]*)'
+        )
+        $cancelRows=@();$last=-1
+        foreach ($pattern in $patterns) {
+            $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+            if ($hits.Count -ne 1 -or $hits[0].Index -le $last) {return $false}
+            $cancelRows+=$hits[0];$last=$hits[0].Index
+        }
+        $oldToken=$cancelRows[1].Groups[1].Value;$newToken=$cancelRows[4].Groups[1].Value
+        if ($oldToken -ceq $newToken -or $cancelRows[6].Groups[2].Value -cne $newToken -or
+            $cancelRows[0].Groups[1].Value -cne $cancelRows[3].Groups[3].Value -or
+            $cancelRows[0].Groups[1].Value -cne $cancelRows[11].Groups[1].Value -or
+            $cancelRows[2].Groups[2].Value -cne $cancelRows[3].Groups[2].Value -or
+            [int]$cancelRows[5].Groups[2].Value -ne (([int]$cancelRows[2].Groups[2].Value+32)%65536) -or
+            $cancelRows[5].Groups[2].Value -cne $cancelRows[7].Groups[2].Value -or
+            [int]$cancelRows[8].Groups[2].Value -ne (([int]$cancelRows[7].Groups[2].Value+32)%65536) -or
+            $Data -match ("(?m)^ZEROOS_P3_IO_WAKE PID=$old ") -or
+            $Data -match ("(?m)^TASK (ELF|AP) EXIT: $old ") -or
+            $Data.Substring($cancelRows[10].Index,$cancelRows[11].Index-$cancelRows[10].Index) -notmatch '(?s)TASK REAPED: 1\r?\n.*TASK TABLE EMPTY') {return $false}
+        foreach ($i in @(2,3,5,6)) {if ($cancelRows[$i].Groups[1].Value -cne $oldToken) {return $false}}
+        foreach ($i in @(7,8,9)) {if ($cancelRows[$i].Groups[1].Value -cne $newToken) {return $false}}
 
     }
     if ($effectiveMode -eq 'FULL') {

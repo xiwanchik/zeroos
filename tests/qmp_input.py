@@ -298,6 +298,14 @@ def exercise(port, log):
                 keyseq((*'reap','ret'));wait_guest('TASK REAPED: 2',reaps+1)
                 if on_ap: wait_guest(f'TASK AP RECLAIM_OK PID={waiter}')
                 keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
+            keyseq((*'iocancel','ret'));wait_guest('ZEROOS_P3_IO_CANCEL_BEGIN PID=1024')
+            wait_guest('ZEROOS_P3_IO_CANCEL_REAP PID=1024');wait_guest('ZEROOS_P3_IO_STALE_REJECT PID=1024')
+            wait_guest('TASK ELF EXIT: 1025 STATUS: 86269381')
+            data=log.read_text(encoding='ascii',errors='replace').splitlines()
+            reaps=data.count('TASK REAPED: 1');empty=data.count('TASK TABLE EMPTY')
+            keyseq((*'reap','ret'));wait_guest('TASK REAPED: 1',reaps+1)
+            keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
+            keyseq((*'iocheck','ret'));wait_guest('ZEROOS_P3_IO_CANCEL_CLEAN')
 
 
 

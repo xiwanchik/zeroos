@@ -179,6 +179,18 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Send-Keys @('i','o','w','a','i','t','a','p','ret')
                 Wait-Guest 'ZEROOS_P3_IO_AP_UNAVAILABLE'
             }
+            $old=$first+$count+2*$ioRuns; $new=$old+1
+            Send-Keys @('i','o','c','a','n','c','e','l','ret')
+            Wait-Guest "ZEROOS_P3_IO_CANCEL_BEGIN PID=$old"
+            Wait-Guest "ZEROOS_P3_IO_CANCEL_REAP PID=$old"
+            Wait-Guest "ZEROOS_P3_IO_STALE_REJECT PID=$old"
+            Wait-Guest "TASK ELF EXIT: $new STATUS: 86269381"
+            $data=Get-Content -LiteralPath $Log -Raw
+            $reaps=[regex]::Matches($data,'(?m)^TASK REAPED: 1\r?$').Count
+            $empties=[regex]::Matches($data,'(?m)^TASK TABLE EMPTY\r?$').Count
+            Send-Keys @('r','e','a','p','ret'); Wait-Guest 'TASK REAPED: 1' ($reaps+1)
+            Send-Keys @('p','s','ret'); Wait-Guest 'TASK TABLE EMPTY' ($empties+1)
+            Send-Keys @('i','o','c','h','e','c','k','ret'); Wait-Guest 'ZEROOS_P3_IO_CANCEL_CLEAN'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -230,7 +242,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             for ($i=0;$i -lt $ioRuns;$i++) {
                 if ([int]$ioSpawn[$i].Groups[1].Value -ne ([int]$admissions[-1].Groups[1].Value+2+2*$i)) {throw 'Stress preceding I/O PID mismatch'}
             }
-            $next=[int]$ioSpawn[-1].Groups[1].Value+1
+            $cancel=@([regex]::Matches($data,'(?m)^ZEROOS_P3_IO_CANCEL_BEGIN PID=([0-9]+) FREE=[0-9]+\r?$'))
+            if ($cancel.Count -ne 1 -or [int]$cancel[0].Groups[1].Value -ne ([int]$ioSpawn[-1].Groups[1].Value+1)) {throw 'Stress cancellation PID mismatch'}
+            $next=[int]$cancel[0].Groups[1].Value+2
             $base=Get-StressSnapshot
             if ($base.Rows.Count -ne 0) {throw 'Stress initial task table not empty'}
             $workerCount=[Math]::Min(3,$cpus)

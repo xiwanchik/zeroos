@@ -287,6 +287,14 @@ assert 'spawn_io_probe(frames,cmd==Command::IoWaitAp)' in terminal
 assert 'ZEROOS_P3_IO_AP_BLOCK PID=' in user and 'ZEROOS_P3_IO_AP_EXIT PID=' in user
 for marker in ('ZEROOS_P3_IO_AP_BLOCK PID=','ZEROOS_P3_IO_AP_EXIT PID=','ZEROOS_P3_IO_AP_UNAVAILABLE'):
     assert marker in s and marker in linux
+# P3.5c: cancel after actual submission, reclaim, reuse slot, reject stale completion.
+assert 'tasks.cancel(pid) || tasks.reap(frames)!=1' in terminal
+assert 'tasks.finish_io_wait(old,token,hash as u64)' in terminal
+assert 'tasks.finish_io_wait(new,token,hash as u64)' in terminal
+assert 'tasks.io_wait_request()!=Some((new,next_token))' in terminal
+assert 'frames.remaining()!=free || storage.async_active()' in terminal
+for marker in ('ZEROOS_P3_IO_CANCEL_BEGIN PID=','ZEROOS_P3_IO_CANCEL_REAP PID=','ZEROOS_P3_IO_STALE_REJECT PID=','ZEROOS_P3_IO_CANCEL_CLEAN FREE='):
+    assert marker in terminal and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp
