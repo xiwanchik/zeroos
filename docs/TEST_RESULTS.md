@@ -1,3 +1,11 @@
+# P3.3-fix1 — migration record framing
+
+P3.3 FAIL: 4409c7877fe45e485a7f4b6bd99499d68a29707c, ZeroOS-logs-20261207-012428.zip SHA256 98725ffc3aeec14678b398fe80cd4fe81089f57152dd3b582d9fdfd2b16f0730, CRC valid. FULL explicitly requested/effective 5/6 TCG, endurance=false, Rust release 16.81s. All three diagnostics contain ordered real NVMe error SC=128 CID=1 (raw CQ status 2164326401, SQ 65537), error stop, successful read, expected timeout and deadline=3000ms, deadline stop and fresh split read. All six backing hashes unchanged, all VM stderr empty. Only 2-vCPU diagnostic failed; host storage/recovery/write/profile checks all True. Exact XSAVE migration regex finds five rows rather than six: first line is 'iZEROOS_P2_XSTATE_MIGRATION BSP_YIELD APIC=0 PID=46 GEN=6 ROOT=5607424 VALUE=46'. Remaining five rows and AP timer/migration OK present. Producer event() does not delimit an unfinished terminal echo. This demonstrates at least one failing strict regression gate, not evidence of failed NVMe recovery.
+
+P3.3-fix1 candidate: emit a fresh serial line at the shared migration event producer before each record, preserving exact marker content and all six-row checks. Add host mismatch diagnostics and static producer contract; no changes to NVMe logic, no relaxation of FULL gates, no endurance repetition. Rust/QEMU pending. P3.3 remains unaccepted until FULL.
+
+---
+
 # P3.3 — error and deadline reset qualification
 
 P3.2 accepted: c2020a212e183afc04177c1e2a376c51cb8640c9, ZeroOS-logs-20261207-010652.zip SHA256 a0c3db6e6b7aae3fd6d9a025893387d5be8b41906e7962f951aa8778fa2a8d6a, CRC valid. FULL explicitly requested/effective 6/6 TCG, endurance=false, Rust release 16.49s, smoke 381.34s. Exact real split markers in all 3 diagnostic profiles, seven original read commands and CQ head3, all 39 persistent session rows and 27 reuse rows with exact CID/head/phase and six diagnostic stopped write/readback sessions per profile. Six unchanged NVMe hashes, six empty VM stderr, no timeout/overflow/self-test failure. EFI SHA256 C4C319A4FF865EE8E979C600120E0A563C3A89062B5C095027EBE1D987B7E605. WHPX skipped prior FAIL_WARNINGS, existing unused_unsafe user.rs:644. No new endurance claim.

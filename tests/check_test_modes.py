@@ -91,6 +91,10 @@ assert 'start_ap_user_slice(index,extended_slice_irq)' in ap and 'slices!=4' in 
 assert 'ZEROOS_P2_XSTATE_AP_TIMER' in s and 'ZEROOS_P2_XSTATE_AP_TIMER' in linux
 assert 'xrstor64 [r8]' in ap and 'with_ap_extended(index' in ap
 assert 'ZEROOS_P2_XSTATE_MIGRATION_OK' in s and 'ZEROOS_P2_XSTATE_MIGRATION_OK' in linux
+# Migration records must start on a fresh line even during keyboard echo.
+event_body=migration.split('fn event(name:&str, lease:ExecutionLease, progress:u64) {',1)[1].split('impl TaskTable',1)[0]
+assert event_body.index('serial::line("");')<event_body.index('serial::write(if lease.pid==EXTENDED_PID')
+assert 'XSAVE migration evidence mismatch' in s
 # Mixed TaskTable dispatch owns the mode scope and legacy tasks cannot enter it.
 assert 'if extended != context.as_ref().is_some_and(|c| c.use_xsave)' in user
 assert 'let executed = if c.use_xsave' in user

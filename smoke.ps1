@@ -265,7 +265,10 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
     $migrationRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_MIGRATION ([A-Z_]+) APIC=([0-9]+) PID=46 GEN=([0-9]+) ROOT=([0-9]+) VALUE=([0-9]+)\r?$'))
     $apTimerRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P2_XSTATE_AP_TIMER APIC=([0-9]+) PID=46 SLICES=([0-9]+)\r?$'))
     if ($ExpectedXstateMode -ceq '2' -and $Cpus -gt 1) {
-        if ($migrationXs -ne 1 -or $migrationRows.Count -ne 6) { return $false }
+        if ($migrationXs -ne 1 -or $migrationRows.Count -ne 6) {
+            Write-Host "XSAVE migration evidence mismatch: OK=$migrationXs rows=$($migrationRows.Count), expected 1/6"
+            return $false
+        }
         $events = @($migrationRows | ForEach-Object {$_.Groups[1].Value})
         $values = @($migrationRows | ForEach-Object {$_.Groups[5].Value})
         if (($events -join ',') -cne 'BSP_YIELD,BSP_ACK,AP_POST,AP_EXIT,AP_ACK,RECLAIM' -or ($values -join ',') -cne '46,0,0,46,0,6') {return $false}

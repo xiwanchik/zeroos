@@ -17,6 +17,9 @@ pub(crate) struct MigrationProbe {
 }
 
 fn event(name:&str, lease:ExecutionLease, progress:u64) {
+    // The terminal can have echoed an unfinished command on COM1.
+    // Begin every qualification record on its own line.
+    serial::line("");
     serial::write(if lease.pid==EXTENDED_PID {"ZEROOS_P2_XSTATE_MIGRATION "} else {"ZEROOS_P2_MIGRATION "}); serial::write(name);
     for (label,n) in [(" APIC=",lease.apic_id as u64),(" PID=",lease.pid),
         (" GEN=",lease.generation),(" ROOT=",lease.root),(" VALUE=",progress)] {
