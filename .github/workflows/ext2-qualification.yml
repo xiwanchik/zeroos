@@ -1,0 +1,56 @@
+name: ZeroOS ext2 offline qualification
+on:
+  push:
+    branches:
+      - manual/p3-9c-sync
+    paths:
+      - '.github/workflows/ext2-qualification.yml'
+      - 'tests/ext2-external.img'
+      - 'tests/nvme-ext2-test.img.gz'
+      - 'tests/check_ext2_fsck.sh'
+      - 'tests/check_ext2_external.py'
+      - 'tests/p03-baseline.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned external fixture and NVMe partition
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/SOURCE_COMMIT.txt
+          python3 tests/check_ext2_external.py | tee evidence/raw-audit.txt
+          python3 - <<'PY' | tee evidence/partition-check.txt
+          import gzip, hashlib, json, pathlib
+          p=pathlib.Path('tests/ext2-external.img')
+          expected='3a72648edd903ac65b8d951d89a9d355261ac3f10123fa57a0b2c5a0bd829e69'
+          data=p.read_bytes()
+          assert len(data)==1048576 and hashlib.sha256(data).hexdigest()==expected
+          with gzip.open('tests/nvme-ext2-test.img.gz','rb') as f:
+              image=f.read(74727937)
+          assert len(image)==74727936
+          pin=json.loads(pathlib.Path('tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
+          assert hashlib.sha256(image).hexdigest().upper()==pin.upper()
+          assert image[143872*512:145920*512]==data
+          print('PASS: external filesystem equals pinned NVMe fifth partition byte for byte')
+          PY
+      - name: Run independent read-only e2fsck
+        run: |
+          set -euo pipefail
+          command -v e2fsck
+          e2fsck -V 2>&1 | tee evidence/e2fsck-version.txt
+          sh tests/check_ext2_fsck.sh 2>&1 | tee evidence/e2fsck.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zeroos-ext2-offline-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
