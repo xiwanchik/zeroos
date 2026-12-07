@@ -1,0 +1,57 @@
+name: ZeroOS Graphify
+on:
+  push:
+    branches:
+      - manual/p3-9c-sync
+    paths:
+      - 'src/**'
+      - 'apps/**'
+      - 'tests/**'
+      - 'docs/**'
+      - '**.ps1'
+      - '**.py'
+      - '**.toml'
+      - '.graphifyignore'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zeroos-graphify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GRAPHIFY_BACKEND: none
+      GRAPHIFY_QUERY_LOG_DISABLE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Graphify
+        run: python -m pip install 'graphifyy==0.9.127'
+      - name: Extract local code graph
+        run: graphify extract . --code-only
+      - name: Verify graph and record provenance
+        run: |
+          test -s graphify-out/graph.json
+          python -m json.tool graphify-out/graph.json > /dev/null
+          git rev-parse HEAD > graphify-out/SOURCE_COMMIT.txt
+          python -m pip show graphifyy > graphify-out/GRAPHIFY_VERSION.txt
+          sha256sum graphify-out/graph.json > graphify-out/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zeroos-graphify-${{ github.sha }}
+          path: |
+            graphify-out/graph.json
+            graphify-out/GRAPH_REPORT.md
+            graphify-out/graph.html
+            graphify-out/SOURCE_COMMIT.txt
+            graphify-out/GRAPHIFY_VERSION.txt
+            graphify-out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
