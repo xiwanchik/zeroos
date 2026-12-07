@@ -312,6 +312,12 @@ assert 'self.cache[slot]=CacheEntry{lba,bytes}' in nvme
 assert 'storage.cache_probe()' in terminal
 for marker in ('ZEROOS_P3_CACHE_BEGIN CID=','ZEROOS_P3_CACHE_READ INDEX=','ZEROOS_P3_CACHE_DMA_CMDS: ','ZEROOS_P3_CACHE_INVALIDATE CID=','ZEROOS_P3_CACHE_BOUNDS_OK','ZEROOS_P3_CACHE_DONE CID='):
     assert marker in nvme and marker in s and marker in linux
+# P3.6b: ordinary VFS sessions share the clean sector cache.
+assert "cache:Option<&'a mut [CacheEntry;CACHE_SLOTS]>" in nvme
+assert 'let cached=persistent && trace;' in nvme and 'if cached {backend.cache=Some(&mut self.cache);}' in nvme
+assert 'backend.logical_reads==backend.commands+backend.cache_hits' in nvme
+assert 'if self.cache.is_some() || lba!=self.write_target' in nvme
+assert 'ZEROOS_P3_VFS_CACHE REQUESTS=' in nvme and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in s and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

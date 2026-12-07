@@ -353,19 +353,28 @@ with tempfile.TemporaryDirectory() as tmp:
             last=rows[0].start()
         if result.splitlines().count('ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1')!=1:
             raise SystemExit('FAIL: real split NVMe read')
-        read_rows=re.findall(r'(?m)^ZEROOS_P3_NVME_READ_QUEUE REUSED=([01]) START_CID=(\d+) END_CID=(\d+) CMDS=(\d+) HEAD=(\d+) PHASE=([01])\r?$',result)
+        read_rows=list(re.finditer(r'(?m)^ZEROOS_P3_NVME_READ_QUEUE REUSED=([01]) START_CID=(\d+) END_CID=(\d+) CMDS=(\d+) HEAD=(\d+) PHASE=([01])\r?$',result))
+        quiet=list(re.finditer(r'(?m)^ZEROOS_P3_NVME_READ_QUIESCENT\r?$',result))
+        cache_rows=list(re.finditer(r'(?m)^ZEROOS_P3_VFS_CACHE REQUESTS=(\d+) HITS=(\d+) DMA=(\d+)\r?$',result))
+        dma_rows=list(re.finditer(r'(?m)^STORAGE LIVE DMA COMMANDS: (\d+)\r?$',result))
         expected=[0,1,1,1,1,0,1,0]
-        if len(read_rows)!=len(expected) or result.splitlines().count('ZEROOS_P3_NVME_READ_QUIESCENT')!=len(expected):
+        if len(read_rows)!=len(expected) or len(quiet)!=len(expected) or len(cache_rows)!=len(expected) or len(dma_rows)!=14:
             raise SystemExit('FAIL: persistent NVMe read sessions')
-        cid=0
-        for row,reuse_expected,commands in zip(read_rows,expected,[73,73,92,109,69,71,111,71]):
-            reused,start,end,n,head,phase=map(int,row)
+        cid,total_hits=0,0
+        matched=set()
+        for i,(row,reuse_expected,requests) in enumerate(zip(read_rows,expected,[73,73,92,109,69,71,111,71])):
+            reused,start,end,n,head,phase=map(int,row.groups())
+            c=cache_rows[i];logical,hits,commands=map(int,c.groups())
+            session_dma=[d for d in dma_rows if c.start()<d.start()<row.start()]
+            if logical!=requests or commands!=n or hits+n!=requests or len(session_dma)!=1 or int(session_dma[0][1])!=n or not c.start()<row.start()<quiet[i].start() or (i>0 and c.start()<=quiet[i-1].start()):
+                raise SystemExit('FAIL: VFS cache read accounting')
+            matched.add(session_dma[0].start());total_hits+=hits
             if not reuse_expected:
                 cid=0
-            if (reused,start,end,n,head,phase)!=(reuse_expected,cid,(cid+commands)%65536,commands,(cid+commands)%4,1-((cid+commands)//4)%2):
+            if (reused,start,end,head,phase)!=(reuse_expected,cid,(cid+n)%65536,(cid+n)%4,1-((cid+n)//4)%2):
                 raise SystemExit('FAIL: persistent NVMe queue continuity')
             cid=end
-        if len(re.findall(r"(?m)^STORAGE_LIVE_STOP_OK\r?$",result))!=6 or len(re.findall(r"(?m)^STORAGE LIVE DMA COMMANDS: [1-9][0-9]*\r?$",result))!=14:
+        if total_hits==0 or any(int(d[1])==0 for d in dma_rows if d.start() not in matched) or len(re.findall(r"(?m)^STORAGE_LIVE_STOP_OK\r?$",result))!=6:
             raise SystemExit("FAIL: runtime storage session accounting")
         if re.findall(r'(?m)^STORAGE LIVE DMA COMMANDS: ([0-9]+)\r?$',result)[:2]!=['72','70'] or 'STORAGE_WRITE_SELF_TEST_FAILED' in result or 'FILE_SAVE_SELF_TEST_FAILED' in result or 'SETTINGS_OPERATION_FAILED' in result or 'SETTINGS_SELF_TEST_FAILED' in result:
             raise SystemExit('FAIL: write session accounting')

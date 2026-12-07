@@ -104,12 +104,25 @@ unsafe fn stop_controller(regs:&MmioPage)->bool {
 unsafe fn reg64(regs: &MmioPage, offset: usize, value: u64) -> bool {
     regs.write32(offset,value as u32) && regs.write32(offset+4,(value>>32) as u32)
 }
-struct Nvme<'a> { regs:&'a MmioPage, db:&'a MmioPage, io:Queue, data:u64, commands:u32, failed:bool, write_target:u64 }
+struct Nvme<'a> { regs:&'a MmioPage, db:&'a MmioPage, io:Queue, data:u64, commands:u32, failed:bool, write_target:u64,
+    cache:Option<&'a mut [CacheEntry;CACHE_SLOTS]>, logical_reads:u32, cache_hits:u32 }
 impl Backend for Nvme<'_> {
     fn geometry(&self)->Geometry { Geometry { blocks:BLOCKS,block_bytes:512,max_transfer:2 } }
     fn read_raw(&mut self,lba:u64,count:u32,dst:&mut [u8])->Result<(),Error> {
         if self.failed { return Err(Error::Io); }
         if count==0 || count>2 || lba>=BLOCKS || u64::from(count)>BLOCKS-lba || dst.len()!=count as usize*512 { return Err(Error::Range); }
+        self.logical_reads+=1;
+        // A two-sector read is a hit only when both sectors are present.
+        // Partial hits preserve the existing one-command DMA transfer.
+        if let Some(cache)=self.cache.as_ref() {
+            if (0..u64::from(count)).all(|i|cache[cache_slot(lba+i)].lba==lba+i) {
+                for (i,chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    chunk.copy_from_slice(&cache[cache_slot(lba+i as u64)].bytes);
+                }
+                self.cache_hits+=1;
+                return Ok(());
+            }
+        }
         unsafe {
             for i in 0..PAGE { write_volatile((self.data+i) as *mut u8,0xa5); }
             self.commands+=1;
@@ -119,6 +132,13 @@ impl Backend for Nvme<'_> {
             }
             for (i,b) in dst.iter_mut().enumerate() { *b=byte(self.data,i as u64); }
         }
+        if let Some(cache)=self.cache.as_mut() {
+            for (i,chunk) in dst.chunks_exact(512).enumerate() {
+                let key=lba+i as u64;
+                let mut bytes=[0u8;512];bytes.copy_from_slice(chunk);
+                cache[cache_slot(key)]=CacheEntry{lba:key,bytes};
+            }
+        }
         Ok(())
     }
 }
@@ -126,7 +146,7 @@ impl WriteBackend for Nvme<'_> {
     fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),Error>{
         if self.failed {return Err(Error::Io);}
         // Only the explicitly selected fixture sector is writable.
-        if lba!=self.write_target || count!=1 {return Err(Error::Range);}
+        if self.cache.is_some() || lba!=self.write_target || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}
         unsafe {
             for i in 0..PAGE {write_volatile((self.data+i) as *mut u8,0xa5);}
@@ -140,7 +160,7 @@ impl WriteBackend for Nvme<'_> {
         Ok(())
     }
     fn flush_raw(&mut self)->Result<(),Error>{
-        if self.failed {return Err(Error::Io);}
+        if self.failed || self.cache.is_some() {return Err(Error::Io);}
         self.commands+=1;
         if !unsafe {self.io.submit(self.regs,self.db,command(0,1,0,0,0,0))}{self.failed=true;return Err(Error::Io);}
         Ok(())
@@ -186,7 +206,7 @@ unsafe fn open<'a>(regs:&'a MmioPage,db:&'a MmioPage,p:[u64;5])->Option<Nvme<'a>
         || !admin.submit(regs,db,command(1,0,iosq,1|((DEPTH-1)<<16),0x0001_0001,0)) { return None; }
     if admin.phase!=0 || admin.head!=1 { return None; }
     serial::line("NVME_IO_QUEUE_SELF_TEST_OK");
-    Some(Nvme { regs,db,io:Queue::new(iosq,iocq,1),data,commands:0,failed:false,write_target:u64::MAX })
+    Some(Nvme { regs,db,io:Queue::new(iosq,iocq,1),data,commands:0,failed:false,write_target:u64::MAX,cache:None,logical_reads:0,cache_hits:0 })
 }
 // Diagnostic only. Exercise a real controller error, followed by an
 // intentionally unserviced read deadline. Never send an out-of-range write.
@@ -335,6 +355,7 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
 pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool, cache:[CacheEntry;CACHE_SLOTS] }
 // Clean, direct-mapped, namespace-local sector cache; no dirty data.
 const CACHE_SLOTS:usize=8;
+fn cache_slot(lba:u64)->usize {(lba%CACHE_SLOTS as u64) as usize}
 #[derive(Clone,Copy)]
 struct CacheEntry {lba:u64,bytes:[u8;512]}
 impl CacheEntry {const EMPTY:Self=Self{lba:u64::MAX,bytes:[0;512]};}
@@ -394,6 +415,7 @@ impl Runtime {
     fn start_async_inner(&mut self,lbas:&[u64])->Result<u32,Error> {
         if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
         let mut list=[0u64;ASYNC_MAX];list[..lbas.len()].copy_from_slice(lbas);
+        if self.read_queue.is_none() {self.invalidate_cache();}
         let mut saved=self.read_queue.take();
         let mut request=None;
         let mapped=unsafe {
@@ -474,6 +496,7 @@ impl Runtime {
         })};
         if !mapped {
             self.failed=true;
+            self.invalidate_cache();
             let disabled=unsafe {pci::nvme_enable_dma(false)};
             self.error_probe_stopped=verified_error && stop_ok && disabled;
             if self.error_probe_stopped {
@@ -483,7 +506,7 @@ impl Runtime {
             return Err(Error::Io);
         }
         if state.done!=state.count {self.async_read=Some(state);return Ok(completed);}
-        if !unsafe {pci::nvme_enable_dma(false)} {self.failed=true;return Err(Error::Io);}
+        if !unsafe {pci::nvme_enable_dma(false)} {self.invalidate_cache();self.failed=true;return Err(Error::Io);}
         self.read_queue=Some(state.io);
         Ok(completed)
     }
@@ -504,6 +527,8 @@ impl Runtime {
         // Any reset/write session invalidates all clean entries before
         // access. Existing fixture writes retain FUA + explicit flush.
         if !persistent {self.invalidate_cache();}
+        if self.read_queue.is_none() {self.invalidate_cache();}
+        let cached=persistent && trace;
         let mut result=Err(E::Io);
         let mut transport_ok=false;
         let mut next_queue=None;
@@ -518,17 +543,28 @@ impl Runtime {
                 let backend=if reused {
                     let io=saved.take().unwrap();
                     if self.valid_read_queue(regs,&io) {
-                        Some(Nvme{regs,db,io,data:self.pages[4],commands:0,failed:false,write_target:u64::MAX})
+                        Some(Nvme{regs,db,io,data:self.pages[4],commands:0,failed:false,write_target:u64::MAX,cache:None,logical_reads:0,cache_hits:0})
                     } else {None}
                 } else {open(regs,db,self.pages)};
                 if let Some(mut backend)=backend {
                     backend.write_target=target;
+                    if cached {backend.cache=Some(&mut self.cache);}
                     let start=backend.io.cid;
                     if let Ok(mut dev)=Device::new(backend) {
                         result=operation(&mut dev);
                         let backend=dev.into_inner();
-                        transport_ok=!backend.failed && backend.commands>0 && backend.io.quiescent()
-                            && regs.read32(0x1c).is_some_and(|s|s&3==1);
+                        let accounted=if cached {
+                            backend.logical_reads>0
+                                && backend.logical_reads==backend.commands+backend.cache_hits
+                        } else {backend.commands>0};
+                        transport_ok=!backend.failed && accounted && backend.io.quiescent()
+                            && regs.read32(0x1c).is_some_and(|s|s&3==1)
+                            && backend.io.cid==(start+backend.commands)&0xffff;
+                        if cached {
+                            serial::write("ZEROOS_P3_VFS_CACHE REQUESTS=");serial::number(backend.logical_reads as u64);
+                            serial::write(" HITS=");serial::number(backend.cache_hits as u64);
+                            serial::write(" DMA=");serial::number(backend.commands as u64);serial::line("");
+                        }
                         if trace {log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);}
                         else {log("ZEROOS_P3_CACHE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
@@ -543,7 +579,7 @@ impl Runtime {
                 stop_controller(regs)
             });
             let disabled=pci::nvme_enable_dma(false);
-            if !mapped || !disabled || !transport_ok {self.failed=true;return Err(E::Io);}
+            if !mapped || !disabled || !transport_ok {self.invalidate_cache();self.failed=true;return Err(E::Io);}
         }
         if persistent {
             let Some((reused,start,end,commands,head,phase))=evidence else {self.failed=true;return Err(E::Io);};
@@ -566,13 +602,13 @@ impl Runtime {
         for entry in &mut self.cache {entry.lba=u64::MAX;}
     }
     fn cache_cid(&self)->u32 {self.read_queue.as_ref().map_or(0,|q|q.cid)}
-    // Opt-in raw-sector read-through API, BSP only. A hit does not map
+    // Raw-sector read-through API, BSP only. A hit does not map
     // MMIO or enable bus mastering. A miss publishes bytes only after
     // the real CQ acknowledgement, guard and DMA-disable checks.
     pub(crate) fn read_cached_sector(&mut self,lba:u64,out:&mut [u8;512])->Result<bool,Error> {
         if lba>=BLOCKS {return Err(Error::Range);}
         if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
-        let slot=(lba%CACHE_SLOTS as u64) as usize;
+        let slot=cache_slot(lba);
         if self.cache[slot].lba==lba {
             out.copy_from_slice(&self.cache[slot].bytes);
             return Ok(true);

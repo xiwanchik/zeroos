@@ -49,11 +49,14 @@ if ($LASTEXITCODE -ne 0 -or ($displayHelp -join "`n") -notmatch '(?m)^\s*sdl\s*$
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
 function Test-PersistentNvme([string]$Data,[bool]$Normal) {
     $expected=if ($Normal) {@(0,1,1,1,1)} else {@(0,1,1,1,1,0,1,0)}
-    $commands=if ($Normal) {@(89,73,73,92,109)} else {@(73,73,92,109,69,71,111,71)}
+    $requests=if ($Normal) {@(89,73,73,92,109)} else {@(73,73,92,109,69,71,111,71)}
     $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_NVME_READ_QUEUE REUSED=([01]) START_CID=([0-9]+) END_CID=([0-9]+) CMDS=([0-9]+) HEAD=([0-9]+) PHASE=([01])\r?$'))
     $quiet=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_NVME_READ_QUIESCENT\r?$'))
-    if ($rows.Count -ne $expected.Count -or $quiet.Count -ne $rows.Count) {return $false}
-    $cid=0
+    $cache=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_VFS_CACHE REQUESTS=([0-9]+) HITS=([0-9]+) DMA=([0-9]+)\r?$'))
+    $dma=@([regex]::Matches($Data,'(?m)^STORAGE LIVE DMA COMMANDS: ([0-9]+)\r?$'))
+    if ($rows.Count -ne $expected.Count -or $quiet.Count -ne $rows.Count -or $cache.Count -ne $rows.Count -or
+        $dma.Count -ne $(if ($Normal) {5} else {14})) {return $false}
+    $cid=0;$totalHits=0;$matched=@()
     for ($i=0;$i -lt $rows.Count;$i++) {
         $r=$rows[$i]
         $reuse=[int]$r.Groups[1].Value
@@ -61,12 +64,20 @@ function Test-PersistentNvme([string]$Data,[bool]$Normal) {
         if ($reuse -eq 0) {$cid=0}
         $start=[int]$r.Groups[2].Value; $end=[int]$r.Groups[3].Value
         $n=[int]$r.Groups[4].Value
-        if ($start -ne $cid -or $n -ne $commands[$i] -or $end -ne (($start+$n)%65536) -or
+        $c=$cache[$i];$h=[int]$c.Groups[2].Value
+        $sessionDma=@($dma|Where-Object {$_.Index -gt $c.Index -and $_.Index -lt $r.Index})
+        if ([int]$c.Groups[1].Value -ne $requests[$i] -or [int]$c.Groups[3].Value -ne $n -or
+            $h+$n -ne $requests[$i] -or $c.Index -ge $r.Index -or ($i -gt 0 -and $c.Index -le $quiet[$i-1].Index) -or
+            $sessionDma.Count -ne 1 -or [int]$sessionDma[0].Groups[1].Value -ne $n) {return $false}
+        $matched+=$sessionDma[0].Index
+        $totalHits+=$h
+        if ($start -ne $cid -or $end -ne (($start+$n)%65536) -or
             [int]$r.Groups[5].Value -ne ($end%4) -or [int]$r.Groups[6].Value -ne (1-[int]([Math]::Floor($end/4)%2)) -or
             $quiet[$i].Index -le $r.Index -or ($i -gt 0 -and $quiet[$i-1].Index -ge $r.Index)) {return $false}
         $cid=$end
     }
-    return $true
+    foreach ($d in $dma) {if ($d.Index -notin $matched -and [int]$d.Groups[1].Value -eq 0) {return $false}}
+    return ($totalHits -gt 0)
 }
 function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode) {
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P2_KEYBOARD_IRQ_READY\r?$').Count -ne 1 -or
@@ -579,7 +590,7 @@ foreach ($case in $cases) {
                     $data = [string](Get-Content -LiteralPath $log -Raw)
                     $serialLines = $data -split '\r?\n'
                     $unexpected = @($forbidden | Where-Object { $serialLines -ccontains $_ })
-                    $pass = ((Test-RuntimeSmp $data $case.Cpu $expectedXstateMode) -and (Test-PersistentNvme $data $true) -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 0 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [1-9][0-9]*\r?$').Count -eq 5 -and $unexpected.Count -eq 0 -and $data -notmatch 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED')
+                    $pass = ((Test-RuntimeSmp $data $case.Cpu $expectedXstateMode) -and (Test-PersistentNvme $data $true) -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 0 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [0-9]+\r?$').Count -eq 5 -and $unexpected.Count -eq 0 -and $data -notmatch 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED')
                     foreach ($phase in @('PCI_GPU','STORAGE','SMP','PROCESSES','TERMINAL')) {
                         $pass = ($pass -and [regex]::Matches($data,"(?m)^BOOT PROFILE $phase TSC: [1-9][0-9]*\r?$").Count -eq 1)
                     }
@@ -776,7 +787,7 @@ foreach ($case in $cases) {
                     $last=$rows[0].Index
                 }
                 $splitOk=([regex]::Matches($data,'(?m)^ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1\r?$').Count -eq 1)
-                $storageOk = ((Test-PersistentNvme $data $false) -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 6 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [1-9][0-9]*\r?$').Count -eq 14)
+                $storageOk = ((Test-PersistentNvme $data $false) -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 6 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [0-9]+\r?$').Count -eq 14)
                 $writeRows = @([regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: ([0-9]+)\r?$') | ForEach-Object { $_.Groups[1].Value })
                 $writeOk = ($writeRows.Count -eq 14 -and $writeRows[0] -eq '72' -and $writeRows[1] -eq '70' -and $data -notmatch 'STORAGE_WRITE_SELF_TEST_FAILED|FILE_SAVE_SELF_TEST_FAILED|SETTINGS_OPERATION_FAILED|SETTINGS_SELF_TEST_FAILED')
                 if ($effectiveMode -eq 'FAST') {
