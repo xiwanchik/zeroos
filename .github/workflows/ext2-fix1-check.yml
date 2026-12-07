@@ -1,0 +1,63 @@
+name: ZeroOS P3.9c fix1 independent check
+on:
+  push:
+    branches:
+      - manual/p3-9c-sync
+    paths:
+      - '.github/workflows/ext2-fix1-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reproduce exact one-byte fixture correction
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/SOURCE_COMMIT.txt
+          python3 - <<'PY' | tee evidence/fixture.txt
+          import pathlib,hashlib,gzip
+          p=pathlib.Path('tests/ext2-external.img')
+          b=bytearray(p.read_bytes())
+          assert hashlib.sha256(b).hexdigest()=='3a72648edd903ac65b8d951d89a9d355261ac3f10123fa57a0b2c5a0bd829e69'
+          image=bytearray(gzip.decompress(pathlib.Path('tests/nvme-ext2-test.img.gz').read_bytes()))
+          assert hashlib.sha256(image).hexdigest()=='c508aeeb17a281529a5a0b6c844530436876242b623ff1c9a3586a173fe56f79'
+          assert image[143872*512:145920*512]==b and b[4124]==21
+          b[4124]=0
+          image[143872*512+4124]=0
+          assert image[143872*512:145920*512]==b
+          assert hashlib.sha256(b).hexdigest()=='418c14f2adc6a52aeae5bd37ed8f3231ece1199683a1a8cbee6eb292f0a9b630'
+          assert hashlib.sha256(image).hexdigest()=='39b98992df46389a93b3658804dc8a72ae36a33c7b0690aa00482784e593f68e'
+          pathlib.Path('evidence/ext2-external.img').write_bytes(b)
+          print('PASS: exact corrected filesystem and NVMe SHA256 match candidate')
+          PY
+      - name: Require clean offline checker output
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cd evidence
+          e2fsck -V 2>&1 | tee e2fsck-version.txt
+          sha256sum ext2-external.img > before.sha256
+          e2fsck -fn ext2-external.img 2>&1 | tee e2fsck.txt
+          sha256sum -c before.sha256
+          awk '
+          /^e2fsck [0-9]/ { if (++header!=1) bad=1; next }
+          /^Pass [1-5]: Checking / { if (substr($0,6,1)!=++pass) bad=1; next }
+          /^ext2-external\.img: [0-9]+\/[0-9]+ files .* [0-9]+\/[0-9]+ blocks$/ { if (++summary!=1) bad=1; next }
+          /^$/ {next}
+          {bad=1}
+          END {exit !(header==1 && pass==5 && summary==1 && !bad)}' e2fsck.txt
+          echo 'PASS: no warnings or repair prompts; fixture unchanged' | tee verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zeroos-ext2-fix1-evidence-${{ github.sha }}
+          path: evidence/*.txt
+          if-no-files-found: error
+          retention-days: 30
