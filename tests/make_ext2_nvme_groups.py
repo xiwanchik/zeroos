@@ -39,7 +39,7 @@ def build():
 
 if __name__=='__main__':
     image=build()
-    pin=json.loads((r/'tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
+    pin='4FD448828F8ADF51B5A2EF11ABE46204907CBFB9444018E847D35B528C4608E6'
     assert sha(image).upper()==pin
-    (r/'tests/nvme-ext2-test.img.gz').write_bytes(gzip.compress(image,compresslevel=9,mtime=0))
+    (r/'tests/nvme-ext2-p3.9g.img.gz').write_bytes(gzip.compress(image,compresslevel=9,mtime=0))
     print('PASS: exact two-group NVMe fixture',sha(image))

@@ -1,3 +1,7 @@
+# Current manual qualification — P3.9i FULL 6/6 accepted
+
+P3.9j local bulk-file read-only candidate pending FULL. See docs/STATUS.md. Main and MASTER_ROADMAP unchanged.
+
 # Active candidate: P3.9c — external ext2 NVMe read-only
 
 Import ZIP into Developer, run SMART (FULL required), return logs. Host-only libext2fs generator and offline checker are under tests; no new runtime dependency. See docs/STATUS.md and docs/P3_RW_FILESYSTEM.md.

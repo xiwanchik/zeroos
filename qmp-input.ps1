@@ -63,7 +63,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
     if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
     Write-Host "QMP INPUT PACING hold=${keyHold}ms interval=${keyGap}ms"
     $pollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 100 } elseif ($Endurance -or $BenchmarkOnly -or $VerifyWhpx -or $env:ZEROOS_QMP_PREVIOUS_POLL -eq '1' -or $keyGap -ge 30) { 20 } else { 10 }
-    $waitStats = @{Calls=0;Polls=0;Milliseconds=0.0}
+    $waitStats = @{Calls=0;Polls=0;Reads=0;Milliseconds=0.0}
     $keyStats = @{Calls=0;RpcMs=0.0;SleepMs=0.0}
     $client = [System.Net.Sockets.TcpClient]::new()
     $keyWait = $null
@@ -106,11 +106,18 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         function Wait-Guest([string]$Marker, [int]$Occurrences = 1) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $waitStats.Calls++
+            $data = ''; $lastLength = -1
             try {
                 while ($timer.Elapsed.TotalSeconds -lt 10) {
-                    $data = ''
                     $waitStats.Polls++
-                    try { $data = Get-Content -LiteralPath $Log -Raw -ErrorAction Stop } catch {}
+                    try {
+                        $length = (Get-Item -LiteralPath $Log -ErrorAction Stop).Length
+                        if ($env:ZEROOS_QMP_PREVIOUS_LOG_READ -eq '1' -or $length -ne $lastLength) {
+                            $waitStats.Reads++
+                            $data = Get-Content -LiteralPath $Log -Raw -ErrorAction Stop
+                            $lastLength = $length
+                        }
+                    } catch { $data = ''; $lastLength = -1 }
                     if ($data -and $data.Contains($Marker)) {
                         if ($Occurrences -eq 1 -or [regex]::Matches($data, '(?m)^' + [regex]::Escape($Marker) + '\r?$').Count -ge $Occurrences) { return }
                     }
@@ -292,7 +299,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
             Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
             Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'; Wait-Guest 'ZEROOS_P3_FAT32_API_DONE'; Wait-Guest 'ZEROOS_P3_NTFS_API_DONE'; Wait-Guest 'ZEROOS_P3_EXFAT_API_DONE'
-            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
+            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -800,7 +807,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         if ($null -ne $keyWait) { $keyWait.Dispose() }
         $client.Dispose()
         ('{0} key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2} key_hold_ms={4} key_gap_ms={5} key_timer={6}' -f ([IO.Path]::GetFileName($Log)),$keyStats.Calls,$keyStats.RpcMs,$keyStats.SleepMs,$keyHold,$keyGap,$keyTimerMode) | Add-Content 'logs/test-timing.txt'
-        $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs)
+        $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4} guest_log_reads={5}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs,$waitStats.Reads)
         $line | Add-Content 'logs/test-timing.txt'
     }
 }

@@ -31,6 +31,6 @@ for b in data:h=((h^b)*16777619)&0xffffffff
 assert h==3103856341
 assert [u32(x) for x in [7*B+12,9*B+12,7*B+24,4*B+11*128+40,9*B+24]]==[2,11,12,9,33]
 s=(r/'src/ext2.rs').read_text();v=(r/'src/vfs.rs').read_text()
-for t in ('dirs[..depth].contains(&n)','dir_blocks[..depth].contains','if duplicate','if n!=parent','nested_test()?','for fault in 1..=6'):assert t in s
+for t in ('dirs[..depth].contains(&n)','dir_blocks[..seen_blocks].contains','if duplicate','if n!=parent','nested_test()?','for fault in 1..=6'):assert t in s
 assert 'name.split(\'/\').count()<=4' in v and 'fn nested_paths(&self)->bool{false}' in v and 'fn nested_paths(&self)->bool{true}' in s
 print('PASS: nested fixture, parent chain, complete payload, fault locations and bounded path policy')

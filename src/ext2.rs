@@ -3,6 +3,7 @@
 use crate::{block::{Backend,Device,Geometry,Error as BlockError},vfs::{Error,DirEntry,Filesystem,Vfs},serial};
 const B:u64=4096;
 const MAX_FILE_BLOCKS:usize=16;
+const MAX_DIR_BLOCKS:usize=4;
 fn u16at(b:&[u8],i:usize)->u16{u16::from_le_bytes([b[i],b[i+1]])}
 fn u32at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 fn read<Bk:Backend>(dev:&mut Device<Bk>,off:u64,out:&mut[u8])->Result<(),Error>{
@@ -62,7 +63,7 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         }
         if free_blocks!=u32at(&s,12) || free_inodes!=u32at(&s,16){return Err(Error::Format);}
         let mut fs=Self{dev,blocks,inodes,bpg,ipg,groups};
-        let root=fs.inode(2)?;if root.mode!=0x4000 || root.size!=B || root.used!=1{return Err(Error::Unsupported);}
+        let root=fs.inode(2)?;if root.mode!=0x4000 || root.size!=root.used as u64*B || root.used==0 || root.used>MAX_DIR_BLOCKS{return Err(Error::Unsupported);}
         Ok(fs)
     }
     fn bit(&mut self,block:u32,n:u32)->Result<bool,Error>{let mut byte=[0u8;1];read(self.dev,u64::from(block)*B+u64::from(n/8),&mut byte)?;Ok(byte[0]&(1u8<<(n%8))!=0)}
@@ -85,7 +86,7 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         let used=((size+B-1)/B) as usize;
         let indirect=u32at(&i,88);
         let extra=if used>12{1}else{0};
-        if mode==0x4000 && extra!=0{return Err(Error::Unsupported);}
+        if mode==0x4000 && (extra!=0 || used==0 || used>MAX_DIR_BLOCKS || size%B!=0){return Err(Error::Unsupported);}
         if u32at(&i,28)!=(used as u32+extra)*8{return Err(Error::Chain);}
         let mut blocks=[0u32;MAX_FILE_BLOCKS];
         for k in 0..12{let b=u32at(&i,40+k*4);if k<used{self.data_block(b)?;if blocks[..k].contains(&b){return Err(Error::Chain);}}else if b!=0{return Err(Error::Chain);}blocks[k]=b;}
@@ -107,9 +108,10 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         Ok(Inode{mode,size,blocks,used,indirect})
     }
     fn scan_dir(&mut self,dir:u32,parent:u32,root:Inode,mut visit:impl FnMut(&[u8],u32,u16)->bool)->Result<(),Error>{
-        if root.mode!=0x4000 || root.size!=B || root.used!=1{return Err(Error::Unsupported);}
-        let mut buf=[0u8;4096];read(self.dev,u64::from(root.blocks[0])*B,&mut buf)?;
-        let mut pos=0;let mut found=false;let mut dot=0;let mut dotdot=0;
+        if root.mode!=0x4000 || root.size!=root.used as u64*B || root.used==0 || root.used>MAX_DIR_BLOCKS{return Err(Error::Unsupported);}
+        let mut buf=[0u8;4096];let mut found=false;let mut dot=0;let mut dotdot=0;
+        for &block in &root.blocks[..root.used]{
+        read(self.dev,u64::from(block)*B,&mut buf)?;let mut pos=0;
         while pos<buf.len(){
             if buf.len()-pos<8{return Err(Error::Format);}
             let n=u32at(&buf,pos);let len=u16at(&buf,pos+4) as usize;let names=buf[pos+6] as usize;let typ=buf[pos+7];
@@ -120,13 +122,14 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
                 else {
                     if n<11 || n==dir || n==parent || !matches!(typ,1|2) || name.is_empty() || name.len()>64 || name.iter().any(|&c|c<32||c==127||c==b'/'||c==b'\\'||c==b':') || core::str::from_utf8(name).is_err(){return Err(Error::Unsupported);}
                     let inode=self.inode(n)?;
-                    if inode.mode!=(if typ==1{0x8000}else{0x4000}) || inode.blocks[..inode.used].contains(&root.blocks[0]) || inode.indirect==root.blocks[0]{return Err(Error::Format);}
-                    if typ==2 && (inode.size!=B || inode.used!=1){return Err(Error::Unsupported);}
+                    if inode.mode!=(if typ==1{0x8000}else{0x4000}) || inode.blocks[..inode.used].iter().any(|b|root.blocks[..root.used].contains(b)) || root.blocks[..root.used].contains(&inode.indirect){return Err(Error::Format);}
+                    if typ==2 && (inode.size!=inode.used as u64*B || inode.used==0 || inode.used>MAX_DIR_BLOCKS){return Err(Error::Unsupported);}
                     // Validate all entries, even after finding the requested one.
                     if !found{found=visit(name,n,inode.mode);}
                 }
             }
             pos+=len;
+        }
         }
         if dot!=1 || dotdot!=1{return Err(Error::Format);}Ok(())
     }
@@ -137,15 +140,15 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
     }
     fn lookup(&mut self,name:&str)->Result<Inode,Error>{
         if !crate::vfs::valid_relative(name){return Err(Error::Path);}
-        let mut dirs=[0u32;4];let mut dir_blocks=[0u32;4];let mut dir=2;let mut parent=2;
+        let mut dirs=[0u32;4];let mut dir_blocks=[0u32;4*MAX_DIR_BLOCKS];let mut seen_blocks=0usize;let mut dir=2;let mut parent=2;
         let mut parts=name.split('/').peekable();let mut depth=0;
         while let Some(part)=parts.next(){
-            let current=self.inode(dir)?;dirs[depth]=dir;dir_blocks[depth]=current.blocks[0];depth+=1;
+            let current=self.inode(dir)?;dirs[depth]=dir;dir_blocks[seen_blocks..seen_blocks+current.used].copy_from_slice(&current.blocks[..current.used]);seen_blocks+=current.used;depth+=1;
             let mut selected=None;let mut duplicate=false;
             self.scan_dir(dir,parent,current,|b,n,_|{if b==part.as_bytes(){if selected.is_some(){duplicate=true;}selected=Some(n);}false})?;
             if duplicate{return Err(Error::Format);}
             let n=selected.ok_or(Error::Missing)?;let inode=self.inode(n)?;
-            if dirs[..depth].contains(&n) || inode.blocks[..inode.used].iter().any(|b|dir_blocks[..depth].contains(b)) || dir_blocks[..depth].contains(&inode.indirect){return Err(Error::Chain);}
+            if dirs[..depth].contains(&n) || inode.blocks[..inode.used].iter().any(|b|dir_blocks[..seen_blocks].contains(b)) || dir_blocks[..seen_blocks].contains(&inode.indirect){return Err(Error::Chain);}
             if parts.peek().is_none(){return if inode.mode==0x8000{Ok(inode)}else{Err(Error::Unsupported)};}
             if inode.mode!=0x4000{return Err(Error::Path);}
             parent=dir;dir=n;
@@ -278,6 +281,45 @@ fn nested_test()->Result<(),Error>{
     for fault in 1..=6{let mut dev=Device::new(NestedFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("games/data/groups.bin").is_ok(){return Err(Error::Format);}}}
     serial::write("ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=");serial::number(digest as u64);serial::line("");Ok(())
 }
+// Both actual NVMe and the immutable negative fixture exercise the same VFS path.
+fn nested_volume_probe<Bk:Backend>(fs:&mut Ext2<'_,Bk>)->Result<(),Error>{
+    const PATH:&str="/ext2/games/data/groups.bin";const SIZE:usize=53265;
+    let dir=fs.inode(13)?;if dir.used!=2 || dir.blocks[..2]!=[37,38]{return Err(Error::Format);}
+    let mut v=Vfs::new();v.mount("ext2",fs)?;
+    if v.stat(PATH)!=Ok(SIZE as u64) || v.open(PATH,true)!=Err(Error::ReadOnly)
+        || v.stat("/ext2/games/data/missing.bin")!=Err(Error::Missing)
+        || v.stat("/ext2/games/../data/groups.bin")!=Err(Error::Path){return Err(Error::Format);}
+    let h=v.open(PATH,false)?;let other=v.open("/ext2/hello.bin",false)?;
+    let mut buf=[0xa5u8;4096];let mut pos=0usize;let mut digest=2166136261u32;
+    let expected=|pos:usize|((pos*37+pos/4096*11+19)&255) as u8;
+    v.seek(h,49133)?;
+    if v.read_handle(h,&mut buf[..256])!=Ok(256) || !buf[..256].iter().enumerate().all(|(i,&b)|b==expected(49133+i)) || v.position(other)!=Ok(0){return Err(Error::Format);}
+    if v.read_handle(other,&mut buf[..256])!=Ok(256) || !buf[..256].iter().enumerate().all(|(i,&b)|b==(i*37+19) as u8) || v.position(h)!=Ok(49389){return Err(Error::Format);}
+    v.close(other)?;if v.read_handle(other,&mut buf)!=Err(Error::Handle){return Err(Error::Format);}
+    v.seek(h,0)?;while pos<SIZE{let n=v.read_handle(h,&mut buf)?;if n!=(SIZE-pos).min(buf.len()) || !buf[..n].iter().enumerate().all(|(i,&b)|b==expected(pos+i)){return Err(Error::Format);}for &b in &buf[..n]{digest=(digest^u32::from(b)).wrapping_mul(16777619);}pos+=n;}
+    v.seek(h,SIZE as u64-17)?;buf.fill(0xa5);
+    if v.read_handle(h,&mut buf)!=Ok(17) || v.read_handle(h,&mut buf)!=Ok(0) || !buf[..17].iter().enumerate().all(|(i,&b)|b==expected(SIZE-17+i)) || buf[17..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}
+    v.close(h)?;if v.read_handle(h,&mut buf)!=Err(Error::Handle) || digest!=3103856341{return Err(Error::Format);}Ok(())
+}
+struct MultiDirFixture{fault:u8}
+impl Backend for MultiDirFixture{
+    fn geometry(&self)->Geometry{Geometry{blocks:2048,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        let raw=include_bytes!("../fixtures/ext2-nvme-nested.img");
+        if count==0 || count>2 || lba>=2048 || u64::from(count)>2048-lba || dst.len()!=count as usize*512{return Err(BlockError::Range);}
+        let start=lba as usize*512;dst.copy_from_slice(&raw[start..start+dst.len()]);
+        // Bad second-block record, wrong parent, duplicate directory block, and
+        // a nested file alias to an ancestor's second directory block.
+        let (off,value)=match self.fault{1=>(38*4096+4,0u32),2=>(37*4096+12,2),3=>(4*4096+12*128+44,37),4=>(132*4096+128+40,38),_=>(usize::MAX,0)};
+        if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
+    }
+}
+fn multidirectory_test()->Result<(),Error>{
+    let mut dev=Device::new(MultiDirFixture{fault:0}).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut dev)?;nested_volume_probe(&mut fs)?;
+    for fault in 1..=4{let mut dev=Device::new(MultiDirFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("games/data/groups.bin").is_ok(){return Err(Error::Format);}}}
+    serial::line("ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341");Ok(())
+}
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{
         let mut dev=Device::new(Fixture{fault:0}).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
@@ -288,7 +330,7 @@ pub(crate) fn self_test()->bool{
         v.seek(h,4990)?;out.fill(0xa5);if v.read_handle(h,&mut out)!=Ok(10) || v.read_handle(h,&mut out)!=Ok(0) || !out[..10].iter().enumerate().all(|(i,&b)|b==((i+4990)*37+19) as u8) || out[10..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}v.close(h)?;
         serial::line("ZEROOS_P3_EXT2_RANGE_OK OFFSET=4000 BYTES=256");
         for fault in 1..=6{let mut dev=Device::new(Fixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("hello.bin").is_ok(){return Err(Error::Format);}}}
-        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;groups_test()?;nested_test()?;Ok(())
+        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;groups_test()?;nested_test()?;multidirectory_test()?;Ok(())
     };run().is_ok()
 }
 
@@ -355,5 +397,7 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
     serial::write("ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=");serial::number(digest as u64);serial::line("");
     if digest!=3103856341{return Err(Error::Format);}
     serial::line("ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341");
+    drop(v);nested_volume_probe(&mut fs)?;
+    serial::line("ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341");
     Ok(())
 }
