@@ -327,7 +327,7 @@ def exercise(port, log):
             keyseq((*'iocache','ret'));wait_guest('ZEROOS_P3_CACHE_DONE CID=')
             wait_guest('ZEROOS_P3_COHERENCE_RESTORED')
             keyseq((*'ioquiesce','ret'));wait_guest('ZEROOS_P3_QUIESCE_REOPEN CID=1')
-            keyseq((*'iofile','ret'));wait_guest('ZEROOS_P3_FILE_API_DONE')
+            keyseq((*'iofile','ret'));wait_guest('ZEROOS_P3_FILE_API_DONE');wait_guest('ZEROOS_P3_FAT32_API_DONE')
 
 
 

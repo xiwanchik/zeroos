@@ -652,7 +652,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::IoFile => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
                             console.line("File API probe requires idle storage and an empty task table.");
-                        } else if !storage.file_api_probe() {serial::line("VFS_FILE_API_SELF_TEST_FAILED");crate::halt();}
+                        } else if !storage.file_api_probe() || !storage.file_api_fat32_probe() {serial::line("VFS_FILE_API_SELF_TEST_FAILED");crate::halt();}
                     }
                     Command::IoQuiesce => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {

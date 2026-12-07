@@ -80,6 +80,38 @@ impl<B:Backend> Filesystem for Fat32<'_,B>{
         }
         if c<EOC{return Err(Error::Chain);} Ok(pos)
     }
+    fn stat_file(&mut self,name:&str)->Result<u64,Error>{
+        let name=short_name(name)?;
+        let e=self.find(|e|e[..11]==name[..])?.ok_or(Error::Missing)?;
+        Ok(u64::from(u32at(&e,28)))
+    }
+    // Read only intersecting data, but walk the full bounded chain so
+    // short, cyclic or overlong chains cannot yield a successful read.
+    fn read_range(&mut self,name:&str,offset:u64,out:&mut [u8])->Result<usize,Error>{
+        let name=short_name(name)?;
+        let e=self.find(|e|e[..11]==name[..])?.ok_or(Error::Missing)?;
+        let size=u64::from(u32at(&e,28));
+        let mut c=(u32::from(u16at(&e,20))<<16)|u32::from(u16at(&e,26));
+        if size==0{return if c==0{Ok(0)}else{Err(Error::Chain)};}
+        let cluster_bytes=u64::from(self.spc)*512;
+        if size>u64::from(self.clusters)*cluster_bytes{return Err(Error::Chain);}
+        let count=size.saturating_sub(offset).min(out.len() as u64);
+        if count==0{return Ok(0);}
+        let end=offset+count;
+        let mut pos=0u64;let mut scratch=[0u8;512];
+        while pos<size{
+            let disk_offset=self.cluster_offset(c)?;
+            let next_pos=(pos+cluster_bytes).min(size);
+            let start=pos.max(offset);let stop=next_pos.min(end);
+            if start<stop{
+                self.dev.read_at(disk_offset+start-pos,
+                    &mut out[(start-offset) as usize..(stop-offset) as usize],&mut scratch).map_err(|_|Error::Io)?;
+            }
+            pos=next_pos;c=self.next(c)?;
+        }
+        if c<EOC{return Err(Error::Chain);}
+        Ok(count as usize)
+    }
 }
 pub fn self_test<B:Backend>(dev:&mut Device<B>)->bool{
     if Fat32::mount(dev,128*512).is_ok(){return false;}

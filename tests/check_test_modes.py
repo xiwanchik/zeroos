@@ -41,7 +41,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -348,6 +348,13 @@ assert 'if write {return Err(Error::ReadOnly);}' in vfs
 assert 'fn read_range(' in fat16 and 'self.data+u64::from(c-2)*512+start-pos' in fat16
 assert 'storage.file_api_probe()' in terminal
 for marker in ('ZEROOS_P3_FILE_API_BEGIN','ZEROOS_P3_FILE_API_OPEN_OK SIZE=700 SLOTS=4','ZEROOS_P3_FILE_API_RANGE_OK OFFSET=500 BYTES=200','ZEROOS_P3_FILE_API_EOF_OK OFFSET=4294967296','ZEROOS_P3_FILE_API_CHAIN_OK','ZEROOS_P3_FILE_API_HANDLES_OK','ZEROOS_P3_FILE_API_DONE'):
+    assert marker in nvme and marker in s and marker in linux
+# P3.7b: FAT32 scoped read API and directory traversal, preserving FAT16.
+fat32=(r/'src/fat32.rs').read_text()
+assert 'fn stat_file(' in fat32 and 'fn read_range(' in fat32
+assert 'disk_offset+start-pos' in fat32 and 'if c<EOC{return Err(Error::Chain);}' in fat32
+assert 'storage.file_api_fat32_probe()' in terminal
+for marker in ('ZEROOS_P3_FAT32_API_BEGIN','ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3','ZEROOS_P3_FAT32_API_RANGE_OK OFFSET=500 BYTES=256','ZEROOS_P3_FAT32_API_TAIL_OK OFFSET=756 BYTES=144','ZEROOS_P3_FAT32_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_FAT32_API_CHAIN_OK','ZEROOS_P3_FAT32_API_HANDLES_OK','ZEROOS_P3_FAT32_API_DONE'):
     assert marker in nvme and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()

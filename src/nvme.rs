@@ -835,6 +835,55 @@ impl Runtime {
             Ok(())
         }).is_ok() && {serial::line("ZEROOS_P3_FILE_API_DONE");true}
     }
+    pub(crate) fn file_api_fat32_probe(&mut self)->bool {
+        use crate::vfs::{Vfs,Error as E};
+        serial::line("");serial::line("ZEROOS_P3_FAT32_API_BEGIN");
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,1).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::fat32::Fat32::mount(&mut dev,0)?;
+            let mut v=Vfs::new();v.mount("fat32",&mut fs)?;
+            for (i,(name,size)) in [("HELLO.TXT",900u64),("EMPTY.TXT",0),("BAD.BIN",512)].into_iter().enumerate(){
+                let e=v.root_entry("fat32",i)?.ok_or(E::Missing)?;
+                if e.name()?!=name || e.size!=size{return Err(E::Format);}
+            }
+            if v.root_entry("fat32",3)?.is_some() || v.stat("/fat32/hello.txt")!=Ok(900)
+                || v.stat("/fat32/missing.txt")!=Err(E::Missing)
+                || v.open("/fat32/hello.txt",true)!=Err(E::ReadOnly){return Err(E::Format);}
+            serial::line("ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3");
+            let h=v.open("/fat32/hello.txt",false)?;
+            let peer=v.open("/fat32/HELLO.TXT",false)?;
+            let empty=v.open("/fat32/empty.txt",false)?;
+            let bad=v.open("/fat32/bad.bin",false)?;
+            if v.open("/fat32/hello.txt",false)!=Err(E::Full){return Err(E::Format);}
+            let mut out=[0xa5u8;256];
+            if v.seek(h,500)!=Ok(500) || v.read_handle(h,&mut out)!=Ok(256)
+                || v.position(h)!=Ok(756) || v.position(peer)!=Ok(0)
+                || !out.iter().enumerate().all(|(i,&b)|b==(((i+500)*29+7)&255) as u8){return Err(E::Format);}
+            serial::line("ZEROOS_P3_FAT32_API_RANGE_OK OFFSET=500 BYTES=256");
+            out.fill(0xa5);
+            if v.read_handle(h,&mut out)!=Ok(144) || v.position(h)!=Ok(900)
+                || !out[..144].iter().enumerate().all(|(i,&b)|b==(((i+756)*29+7)&255) as u8)
+                || out[144..].iter().any(|&b|b!=0xa5){return Err(E::Format);}
+            serial::line("ZEROOS_P3_FAT32_API_TAIL_OK OFFSET=756 BYTES=144");
+            out.fill(0xa5);
+            if v.read_handle(h,&mut out)!=Ok(0) || v.read_handle(empty,&mut out)!=Ok(0)
+                || v.seek(h,u64::MAX)!=Ok(u64::MAX) || v.read_handle(h,&mut out)!=Ok(0)
+                || v.position(h)!=Ok(u64::MAX) || out!=[0xa5;256]{return Err(E::Format);}
+            serial::line("ZEROOS_P3_FAT32_API_EOF_OK OFFSET=18446744073709551615");
+            if v.read_handle(peer,&mut out[..16])!=Ok(16) || v.position(peer)!=Ok(16)
+                || !out[..16].iter().enumerate().all(|(i,&b)|b==((i*29+7)&255) as u8)
+                || v.read_handle(bad,&mut out[..16])!=Err(E::Chain) || v.position(bad)!=Ok(0){return Err(E::Format);}
+            serial::line("ZEROOS_P3_FAT32_API_CHAIN_OK");
+            v.close(h)?;
+            let replacement=v.open("/fat32/hello.txt",false)?;
+            if replacement==h || v.read_handle(h,&mut out)!=Err(E::Handle)
+                || v.position(replacement)!=Ok(0){return Err(E::Format);}
+            for id in [peer,empty,bad,replacement]{v.close(id)?;}
+            serial::line("ZEROOS_P3_FAT32_API_HANDLES_OK");
+            Ok(())
+        }).is_ok() && {serial::line("ZEROOS_P3_FAT32_API_DONE");true}
+    }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};
         let (mount,_)=vfs::split(path)?;
