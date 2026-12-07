@@ -30,7 +30,7 @@ function Measure-Boot([int]$Round,[string]$Mode,[bool]$Visible,[bool]$Qmp) {
     $serial="$name.serial.log"; $err="$name.stderr.log"; $out="$name.stdout.log"
     $flash=$null; $proc=$null; $reason=''; $state='HOST_ERROR'; $elapsed=0
     try {
-        $flash=New-ZeroFlash -Pair $pair
+        $flash=New-ZeroFlash -Pair $pair -LegacyNvme
         $argsLine="-machine q35 -accel tcg -m 512M -smp 2 -drive $($flash.Code) -drive $($flash.Vars) -drive $($flash.Esp) -drive $($flash.Fixture) -device ide-hd,drive=zero_fixture,bus=ide.1 -drive $($flash.Nvme) -device nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0 -vga std -device virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu -net none -serial file:$serial -monitor none"
         if ($Qmp) {
             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)

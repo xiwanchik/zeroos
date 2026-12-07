@@ -2,6 +2,8 @@
 from pathlib import Path
 import struct,zlib,uuid,re
 r=Path(__file__).resolve().parents[1]
+from prepare_ext2_nvme_fixture import prepare
+prepare(r)
 raw=(r/'fixtures/nvme-test.img').read_bytes(); blocks=len(raw)//512
 assert blocks==143905
 sec=lambda n:raw[n*512:(n+1)*512]
@@ -39,8 +41,30 @@ bad=bytearray(sec(1));bad[56]^=1;rejects(header,bad,1)
 bad=bytearray(arr);bad[128+32]^=1;rejects(entries,p,bad)
 struct.pack_into('<Q',bad,128+32,8127);rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
 struct.pack_into('<QQ',bad,128+32,8192,143872);rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
+# Independently verify extended five-partition image and every preserved byte.
+original=raw;raw=(r/'fixtures/nvme-ext2-test.img').read_bytes();blocks=len(raw)//512;assert blocks==145953
+m=sec(0);assert struct.unpack_from('<II',m,454)==(1,blocks-1) and m[450]==0xee and m[510:]==b'\x55\xaa'
+p=header(sec(1),1);q=header(sec(blocks-1),blocks-1)
+assert p[:3]+p[4:]==q[:3]+q[4:] and p[3]==64 and q[3]==145920 and p[1]==145919
+arr=raw[p[3]*512:(p[3]+32)*512];backup=raw[q[3]*512:(q[3]+32)*512];assert arr==backup
+linux=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4')
+assert entries(p,arr)==[(128,8127,basic),(8192,78191,basic),(78208,110975,basic),(111104,143871,basic),(143872,145919,linux)]
+bad=bytearray(arr);struct.pack_into('<Q',bad,4*128+32,143871);rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
+bad=bytearray(arr);bad[4*128+16:4*128+32]=arr[16:32];rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
+assert raw[143872*512:145920*512]==(r/'tests/ext2-external.img').read_bytes()
+# Restore only explicitly changed PMBR / primary GPT bytes before comparing old data region.
+restored=bytearray(raw[:143872*512]);allowed=[(458,462),(512+16,512+20),(512+32,512+40),(512+48,512+56),(512+88,512+92),(64*512+512,64*512+640)]
+for a,b in allowed:restored[a:b]=original[a:b]
+assert restored==original[:143872*512]
+assert arr[:512]==original[64*512:64*512+512] and arr[640:]==original[64*512+640:96*512]
+# Previous accepted derived image and original remain byte-pinned.
+import hashlib,json,gzip
+pins=json.loads((r/'tests/p03-baseline.json').read_text())['fixtures']
+assert hashlib.sha256(original).hexdigest().upper()==pins['nvme-test.img']
+assert hashlib.sha256(raw).hexdigest().upper()==pins['nvme-ext2-test.img']
+assert hashlib.sha256(gzip.decompress((r/'tests/nvme-ext2-p3.9b.img.gz').read_bytes())).hexdigest().upper()=='1C8F221CD5D2E97E8429C28ACD39B0A186D6EF4257AF83063B63F316092CF04B'
 s=(r/'src/gpt.rs').read_text();n=(r/'src/nvme.rs').read_text();v=(r/'src/vfs.rs').read_text()
 assert 'self.disk.read_blocks(self.part.first.checked_add(lba)' in s and 'crate::gpt::volume(&mut dev,part)' in n and 'Fat16::mount_at(dev,0)' in v
-for marker in re.findall(r'"(GPT_[A-Z_]+_OK|GPT PARTITIONS: 4)"',s):
+for marker in re.findall(r'"(GPT_[A-Z_]+_OK|GPT PARTITIONS: 5)"',s):
     assert all(marker in (r/name).read_text() for name in ('smoke.py','smoke.ps1'))
 print('PASS: independent GPT PMBR, primary/backup CRC32, ranges, overlap, preserved FAT volumes and partition/VFS wiring (fixture/model/static)')

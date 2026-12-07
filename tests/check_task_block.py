@@ -9,9 +9,10 @@ with tempfile.TemporaryDirectory() as td:
  raw=(p/'block.bin').read_bytes();assert raw==(r/'src/block_payload.bin').read_bytes() and raw.count(b'\xcd\x80')==3 and len(raw)<4096
  assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(p/'block.o')],text=True)
 assert 'cmp rax, 35' in u and 'cmp rax, 61' in u and 'cmp qword ptr [rsp + 112], 35' in u
-assert 'let arg = c.frame[12]' in u and 'c.frame[14] = -3i64 as u64' in u
+assert 'resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])' in u
+assert 'let arg = c.frame[12]' in u and '*ret=-3i64 as u64' in u
 assert 'Some(Block::Until(deadline)) => now >= deadline' in u and 'Some(Block::WaitPid(pid)) => done.contains(&Some(pid))' in u
-assert '4 if arg < t.process.pid' in u and '(1..=1000).contains(&arg)' in u
+assert '4 if arg<pid' in u and '(1..=1000).contains(&arg)' in u
 assert 'pub fn reap(&mut self, frames: &mut crate::allocator::Frames) -> usize {\n        self.wake_blocked();' in u
 assert 'ProcessState::Ready | ProcessState::Blocked' in u and 'if !table.auto_slice() { idle.wait(); }' in u
 assert 'task_block_self_test(&mut frames)' in main and 'Command::SpawnSleep | Command::SpawnWait' in term

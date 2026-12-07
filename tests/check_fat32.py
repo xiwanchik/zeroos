@@ -33,7 +33,7 @@ except AssertionError:pass
 else:raise AssertionError('cycle accepted')
 s=(r/'src/fat32.rs').read_text();assert 'impl<B:Backend> Filesystem for Fat32' in s and 'vfs.read("/fat32/hello.txt"' in s
 assert 'crate::fat32::self_test(&mut dev)' in (r/'src/nvme.rs').read_text()
-assert 'fixtures/nvme-test.img' in (r/'firmware.ps1').read_text() and all('fixtures/nvme-test.img' in (r/p).read_text() for p in ['run.sh','smoke.py'])
+assert "'nvme-ext2-test.img'" in (r/'firmware.ps1').read_text() and 'fixtures/$nvmeFixture' in (r/'firmware.ps1').read_text() and 'fixtures/nvme-ext2-test.img' in (r/'run.sh').read_text() and 'fixtures/nvme-ext2-test.img' in (r/'smoke.py').read_text()
 for m in re.findall(r'"(FAT32_[A-Z_]+_OK|FAT32 FILE BYTES: 900)"',s):
  assert all(m in (r/p).read_text() for p in ['smoke.py','smoke.ps1'])
 print('PASS: independent FAT32 fixture, FAT copies, root chain, 28-bit entries, fragmented file, cycle and VFS integration (model/static)')

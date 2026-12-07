@@ -1,0 +1,29 @@
+# P3.9 — selection of the primary RW filesystem
+
+Decision: ext2 as the initial intended native RW format, gated by qualification. This does not change MASTER_ROADMAP or promise a production-ready ext2 driver. Keep FAT32 for boot, retain existing qualified read-only FAT16/FAT32/NTFS/exFAT interfaces. Existing restricted fixture writes are not general filesystem writes.
+
+| Format | Relative implementation cost in current ZeroOS | Decision |
+| --- | --- | --- |
+| FAT32 | Existing driver, but 32-bit file size; no journal and unsuitable as sole game-data filesystem | Boot only; retain existing tests |
+| exFAT | Existing reader, large sizes; general writing must coordinate allocation bitmap, file sets, FAT and checksums | Read-only until separately qualified |
+| NTFS | Existing limited reader; general metadata, allocation and log/recovery are substantially more complicated | Read-only until separately qualified |
+| ext2 | New driver, documented inode and indirect block format, no required journal, mature external tooling; crash recovery is a significant limitation | Initial primary RW target |
+| ext4 | Extents, feature negotiation, metadata checksums and journaling/replay would substantially enlarge the first RW implementation | Defer; not assumed compatible with ext2 subset |
+| New custom filesystem | Full format, recovery and tooling would have to be designed and independently validated | Do not start automatically |
+
+References for the format and comparison:
+- https://www.kernel.org/doc/html/latest/filesystems/ext2.html
+- https://docs.kernel.org/filesystems/ext4/super.html
+- https://learn.microsoft.com/en-us/windows/win32/fileio/filesystem-functionality-comparison/
+- https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification
+
+Initial supported subset: revision 1, 4096-byte blocks, one block group, 128-byte inodes, FILETYPE incompat feature, optional LARGE_FILE ro-compatible feature; all other features explicitly refused. Clean state only. Flat regular-file root with direct blocks only. Admission is not a full ext2 consistency checker, and the fixture is hand-built rather than externally formatted. No write trait or user-visible mount routing yet. Initial test is immutable memory-backed, not an actual NVMe partition, so prior NVMe fixtures remain exactly unchanged. No general ext2 compatibility or large-file qualification yet.
+
+Ordered follow-on work within P3:
+1. Qualify initial admission in FULL. Independently format/check a real isolated ext2 image with e2fsprogs and qualify its NVMe discovery and read-only mount. Add multi-group, indirect blocks, nested paths and large file support in bounded increments.
+2. Implement exclusive bounded writable volume ownership, allocation and metadata validation. Use explicit write ordering, durable flush, and a dirty/clean lifecycle; refuse unsafe or dirty mounts. No journal emulation or pretend atomic multi-block transactions.
+3. Qualify fixed-size overwrite, growth, create/mkdir/rename/unlink, ENOSPC, exact user ABI error returns and stale handle behavior. Check allocation and counts independently; preserve old fixtures.
+4. Exercise deliberate interruption at each metadata-write boundary and verify defined recovery, including refusal of dirty RW mounts and offline repair by independently qualified tooling. If recovery cannot be made acceptable for the product, revisit the format decision with owner rather than claim durability.
+5. Reboot with persistent data and checksums, simultaneous UI/I/O, fault and recovery, separate >4 GiB game-data test and phase-closure FULL/endurance as appropriate. Physical hardware and laptop qualification remain later gated tasks.
+
+P3.9a and P3.9b are FULL-accepted for the hand-built in-memory and NVMe fixtures, respectively. P3.9c introduces a separately generated one-group image using the e2fsprogs libext2fs library, validated by readback and independent raw audit. Actual NVMe FULL and full offline e2fsck -fn remain pending; mke2fs/e2fsck executables are unavailable locally. No existing phase gate has been waived.

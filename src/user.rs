@@ -206,6 +206,7 @@ unsafe extern "efiapi" fn yield_finish() {
         "cmp qword ptr [rsp + 112], 35", "jne 4f", "mov qword ptr [rip + {yielded}], 3", "jmp 5f",
         "4:", "cmp qword ptr [rsp + 112], 61", "jne 6f", "mov qword ptr [rip + {yielded}], 4", "jmp 5f",
         "6:", "cmp qword ptr [rsp + 112], 0x5b01", "jne 5f", "mov qword ptr [rip + {yielded}], 5", "5:",
+        "cmp qword ptr [rsp + 112], 0x5b02", "jne 1f", "mov qword ptr [rip + {yielded}], 6", "1:",
         "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
         "fxsave64 [rdi + 160]",
         "mov rax, cr4", "test eax, 0x40000", "jz 7f",
@@ -265,7 +266,7 @@ unsafe extern "efiapi" fn user_exit() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "je 2f",
-        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "je 3f", "cmp rax, 0x5b01", "jne 1f",
+        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "je 3f", "cmp rax, 0x5b01", "je 3f", "cmp rax, 0x5b02", "jne 1f",
         "3:", "push rax", "push rdx", "push rcx", "push rbx", "push rdi",
         "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
         "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
@@ -517,7 +518,7 @@ impl Process {
         write_volatile(addr_of_mut!(USER_PHYS), [0; 2]);
         write_volatile(addr_of_mut!(USER_EXTRA), [0; 16]);
         self.state = if read_volatile(addr_of!(PROCESS_FAULT))[0] != 255 { ProcessState::Faulted }
-            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5) { ProcessState::Blocked }
+            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6) { ProcessState::Blocked }
             else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2) { ProcessState::Ready }
             else { ProcessState::Exited };
         let ok = paging::current_cr3() == old && cpu::on_boot_stack();
@@ -613,7 +614,7 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 // A task owns its private address space until explicit reap. PIDs never wrap/reuse.
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Block { Until(u64), WaitPid(u64), IoRead(u64) }
+enum Block { Until(u64), WaitPid(u64), IoRead(u64), FileRead(u64) }
 
 // One controller owns both BSP and AP blocking state. A wait may only
 // name an older PID, so the dependency graph cannot contain a cycle.
@@ -653,8 +654,17 @@ fn read_active_context_slot(apic_id: u8) -> Option<u64> {
 fn write_active_context_slot(apic_id: u8, value: u64) -> Option<()> {
     unsafe { cpu::write_active_context_slot(apic_id, value) }
 }
+// Read-only file handles belong to a single task, never to a user pointer.
+// IDs are not reused during the lifetime of that task.
+#[derive(Clone,Copy)]
+struct UserFile {id:u64,path:[u8;40],len:usize,size:u64,offset:u64}
+struct UserFiles {slots:[Option<UserFile>;4],next:u64}
+impl UserFiles {
+    const fn new()->Self {Self{slots:[None;4],next:1}}
+    fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
+}
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_handles:UserFiles, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -688,6 +698,85 @@ impl Task {
             || !cpu::default_entry_stack_selected() || !cpu::on_boot_stack() { return false; }
         self.owner = None;
         true
+    }
+}
+// Private-stack-only experiment: original 64-byte LE request is compatible.
+// Header: op/offset/destination/length/path length (u64 each). For paths
+// longer than 24 bytes, validate the entire extended request (max 80 bytes)
+// before copying its tail. No user pointer or borrow survives the call.
+// Never dereference a user VA; translate only the task-owned RW stack page.
+fn file_stack_alias(space:&paging::UserSpace,ptr:u64,len:u64)->Option<u64> {
+    let base=space.stack_top.checked_sub(4096)?;
+    let offset=ptr.checked_sub(base)?;
+    if space.stack_phys==0 || offset.checked_add(len)?>4096 {return None;}
+    space.stack_phys.checked_add(offset)
+}
+fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
+    use crate::vfs::Error as E;
+    let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
+    let mut raw=[0u8;80];
+    for (i,b) in raw[..64].iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    let (op,offset,dst,len,path_len)=(word(0),word(8),word(16),word(24),word(32));
+    if !matches!(op,0|1|3|4|5|6) {return -38;}
+    // Handle operations use the same copied header. Word 1 is the ID;
+    // word 2 is a destination (read), absolute offset (seek), or zero (close).
+    if matches!(op,4|5|6) {
+        if path_len!=0 || len>256 || (op!=4 && len!=0) || (op==6 && dst!=0) {return -22;}
+        let Some(slot)=files.index(offset) else {return -9;};
+        let f=files.slots[slot].unwrap();
+        if op==6 {files.slots[slot]=None;return 0;}
+        if op==5 {files.slots[slot].as_mut().unwrap().offset=dst;return 0;}
+        let Some(dest)=file_stack_alias(space,dst,len) else {return -14;};
+        let count=f.size.saturating_sub(f.offset).min(len);
+        if count==0 {return 0;}
+        let Ok(path)=core::str::from_utf8(&f.path[..f.len]) else {return -5;};
+        let mut bounce=[0u8;256];
+        let result=storage.user_file_at(path,true,f.offset,&mut bounce[..count as usize]);
+        match result {
+            Ok(n) if n==count=>{
+                let Some(next)=f.offset.checked_add(n) else {return -5;};
+                for (i,&b) in bounce[..n as usize].iter().enumerate(){unsafe {write_volatile((dest+i as u64) as *mut u8,b);}}
+                files.slots[slot].as_mut().unwrap().offset=next;
+                return n as i64;
+            },
+            Err(E::Missing)=>return -2,
+            _=>return -5,
+        }
+    }
+    if path_len==0 || path_len>40 || len>256 || (matches!(op,0|3) && (offset!=0 || dst!=0 || len!=0)) {return -22;}
+    if path_len>24 {
+        let Some(full)=file_stack_alias(space,ptr,40+path_len) else {return -14;};
+        for (i,b) in raw[64..40+path_len as usize].iter_mut().enumerate(){*b=unsafe {read_volatile((full+64+i as u64) as *const u8)};}
+    }
+    let Ok(path)=core::str::from_utf8(&raw[40..40+path_len as usize]) else {return -22;};
+    let Ok((mount,_))=crate::vfs::split(path) else {return -22;};
+    if !matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat") {return -95;}
+    if op==3 {
+        let Some(slot)=files.slots.iter().position(Option::is_none) else {return -24;};
+        let id=files.next;
+        let Some(next)=id.checked_add(1).filter(|n|*n<=i64::MAX as u64) else {return -24;};
+        let size=match storage.user_file_at(path,false,0,&mut []) {
+            Ok(n)=>n,Err(E::Missing)=>return -2,Err(E::Path|E::Buffer)=>return -22,
+            Err(E::Mount|E::Unsupported)=>return -95,Err(_)=>return -5,
+        };
+        let mut name=[0u8;40];name[..path_len as usize].copy_from_slice(path.as_bytes());
+        files.slots[slot]=Some(UserFile{id,path:name,len:path_len as usize,size,offset:0});
+        files.next=next;return id as i64;
+    }
+    let dest=if op==1 {match file_stack_alias(space,dst,len){Some(p)=>p,None=>return -14}} else {0};
+    let mut bounce=[0u8;256];
+    match storage.user_file_at(path,op==1,offset,&mut bounce[..len as usize]) {
+        Ok(n)=>{
+            if op==1 {
+                if n>len {return -5;}
+                // No partial copy on an error, even if a backend touched bounce.
+                for (i,&b) in bounce[..n as usize].iter().enumerate(){unsafe {write_volatile((dest+i as u64) as *mut u8,b);}}
+            }
+            n as i64
+        },
+        Err(E::Missing)=>-2,Err(E::Path|E::Buffer)=>-22,Err(E::Mount|E::Unsupported)=>-95,
+        Err(E::ReadOnly)=>-30,Err(_)=>-5,
     }
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
@@ -783,7 +872,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -827,7 +916,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -851,6 +940,54 @@ impl TaskTable {
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         t.io_probe=true;
         Some(pid)
+    }
+    pub(crate) fn spawn_file_probe(&mut self,frames:&mut crate::allocator::Frames)->Option<u64> {
+        self.guard();
+        if self.slots.iter().any(Option::is_some) {return None;}
+        let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_probe.elf"))?;
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.file_probe=true;
+        Some(pid)
+    }
+    // Two actual BSP jobs, each with a fresh private address space and
+    // descriptor table. Admission is atomic from the scheduler's perspective.
+    pub(crate) fn spawn_file_pair(&mut self,frames:&mut crate::allocator::Frames)->Option<(u64,u64)> {
+        self.guard();
+        if self.slots.iter().any(Option::is_some) {return None;}
+        let a=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_probe.elf"))?;
+        let b=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_probe.elf"))?;
+        let first=self.slots.iter().flatten().find(|t|t.process.pid==a)?;
+        let second=self.slots.iter().flatten().find(|t|t.process.pid==b)?;
+        if first.process.space.root==second.process.space.root
+            || first.process.space.pages.iter().any(|p|second.process.space.pages.contains(p)) {return None;}
+        for t in self.slots.iter_mut().flatten() {
+            if t.process.pid==a || t.process.pid==b {t.file_probe=true;t.file_pair=true;}
+        }
+        Some((a,b))
+    }
+    // Called only on the controller, after the actual CPL3 context and
+    // execution lease have been released. No pointer is retained across calls.
+    pub(crate) fn service_file_probe(&mut self,storage:&mut crate::nvme::Runtime)->bool {
+        self.guard();
+        let Some(t)=self.slots.iter_mut().flatten().find(|t| t.file_probe && !t.ap_runtime
+            && t.owner.is_none() && t.process.state==ProcessState::Blocked
+            && matches!(t.blocked,Some(Block::FileRead(_)))) else {return false;};
+        let Some(Block::FileRead(token))=t.blocked else {crate::halt();};
+        let Some(c)=t.context.as_mut() else {crate::halt();};
+        if !c.valid(&t.process) || c.frame[14]!=0 {crate::halt();}
+        serial::line("");
+        let result=serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage);
+        c.frame[14]=result as u64;
+        t.blocked=None;t.process.state=ProcessState::Ready;
+        t.ready_since=unsafe {crate::timer::tsc()};
+        serial::line("");serial::write(if t.file_pair {"ZEROOS_P3_FILE_PAIR_RET PID="} else {"ZEROOS_P3_USER_FILE_RET PID="});serial::number(t.process.pid);
+        serial::write(" TOKEN=");serial::number(token);serial::write(" RESULT=");serial::number(result as u64);serial::line("");
+        true
+    }
+    pub(crate) fn file_probe_done(&self,pid:u64)->Option<bool> {
+        self.guard();
+        let Some(t)=self.slots.iter().flatten().find(|t|t.process.pid==pid && t.file_probe) else {return Some(false);};
+        if t.owner.is_some() || !finished(t.process.state) {return None;}
+        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77))
     }
     pub(crate) fn io_wait_request(&self)->Option<(u64,u64)> {
         self.guard();
@@ -902,6 +1039,7 @@ impl TaskTable {
                 Some(Block::Until(deadline)) => now >= deadline,
                 Some(Block::WaitPid(pid)) => done.contains(&Some(pid)),
                 Some(Block::IoRead(_)) | None => false,
+                Some(Block::FileRead(_)) => false,
             };
             if ready {
                 t.blocked = None;
@@ -959,7 +1097,7 @@ impl TaskTable {
                 executed && match t.process.state {
                     ProcessState::Ready => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
-                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5)
+                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                     ProcessState::Exited => {
                         let f = read_volatile(addr_of!(RETURN_FRAME));
@@ -981,7 +1119,7 @@ impl TaskTable {
                 ProcessState::Ready => check_yield(&t.process, c)
                     && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                 ProcessState::Blocked if t.blocking_probe => c.valid(&t.process)
-                    && matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5)
+                    && matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6)
                     && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                 ProcessState::Exited if t.blocking_probe => {
                     let f = read_volatile(addr_of!(RETURN_FRAME));
@@ -1009,6 +1147,10 @@ impl TaskTable {
                 // Fixture capability, not a raw-disk syscall for ordinary ELF.
                 if t.io_probe && !t.ap_runtime && arg==0 {Some(Block::IoRead(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
+            } else if reason==6 {
+                // Experimental BSP-only file capability; ordinary ELF receives ENOSYS.
+                if t.file_probe && !t.ap_runtime {Some(Block::FileRead(lease.generation))}
+                else {c.frame[14]=-38i64 as u64;None}
             } else {resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])};
             if t.blocked.is_some() {
                 serial::write("TASK BLOCK: "); serial::number(t.process.pid); serial::line("");
@@ -1024,7 +1166,7 @@ impl TaskTable {
                 if t.progress_slices == 2 { serial::write("TASK ELF PREEMPT: "); serial::number(t.process.pid); serial::line(""); }
             }
             if let Some(status) = t.exit_status {
-                if t.io_probe {serial::line("");}
+                if t.io_probe || t.file_probe {serial::line("");}
                 serial::write("TASK ELF EXIT: "); serial::number(t.process.pid); serial::write(" STATUS: "); serial::number(status); serial::line("");
             }
         }
@@ -1069,8 +1211,14 @@ impl TaskTable {
             let t = slot.take().unwrap();
             let owned = 6 + t.process.space.extra.iter().filter(|&&p| p != 0).count() as u64;
             let pid=t.process.pid;
+            let live_files=t.file_handles.slots.iter().flatten().count();
             if !unsafe { t.process.destroy(frames) } || frames.remaining() != before + owned {
                 serial::line("TASK_TABLE_REAP_FAILED"); crate::halt();
+            }
+            if t.file_probe {
+                // The slot and its owned descriptor table are no longer reachable.
+                serial::line("");serial::write(if t.file_pair {"ZEROOS_P3_FILE_PAIR_REAP PID="} else {"ZEROOS_P3_USER_FILE_REAP PID="});serial::number(pid);
+                serial::write(" HANDLES=");serial::number(live_files as u64);serial::line("");
             }
             if t.ap_runtime {
                 serial::line("");serial::write("TASK AP RECLAIM_OK PID=");serial::number(pid);serial::line("");

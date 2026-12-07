@@ -1,4 +1,4 @@
-# Active phase — P3.7c NTFS common file API
+# Active phase — P3.9c external ext2 NVMe read-only admission
 
 P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Below is historical roadmap content, not current priorities.
 

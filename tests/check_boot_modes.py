@@ -34,7 +34,8 @@ for diagnostic in ('memory::self_test','ahci::read_self_test','user::self_test',
  line=next(l for l in main.splitlines() if diagnostic in l);assert line.startswith('        '),diagnostic
 assert smp.index('shootdown_test(ap_count, rate, base)')<smp.index('if !dispatch_test(ap_count, rate, base)')<smp.index('SMP_NORMAL_STOP_OK')
 assert smp.count('if !stop_aps(ap_count, rate, base)')==2
-assert nv.index('let passed=if diagnostic')<nv.index('let stopped=regs.write32(0x14,0)')<nv.index('let disabled=pci::nvme_enable_dma(false)')
+boot=nv[nv.index('pub unsafe fn self_test('):nv.index('pub struct Runtime')];assert boot.index('let passed=if diagnostic')<boot.index('let stopped=stop_controller(regs)')<boot.index('let disabled=pci::nvme_enable_dma(false)')
+assert 'regs.write32(0x14,0) && ready(regs,false)' in nv[nv.index('unsafe fn stop_controller('):nv.index('unsafe fn reg64')]
 normal=nv.split('unsafe fn load_boot_data(')[1].split('pub unsafe fn self_test')[0]
 assert 'open(regs,db,p)' in normal and 'runtime_partition(&mut disk,0)' in normal and 'load_catalog_app' in normal
 assert 'write_blocks' not in normal
@@ -42,7 +43,7 @@ assert term.index('if diagnostic {')<term.index('compositor_self_test()')<term.i
 assert '$cases = @($normalCases) + @($cases)' in host
 assert 'if ($RepeatP03 -and' in host
 assert "if ($case.Normal) { $argsLine = $argsLine.Replace('-display none','-display sdl,gl=off') }" in host
-assert "else { $argsLine += ' -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic' }" in host
+assert "else { $argsLine += ' -cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic'" in host
 assert 'BOOT_MODE_DIAGNOSTIC' in (r/'smoke.py').read_text() and '-fw_cfg' in (r/'smoke.py').read_text()
 assert 'if ($Diagnostic)' in (r/'run.ps1').read_text()
 assert 'Invoke-ZeroInputTest -Port $qmpPort -Log $log -NormalOnly' in host

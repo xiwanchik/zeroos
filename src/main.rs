@@ -30,6 +30,7 @@ mod fat32;
 mod gpt;
 mod ntfs;
 mod exfat;
+mod ext2;
 mod vfs;
 mod terminal;
 mod applications;

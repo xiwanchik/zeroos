@@ -52,6 +52,11 @@ def read(f):
  if n and not cont:assert c==0xffffffff
  return b''.join(cluster(c) for c in chain)[:n]
 assert read(files[0])==bytes((i*31+9)&255 for i in range(5000));assert read(files[1])==bytes((i*17+5)&255 for i in range(4200));assert read(files[2])==b'';rejects(read,files[3]);rejects(read,files[4])
+# Range expectations from the actual fixture, including both cluster layouts.
+assert read(files[0])[4080:4336]==bytes((i*31+9)&255 for i in range(4080,4336))
+assert read(files[1])[4080:4336]==bytes((i*17+5)&255 for i in range(4080,4200))
+assert read(files[0])[4900:5156]==bytes((i*31+9)&255 for i in range(4900,5000))
+assert read(files[0])[2**64-1:]==b''
 s=(r/'src/exfat.rs').read_text();assert 'impl<B:Backend> Filesystem for Exfat' in s and 'crate::exfat::self_test' in (r/'src/gpt.rs').read_text()
 for m in re.findall(r'"(EXFAT_[A-Z_]+_OK)"',s):assert all(m in (r/f).read_text() for f in ('smoke.py','smoke.ps1'))
 print('PASS: exFAT primary/backup boot checksums, bitmap, upcase, long names, file sets, fragmented/contiguous reads, cycle/free-cluster rejection (fixture/model/static)')

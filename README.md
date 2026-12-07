@@ -1,3 +1,7 @@
+# Active candidate: P3.9c — external ext2 NVMe read-only
+
+Import ZIP into Developer, run SMART (FULL required), return logs. Host-only libext2fs generator and offline checker are under tests; no new runtime dependency. See docs/STATUS.md and docs/P3_RW_FILESYSTEM.md.
+
 # ZeroOS 0.30.7 — P2.4e asynchronous BSP controller
 
 See `docs/STATUS.md` and `docs/TEST_RESULTS.md`. The SMP command starts bounded AP work; BSP terminal loop services publication and completion without synchronous AP waits. General multi-CPU task scheduling remains incomplete.
@@ -460,3 +464,8 @@ User-supplied log archive: all 3 QEMU profiles PASS; 361/361 Windows markers in 
 - `gpu3dlive`: O toggles asset pyramid / flat cube and pauses, N steps, R resets, Space resumes, M selects cube material mode, Esc stops. Uses existing depth and perspective projection and per-triangle UV (0,0),(1,0),(0,1) with perspective-correct interpolation. Texture samples tinted per triangle. Existing material lighting remains in cube mode, not the asset mode.
 - Runtime negative tests on embedded demo resource: truncation, invalid index, duplicate index, zero texture width. New host model validates malformed headers/lengths/coordinates/counts and independently computes 256x256 reference SHA256 88a5343eb7c25f44abd4927bbde66d12dec8e542155cd9035b18aa6a9d3b2cc4. QMP captures asset and return-to-flat snapshots. 365 FULL / 285 FAST markers per VM; SMART escalates to FULL because source/asset inventory changed.
 - 51/51 host scripts passed (model/static/host harness); Rust, QEMU and Windows PowerShell unavailable in this environment, so actual runtime remains unverified. Next: bounded loading from disposable filesystem fixture, then broader mesh coordinates/UV and scene objects. No hardware 3D, OBJ/glTF/PNG support or arbitrary files yet.
+
+
+### P3.9b compact import
+
+The derived NVMe ext2 fixture is shipped compressed under `tests/` to keep the extracted source package below the Developer import limit. `Get-ZeroFirmware` restores it with .NET on Windows; `run.sh`, `smoke.py`, and direct GPT/policy checks use `tests/prepare_ext2_nvme_fixture.py`. Both reject size or SHA-256 mismatch before use. The original fixture remains unchanged. Do not include generated `fixtures/nvme-ext2-test.img` when repackaging.

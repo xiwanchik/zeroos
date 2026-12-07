@@ -1,0 +1,43 @@
+"""Independent fixture and host gate checks, not Rust/QEMU execution."""
+from pathlib import Path
+import struct,re,textwrap
+from make_ext2_fixture import build
+r=Path(__file__).resolve().parents[1]
+a=(r/'fixtures/ext2-admission.img').read_bytes();assert a==build() and len(a)==65536
+u16=lambda p:struct.unpack_from('<H',a,p)[0]
+u32=lambda p:struct.unpack_from('<I',a,p)[0]
+assert (u16(1080),u16(1082),u32(1048),u32(1100),u32(1120),u32(1124))==(0xef53,1,2,1,2,2)
+assert (u32(1024),u32(1028),u32(1036),u32(1040))==(32,16,8,21)
+assert struct.unpack_from('<IIIHHH',a,4096)==(2,3,4,8,21,1)
+assert a[8192:8194]==b'\xff\0' and a[12288:12292]==b'\xff\x07\0\0'
+p=4*4096+128;assert (u16(p),u32(p+4),u16(p+26),u32(p+40))==(0x41ed,4096,2,5)
+p=4*4096+10*128;assert (u16(p),u32(p+4),u16(p+26),u32(p+28),u32(p+40),u32(p+44))==(0x81a4,5000,1,16,7,6)
+pos=5*4096;names=[]
+while pos<6*4096:
+    ino,rec,n,t=struct.unpack_from('<IHBB',a,pos);assert rec>=8 and rec%4==0 and pos+rec<=6*4096 and n<=rec-8
+    names.append((ino,a[pos+8:pos+8+n],t));pos+=rec
+assert pos==6*4096 and names==[(2,b'.',2),(2,b'..',2),(11,b'hello.bin',1)]
+data=a[7*4096:8*4096]+a[6*4096:6*4096+904];assert data==bytes((i*37+19)&255 for i in range(5000))
+assert len(data[4000:4256])==256 and len(data[4990:])==10
+s=(r/'src/ext2.rs').read_text();assert 'impl<Bk:Backend> Filesystem' in s and 'impl WriteBackend' not in s
+assert '0..blocks' in s and 'blocks[..k].contains(&b)' in s and 'for fault in 1..=6' in s
+assert 'crate::ext2::self_test()' in (r/'src/terminal.rs').read_text()
+# Exercise exact Linux parser, both correct and malformed marker sequences.
+x=(r/'smoke.py').read_text();lo=x.index('        e2range=');hi=x.index('        perf=list(',lo)
+code=compile(textwrap.dedent(x[lo:hi]),'ext2-host-gate','exec')
+base=['ZEROOS_P3_FILE_PAIR_CLEAN A=77 B=78 FREE=5000','ZEROOS_P3_EXT2_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_REJECT_OK CASES=6']
+def valid(rows):
+    result='\n'.join(rows)+'\n';pc=list(re.finditer('(?m)^ZEROOS_P3_FILE_PAIR_CLEAN.*$',result));dma=list(re.finditer('(?m)^ZEROOS_P3_CACHE_DMA_CMDS: (\\d+)$',result))
+    try:exec(code,{'re':re,'result':result,'pc':pc,'dma':dma});return True
+    except (RuntimeError,IndexError):return False
+nvme=['ZEROOS_P3_EXT2_NVME_BEGIN', 'ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256', 'ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437', 'ZEROOS_P3_EXT2_NVME_DONE']
+full=base+nvme[:-1]+['ZEROOS_P3_CACHE_DMA_CMDS: 312',nvme[-1]]
+assert valid(full)
+for bad in (base[:2],base+[base[-1]], [base[0],base[2],base[1]],[base[0],'ZEROOS_P3_CACHE_DMA_CMDS: 1',*base[1:]], [base[0],base[1].replace('256','255'),base[2]]):assert not valid(bad+full[len(base):])
+for bad in (full[:-1],full+[nvme[-1]],full[:3]+full[4:],full[:-2]+['ZEROOS_P3_CACHE_DMA_CMDS: 0',full[-1]],full[:-3]+[full[-3].replace('3995708437','1'),*full[-2:]]):assert not valid(bad)
+for name in ('smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
+    assert base[2] in (r/name).read_text() and nvme[-1] in (r/name).read_text()
+assert 'runtime_partition(disk,4)' in (r/'src/nvme.rs').read_text() and 'crate::ext2::nvme_test(&mut dev)' in (r/'src/nvme.rs').read_text()
+assert 'storage.ext2_nvme_probe()' in (r/'src/terminal.rs').read_text()
+assert 'dev.read_blocks(2048,1,&mut guard)!=Err(BlockError::Range)' in s
+print('PASS: ext2 fixture layout, fragmented range, independent marker gate and negative cases (not VM execution)')

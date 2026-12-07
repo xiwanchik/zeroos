@@ -31,3 +31,5 @@ Thumbs.db
 *.env
 credentials.json
 .secrets/
+# Generated from the pinned compressed fixture at launch
+/fixtures/nvme-ext2-test.img

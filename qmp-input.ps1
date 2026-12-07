@@ -1,4 +1,57 @@
 # QEMU monitor is loopback-only, used solely for simulated guest input.
+# Use an auto-reset high-resolution waitable timer for key gaps only.
+# No global timer-period adjustment, busy-spin, guest or QMP changes.
+function New-ZeroQmpKeyTimer {
+    if (-not ('ZeroOS.QmpKeyTimer' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace ZeroOS {
+    public sealed class QmpKeyTimer : IDisposable {
+        [DllImport("kernel32.dll", EntryPoint="CreateWaitableTimerExW", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        private static extern SafeWaitHandle CreateTimer(IntPtr attributes, string name, uint flags, uint access);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long due, int period, IntPtr callback, IntPtr arg, [MarshalAs(UnmanagedType.Bool)] bool resume);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern uint WaitForSingleObject(SafeWaitHandle timer, uint milliseconds);
+        private readonly SafeWaitHandle timer;
+        public QmpKeyTimer() {
+            // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE.
+            timer = CreateTimer(IntPtr.Zero, null, 2u, 0x00100002u);
+            if (timer.IsInvalid) {
+                int error = Marshal.GetLastWin32Error();
+                timer.Dispose();
+                throw new Win32Exception(error);
+            }
+        }
+        public void Wait(int milliseconds) {
+            if (milliseconds <= 0 || milliseconds > 120) throw new ArgumentOutOfRangeException("milliseconds");
+            long start = Stopwatch.GetTimestamp();
+            double remaining = milliseconds;
+            do {
+                // Relative timeout in negative 100 ns units; one-shot, no APC.
+                long due = -(long)Math.Ceiling(remaining * 10000.0);
+                if (!SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                uint result = WaitForSingleObject(timer, 5000u);
+                if (result != 0u) {
+                    if (result == 0xffffffffu) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    throw new InvalidOperationException("QMP key timer wait failed: " + result);
+                }
+                remaining = milliseconds - (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+            } while (remaining > 0);
+        }
+        public void Dispose() { timer.Dispose(); }
+    }
+}
+'@
+    }
+    return [ZeroOS.QmpKeyTimer]::new()
+}
 function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
@@ -11,7 +64,21 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
     $waitStats = @{Calls=0;Polls=0;Milliseconds=0.0}
     $keyStats = @{Calls=0;RpcMs=0.0;SleepMs=0.0}
     $client = [System.Net.Sockets.TcpClient]::new()
+    $keyWait = $null
+    $keyTimerMode = 'legacy_sleep'
     try {
+        # Preserve qualified baseline/slow/endurance and benchmark-only timings.
+        if ($keyGap -eq 15 -and -not $BenchmarkOnly -and -not $VerifyWhpx -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') {
+            try {
+                $keyWait = New-ZeroQmpKeyTimer
+                $keyTimerMode = 'high_resolution'
+            } catch {
+                # Explicit compatibility fallback at initialization only.
+                $keyTimerMode = 'legacy_unavailable'
+                Write-Warning "QMP high-resolution key timer unavailable: $($_.Exception.Message)"
+            }
+        }
+        Write-Host "QMP KEY TIMER $keyTimerMode"
         $client.NoDelay = $true
         $client.Connect('127.0.0.1', $Port)
         $stream = $client.GetStream()
@@ -57,7 +124,8 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
                 $keyStats.RpcMs+=$keyTimer.Elapsed.TotalMilliseconds
                 $keyTimer.Restart()
-                Start-Sleep -Milliseconds $keyGap
+                if ($null -ne $keyWait) { $keyWait.Wait($keyGap) }
+                else { Start-Sleep -Milliseconds $keyGap }
                 $keyStats.SleepMs+=$keyTimer.Elapsed.TotalMilliseconds
             }
         }
@@ -221,7 +289,8 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('i','o','c','a','c','h','e','ret'); Wait-Guest 'ZEROOS_P3_CACHE_DONE CID='
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
             Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
-            Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'; Wait-Guest 'ZEROOS_P3_FAT32_API_DONE'; Wait-Guest 'ZEROOS_P3_NTFS_API_DONE'
+            Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'; Wait-Guest 'ZEROOS_P3_FAT32_API_DONE'; Wait-Guest 'ZEROOS_P3_NTFS_API_DONE'; Wait-Guest 'ZEROOS_P3_EXFAT_API_DONE'
+            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -277,7 +346,13 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             if ($cancel.Count -ne 1 -or [int]$cancel[0].Groups[1].Value -ne ([int]$ioSpawn[-1].Groups[1].Value+1)) {throw 'Stress cancellation PID mismatch'}
             $err=@([regex]::Matches($data,'(?m)^ZEROOS_P3_IO_ERROR_BEGIN PID=([0-9]+) FREE=[0-9]+\r?$'))
             if ($err.Count -ne 1 -or [int]$err[0].Groups[1].Value -ne ([int]$cancel[0].Groups[1].Value+2)) {throw 'Stress error probe PID mismatch'}
-            $next=[int]$err[0].Groups[1].Value+2
+            $single=@([regex]::Matches($data,'(?m)^ZEROOS_P3_USER_FILE_BEGIN PID=([1-9][0-9]*) FREE=[1-9][0-9]*\r?$'))
+            $pair=@([regex]::Matches($data,'(?m)^ZEROOS_P3_FILE_PAIR_CLEAN A=([1-9][0-9]*) B=([1-9][0-9]*) FREE=[1-9][0-9]*\r?$'))
+            if ($single.Count -ne 1 -or $pair.Count -ne 1 -or
+                [int]$single[0].Groups[1].Value -ne ([int]$err[0].Groups[1].Value+2) -or
+                [int]$pair[0].Groups[1].Value -ne ([int]$single[0].Groups[1].Value+1) -or
+                [int]$pair[0].Groups[2].Value -ne ([int]$pair[0].Groups[1].Value+1)) {throw 'Stress preceding file probe PID mismatch'}
+            $next=[int]$pair[0].Groups[2].Value+1
             $base=Get-StressSnapshot
             if ($base.Rows.Count -ne 0) {throw 'Stress initial task table not empty'}
             $workerCount=[Math]::Min(3,$cpus)
@@ -720,8 +795,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         Test-AutoRuntime
         End-Stage 'process_table'
     } finally {
+        if ($null -ne $keyWait) { $keyWait.Dispose() }
         $client.Dispose()
-        ('{0} key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2} key_hold_ms={4} key_gap_ms={5}' -f ([IO.Path]::GetFileName($Log)),$keyStats.Calls,$keyStats.RpcMs,$keyStats.SleepMs,$keyHold,$keyGap) | Add-Content 'logs/test-timing.txt'
+        ('{0} key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2} key_hold_ms={4} key_gap_ms={5} key_timer={6}' -f ([IO.Path]::GetFileName($Log)),$keyStats.Calls,$keyStats.RpcMs,$keyStats.SleepMs,$keyHold,$keyGap,$keyTimerMode) | Add-Content 'logs/test-timing.txt'
         $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs)
         $line | Add-Content 'logs/test-timing.txt'
     }

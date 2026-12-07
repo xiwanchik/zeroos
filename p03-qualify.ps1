@@ -69,7 +69,7 @@ function Save-BootFailure([int]$Port, [string]$Name, $Process) {
 }
 function Hash-File([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function Read-Serial([string]$Path) { try { [string](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop) } catch { '' } }
-$protected=@{'esp/EFI/BOOT/BOOTX64.EFI'=(Hash-File 'esp/EFI/BOOT/BOOTX64.EFI'); 'fixtures/read-test.img'=$baseline.fixtures.'read-test.img'; 'fixtures/nvme-test.img'=$baseline.fixtures.'nvme-test.img'}
+$protected=@{'esp/EFI/BOOT/BOOTX64.EFI'=(Hash-File 'esp/EFI/BOOT/BOOTX64.EFI'); 'fixtures/read-test.img'=$baseline.fixtures.'read-test.img'; 'fixtures/nvme-test.img'=$baseline.fixtures.'nvme-test.img'; 'fixtures/nvme-ext2-test.img'=$baseline.fixtures.'nvme-ext2-test.img'}
 function Check-Protected {
     foreach ($path in $protected.Keys) { if ((Hash-File $path) -ne $protected[$path]) { throw "Protected EFI/fixture changed: $path" } }
 }

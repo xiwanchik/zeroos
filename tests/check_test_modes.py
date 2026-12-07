@@ -2,6 +2,8 @@
 from pathlib import Path
 import hashlib, json, re
 r=Path(__file__).resolve().parents[1]
+from prepare_ext2_nvme_fixture import prepare
+prepare(r)
 s=(r/'smoke.ps1').read_text(); p=(r/'test-policy.ps1').read_text(); q=(r/'qmp-input.ps1').read_text()
 markers=re.findall(r"'([^']+)'",s.split('$markers = @(')[1].split(')\n')[0]); skip=(r/'tests/fast-skip-markers.txt').read_text().splitlines()
 assert len(markers)==420 and len(set(markers))==420
@@ -15,7 +17,7 @@ assert '$skip -cnotcontains $_' in s and "if ($effectiveMode -eq 'FAST')" in s
 assert "if ($effectiveMode -ne 'FULL') { $cases = @(@{Ram=512;Cpu=2}) }" in s
 assert '@{Ram=256;Cpu=1},@{Ram=512;Cpu=2},@{Ram=2048;Cpu=4}' in s
 assert '-BenchmarkOnly:($effectiveMode' in s
-assert q.index('if ($BenchmarkOnly)') < q.index("foreach ($key in @('h','e','l','x'")
+assert q.index('if ($BenchmarkOnly)') < q.index("Send-Keys @('h','e','l','x'")
 assert "Wait-Guest 'VIRTIO_GPU_BENCHMARK_OK'" in q.split('if ($BenchmarkOnly)')[1].split('return')[0]
 assert '$benchOk -and $blockOk' in s and '$writeOk -and $storageOk -and $appsOk -and $compositorOk' in s
 assert 'NVMe backing image was modified' in s and 'logs/test-mode.txt' in s
@@ -26,6 +28,16 @@ assert '$Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS' in q
 assert '$keyHold = 30; $keyGap = 60' in q and '$keyHold = 50; $keyGap = 120' in q
 assert '$client.NoDelay = $true' in q and q.count("execute='send-key'")==1
 assert 'key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2}' in q
+# Host-only high-resolution wait: preserve 15ms minimum, no global timer changes.
+assert 'CreateWaitableTimerExW' in q and '2u, 0x00100002u' in q
+assert 'SetWaitableTimer(timer, ref due, 0,' in q and 'WaitForSingleObject(timer, 5000u)' in q
+assert 'while (remaining > 0)' in q and 'Stopwatch.GetTimestamp() - start' in q
+assert '$keyWait.Wait($keyGap)' in q and 'else { Start-Sleep -Milliseconds $keyGap }' in q
+assert 'if ($null -ne $keyWait) { $keyWait.Dispose() }' in q
+assert '$keyGap -eq 15 -and -not $BenchmarkOnly -and -not $VerifyWhpx' in q
+assert 'ZEROOS_QMP_LEGACY_TIMER' in q and 'ZEROOS_QMP_LEGACY_TIMER' in s
+assert 'key_timer={6}' in q and 'key_timer_policy=$keyTimerPolicy' in s
+assert 'legacy_unavailable' in q and 'Write-Warning "QMP high-resolution key timer unavailable:' in q
 assert "'fast_15ms'" in s and "'fast_30ms'" in s and "'baseline_60ms'" in s
 assert 'socket.TCP_NODELAY' in (r/'tests/qmp_input.py').read_text()
 version=re.search(r'^version = "(.*?)"$',(r/'Cargo.toml').read_text(),re.M).group(1)
@@ -39,9 +51,9 @@ def digest(path,blob):
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
-assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
+assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","src/ext2.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -114,7 +126,7 @@ assert 'ZEROOS_P2_XSTATE_TASKTABLE_OK' in s and 'ZEROOS_P2_XSTATE_TASKTABLE_OK' 
 # Disk/terminal ELF admission uses qualified CPU policy; legacy fixtures stay explicit.
 assert 'self.spawn_elf_mode(frames,raw,false)' in user
 assert 'self.spawn_elf_mode(frames,raw,use_xsave)' in user
-assert 'tasks.spawn_runtime_elf(frames, &read_buffer[..n])' in (r/'src/terminal.rs').read_text()
+assert 'tasks.spawn_runtime_elf(frames,&read_buffer[..n])' in (r/'src/terminal.rs').read_text()
 assert 'f[0]!=6 || f[2]!=t.process.entry+RUNTIME_XSTATE_EXIT_GATE' in user
 assert 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in s and 'ZEROOS_P2_XSTATE_RUNTIME_ELF_OK' in linux
 # Scope admission happens before touching the live CPU workspace; all
@@ -364,6 +376,31 @@ assert 'self.read_runs(&r,offset,&mut out[..n])' in ntfs
 assert 'storage.file_api_ntfs_probe()' in terminal
 for marker in ('ZEROOS_P3_NTFS_API_BEGIN','ZEROOS_P3_NTFS_API_DIRECTORY_OK ENTRIES=2','ZEROOS_P3_NTFS_API_RESIDENT_OK OFFSET=6 BYTES=12','ZEROOS_P3_NTFS_API_RANGE_OK OFFSET=4080 BYTES=256','ZEROOS_P3_NTFS_API_TAIL_OK OFFSET=4900 BYTES=100','ZEROOS_P3_NTFS_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_NTFS_API_HANDLES_OK','ZEROOS_P3_NTFS_API_DONE'):
     assert marker in nvme and marker in s and marker in linux
+# P3.7d: shared exFAT chain validation before any ranged transfer.
+exfat=(r/'src/exfat.rs').read_text()
+assert 'fn stat_file(' in exfat and 'fn read_range(' in exfat and 'fn load_range(' in exfat
+assert exfat.index('chain[..i].contains(&c)')<exfat.index('self.layout.offset(c)?+start-pos')
+assert 'storage.file_api_exfat_probe()' in terminal
+for marker in ('ZEROOS_P3_EXFAT_API_BEGIN', 'ZEROOS_P3_EXFAT_API_DIRECTORY_OK ENTRIES=5', 'ZEROOS_P3_EXFAT_API_FRAGMENTED_OK OFFSET=4080 BYTES=256', 'ZEROOS_P3_EXFAT_API_CONTIGUOUS_OK OFFSET=4080 BYTES=120', 'ZEROOS_P3_EXFAT_API_TAIL_OK OFFSET=4900 BYTES=100', 'ZEROOS_P3_EXFAT_API_EOF_OK OFFSET=18446744073709551615', 'ZEROOS_P3_EXFAT_API_CHAIN_OK', 'ZEROOS_P3_EXFAT_API_HANDLES_OK', 'ZEROOS_P3_EXFAT_API_DONE'):
+    assert marker in nvme and marker in s and marker in linux
+# P3.8a: actual CPL3 file request, acknowledged BSP context and private stack.
+assert 'Some(Block::FileRead(lease.generation))' in user and 't.file_probe && !t.ap_runtime' in user
+assert 'fn file_stack_alias(' in user and 'offset.checked_add(len)?>4096' in user
+assert 'storage.user_file_at(path,op==1,offset,&mut bounce[..len as usize])' in user
+assert 'fn user_file_at(' in nvme and 'tasks.service_file_probe(storage)' in terminal
+assert 'file_stack_alias(space,ptr,40+path_len)' in user and 'path_len>40' in user
+assert 'matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat")' in user
+assert 'i<5 or 10<=i<19' in linux and '$i -ge 10 -and $i -lt 19' in s
+for marker in ('ZEROOS_P3_USER_FILE_BEGIN','ZEROOS_P3_USER_FILE_RET','ZEROOS_P3_USER_FILE_CLEAN'):
+    assert marker in user+terminal and marker in s and marker in linux
+assert 'file_handles:UserFiles' in user and 'file_handles:UserFiles::new()' in user
+assert 'ZEROOS_P3_USER_FILE_REAP PID=' in user and 'ZEROOS_P3_USER_FILE_REAP PID=' in s and 'ZEROOS_P3_USER_FILE_REAP PID=' in linux
+# P3.8d: two isolated live file tasks, both fully exercised and reaped.
+assert 'spawn_file_pair' in user and 'tasks.spawn_file_pair(frames)' in terminal
+assert 'first.process.space.root==second.process.space.root' in user
+assert '$cacheDma.Count -ne 86' in s and 'len(dma)==86' in linux
+for marker in ('ZEROOS_P3_FILE_PAIR_BEGIN','ZEROOS_P3_FILE_PAIR_RET','ZEROOS_P3_FILE_PAIR_REAP','ZEROOS_P3_FILE_PAIR_CLEAN'):
+    assert marker in user+terminal and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

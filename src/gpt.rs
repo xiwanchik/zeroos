@@ -8,6 +8,11 @@ struct Header { first:u64,last:u64,table:u64,count:u32,crc:u32,guid:[u8;16] }
 pub struct Partition { first:u64,last:u64,kind:[u8;16],id:[u8;16] }
 const EMPTY:Partition=Partition{first:0,last:0,kind:[0;16],id:[0;16]};
 const BASIC:[u8;16]=[0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7];
+const LINUX_DATA:[u8;16]=[0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4];
+const EXPECTED:[(u64,u64,[u8;16]);5]=[(128,8127,BASIC),(8192,78191,BASIC),(78208,110975,BASIC),(111104,143871,BASIC),(143872,145919,LINUX_DATA)];
+fn fixture_layout(t:&Table)->bool {
+    t.len==EXPECTED.len() && t.parts[..t.len].iter().zip(EXPECTED).all(|(p,(first,last,kind))|p.kind==kind && p.first==first && p.last==last)
+}
 fn u32at(b:&[u8],i:usize)->u32 {u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 fn u64at(b:&[u8],i:usize)->u64 {u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
 fn crc_update(mut state:u32,b:&[u8])->u32 {
@@ -85,10 +90,10 @@ pub fn volume<B:Backend>(disk:&mut Device<B>,part:Partition)->Result<Device<Volu
 // QEMU fixture checks; actual mounts are bounded by discovered GPT entries.
 pub fn self_test<B:Backend>(disk:&mut Device<B>)->Option<Partition>{
     if crc32(b"123456789")!=0xcbf4_3926{return None;}
-    let t=discover(disk).ok()?;if t.len!=4{return None;}
+    let t=discover(disk).ok()?;if !fixture_layout(&t){return None;}
     let a=t.parts[0];let b=t.parts[1];let c=t.parts[2];let d=t.parts[3];
     if a.kind!=BASIC || b.kind!=BASIC || c.kind!=BASIC || d.kind!=BASIC || (a.first,a.last,b.first,b.last,c.first,c.last,d.first,d.last)!=(128,8127,8192,78191,78208,110975,111104,143871){return None;}
-    serial::line("GPT PARTITIONS: 4");serial::line("GPT_PARTITION_SELF_TEST_OK");
+    serial::line("GPT PARTITIONS: 5");serial::line("GPT_PARTITION_SELF_TEST_OK");
     // Reject a damaged on-disk header copy in memory and malformed ranges/overlap.
     let blocks=disk.geometry().blocks;let raw=sector(disk,1).ok()?;let h=header(raw,1,blocks).ok()?;
     let mut bad=raw;bad[56]^=1;if header(bad,1,blocks)!=Err(Error::Crc){return None;}
@@ -119,16 +124,13 @@ pub fn self_test<B:Backend>(disk:&mut Device<B>)->Option<Partition>{
 // Revalidate both GPT copies on each runtime request, then select the fixture slot.
 pub fn runtime_partition<B:Backend>(disk:&mut Device<B>,index:usize)->Option<Partition>{
     let t=discover(disk).ok()?;
-    if index>=t.len || t.len!=4{return None;}
-    let p=t.parts[index];
-    let (first,last)=[(128,8127),(8192,78191),(78208,110975),(111104,143871)][index];
-    (p.kind==BASIC && p.first==first && p.last==last).then_some(p)
+    if index>=t.len || !fixture_layout(&t){return None;}
+    Some(t.parts[index])
 }
 
 // The only writable fixture sector lies in the gap between the first two volumes.
-// Revalidate both GPT copies and all four partition ranges before each write session.
+// Revalidate both GPT copies and all five partition ranges before each write session.
 pub fn scratch_allowed<B:Backend>(disk:&mut Device<B>)->bool {
     let Ok(t)=discover(disk) else {return false;};
-    let expected=[(128,8127),(8192,78191),(78208,110975),(111104,143871)];
-    t.len==expected.len() && t.parts[..t.len].iter().zip(expected).all(|(p,(first,last))|p.kind==BASIC && p.first==first && p.last==last)
+    fixture_layout(&t)
 }

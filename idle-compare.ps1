@@ -47,7 +47,7 @@ function Wait-Serial([string]$Path,[string]$Pattern,[int]$Offset=0,[int]$Timeout
 function Measure-One($Build,[int]$PairIndex) {
     $name="$folder/pair$PairIndex-$($Build.Version)"
     $serial="$name.serial.log"; $err="$name.stderr.log"; $out="$name.stdout.log"
-    $flash=New-ZeroFlash -Pair $pair
+    $flash=New-ZeroFlash -Pair $pair -LegacyNvme
     $proc=$null; $client=$null
     try {
         # Only the private ESP copy is replaced, never either existing build.

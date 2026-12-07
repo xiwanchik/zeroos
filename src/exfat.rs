@@ -52,16 +52,31 @@ impl<'a,B:Backend> Exfat<'a,B>{
  }
  fn allocated(&self,c:u32)->bool{self.layout.valid(c)&&self.bitmap[((c-2)/8) as usize]&(1<<((c-2)%8))!=0}
  fn file(&self,index:usize)->Result<Option<File>,Error>{let mut i=0;let mut n=0;while i<CL{match self.root[i]{0=>break,0x85=>{let size=(usize::from(self.root[i+1])+1)*32;let f=decode_set(self.root.get(i..i+size).ok_or(Error::Format)?)?;if n==index{return Ok(Some(f));}n+=1;i+=size;},_=>i+=32}}Ok(None)}
- fn load(&mut self,f:File,out:&mut[u8])->Result<usize,Error>{
-  let size=usize::try_from(f.entry.size).map_err(|_|Error::Buffer)?;if size>out.len(){return Err(Error::Buffer);}if size==0{return Ok(0);}let count=size.div_ceil(CL);if count>32{return Err(Error::Buffer);}
+ fn lookup(&self,name:&str)->Result<File,Error>{
+  for i in 0..CL/32{let Some(f)=self.file(i)? else{break;};if f.entry.name()?.eq_ignore_ascii_case(name){return Ok(f);}}Err(Error::Missing)
+ }
+ // Validate the entire bounded allocation before exposing any file data.
+ fn load_range(&mut self,f:File,offset:u64,out:&mut[u8])->Result<usize,Error>{
+  let size=f.entry.size;
+  if size>32*CL as u64{return Err(Error::Buffer);}
+  let count=size.div_ceil(CL as u64) as usize;
+  let bytes=size.saturating_sub(offset).min(out.len() as u64);
+  if bytes==0{return Ok(0);}
   let mut chain=[0u32;32];let mut c=f.first;
   for i in 0..count{if !self.allocated(c)||self.metadata.contains(&c)||chain[..i].contains(&c){return Err(Error::Chain);}chain[i]=c;if f.contiguous{if i+1<count{c=c.checked_add(1).ok_or(Error::Chain)?;}}else{c=self.layout.next(self.dev,c)?;if i+1==count&&c!=u32::MAX{return Err(Error::Chain);}}}
-  for (i,&c) in chain[..count].iter().enumerate(){let start=i*CL;let end=(start+CL).min(size);read(self.dev,self.layout.offset(c)?,&mut out[start..end])?;}Ok(size)
+  let end=offset+bytes;
+  for (i,&c) in chain[..count].iter().enumerate(){
+   let pos=i as u64*CL as u64;let start=pos.max(offset);let stop=(pos+CL as u64).min(end);
+   if start<stop{read(self.dev,self.layout.offset(c)?+start-pos,&mut out[(start-offset) as usize..(stop-offset) as usize])?;}
+  }
+  Ok(bytes as usize)
  }
 }
 impl<B:Backend> Filesystem for Exfat<'_,B>{
  fn root_entry(&mut self,index:usize)->Result<Option<DirEntry>,Error>{Ok(self.file(index)?.map(|f|f.entry))}
- fn read_file(&mut self,name:&str,out:&mut[u8])->Result<usize,Error>{for i in 0..CL/32{let Some(f)=self.file(i)? else{break;};if f.entry.name()?.eq_ignore_ascii_case(name){return self.load(f,out);}}Err(Error::Missing)}
+ fn read_file(&mut self,name:&str,out:&mut[u8])->Result<usize,Error>{let f=self.lookup(name)?;if f.entry.size>out.len() as u64{return Err(Error::Buffer);}self.load_range(f,0,out)}
+ fn stat_file(&mut self,name:&str)->Result<u64,Error>{Ok(self.lookup(name)?.entry.size)}
+ fn read_range(&mut self,name:&str,offset:u64,out:&mut[u8])->Result<usize,Error>{let f=self.lookup(name)?;self.load_range(f,offset,out)}
 }
 #[inline(never)]
 pub fn self_test<B:Backend>(dev:&mut Device<B>)->Option<()>{

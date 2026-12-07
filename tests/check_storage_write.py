@@ -34,9 +34,9 @@ overlay={lba:a}; read=lambda n:overlay.get(n,sec(n))
 assert read(lba)==a and read(lba-1)==sec(lba-1) and read(lba+1)==sec(lba+1)
 assert read(1)==sec(1) and read(8192)==sec(8192)
 s=(r/'src/nvme.rs').read_text();g=(r/'src/gpt.rs').read_text();block=(r/'src/block.rs').read_text()
-assert 'if lba!=self.write_target || count!=1' in s and 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in s
+assert 'if self.cache.is_some() || lba!=self.write_target || count!=1' in s and 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in s
 assert 'command(0,1,0,0,0,0)' in s and 'pub trait WriteBackend: Backend' in block
-assert 'impl WriteBackend' not in g and 't.len==expected.len()' in g
+assert 'impl WriteBackend' not in g and 't.len==EXPECTED.len()' in g and 'fixture_layout(&t)' in g[g.index('pub fn scratch_allowed'):]
 w=s[s.index('fn write_check_inner'):s.index('pub fn save_note')]
 assert w.index('scratch_allowed')<w.index('scratch_guards')<w.index('STORAGE_WRITE_BOUNDS_OK')<w.index('disk.write_blocks(SCRATCH_LBA,1,&next)')<w.index('disk.flush()')<w.rindex('self.with_device')<w.index('actual!=expected')<w.index('STORAGE_WRITE_GUARDS_OK')
 for n in ('smoke.py','smoke.ps1'):

@@ -3,7 +3,7 @@ use core::{arch::asm, ptr::{read_volatile, write_volatile}};
 use crate::{block::{Backend, Device, Error, Geometry, WriteBackend}, memory::EarlyAllocator,
     paging::{self, MmioPage}, pci, serial, timer, uefi::MemoryMap};
 const DEPTH: u32 = 4;
-pub(crate) const BLOCKS: u64 = 143905;
+pub(crate) const BLOCKS: u64 = 145953;
 const PAGE: u64 = 4096;
 const SCRATCH_LBA: u64 = 8190;
 const NOTE_LBA: u64 = 293;
@@ -289,7 +289,7 @@ unsafe fn run(regs:&MmioPage,db:&MmioPage,p:[u64;5], app:&mut [u8], app_len:&mut
     serial::line("ZEROOS_P3_NVME_SPLIT_OK CID=1 HEAD=1");
     let Ok(mut dev)=Device::new(backend) else {return false;};
     let mut out=[0u8;1024]; let mut scratch=[0u8;512];
-    if dev.capacity()!=Ok(73679360) { return false; }
+    if dev.capacity()!=Ok(74727936) { return false; }
     for lba in [23u64,7,24,7] {
         let count=if lba==23 {2} else {1}; let bytes=count as usize*512;
         if dev.read_blocks(lba,count,&mut out[..bytes]).is_err() { return false; }
@@ -935,6 +935,97 @@ impl Runtime {
             serial::line("ZEROOS_P3_NTFS_API_HANDLES_OK");
             Ok(())
         }).is_ok() && {serial::line("ZEROOS_P3_NTFS_API_DONE");true}
+    }
+    pub(crate) fn file_api_exfat_probe(&mut self)->bool {
+        use crate::vfs::{Vfs,Error as E};
+        serial::line("");serial::line("ZEROOS_P3_EXFAT_API_BEGIN");
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,3).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::exfat::Exfat::mount(&mut dev)?;
+            let mut v=Vfs::new();v.mount("exfat",&mut fs)?;
+            for (i,(name,size)) in [("Fragmented data.bin",5000u64),("Contiguous file.bin",4200),("Empty.txt",0),("Broken.bin",5000),("Free.bin",64)].into_iter().enumerate(){
+                let e=v.root_entry("exfat",i)?.ok_or(E::Missing)?;
+                if e.name()?!=name || e.size!=size{return Err(E::Format);}
+            }
+            if v.stat("/exfat/fragmented data.bin")!=Ok(5000) || v.stat("/exfat/contiguous file.bin")!=Ok(4200)
+                || v.stat("/exfat/empty.txt")!=Ok(0) || v.root_entry("exfat",5)?.is_some() || v.stat("/exfat/missing.txt")!=Err(E::Missing)
+                || v.open("/exfat/fragmented data.bin",true)!=Err(E::ReadOnly){return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_DIRECTORY_OK ENTRIES=5");
+            let h=v.open("/exfat/FRAGMENTED DATA.BIN",false)?;
+            let peer=v.open("/exfat/contiguous file.bin",false)?;
+            let bad=v.open("/exfat/broken.bin",false)?;
+            let free=v.open("/exfat/free.bin",false)?;
+            if v.open("/exfat/empty.txt",false)!=Err(E::Full){return Err(E::Format);}
+            let mut out=[0xa5u8;256];
+            if v.seek(h,4080)!=Ok(4080) || v.read_handle(h,&mut out)!=Ok(256)
+                || v.position(h)!=Ok(4336) || v.position(peer)!=Ok(0)
+                || !out.iter().enumerate().all(|(i,&b)|b==(((i+4080)*31+9)&255) as u8){return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_FRAGMENTED_OK OFFSET=4080 BYTES=256");
+            out.fill(0xa5);
+            if v.seek(peer,4080)!=Ok(4080) || v.read_handle(peer,&mut out)!=Ok(120)
+                || v.position(peer)!=Ok(4200) || v.position(h)!=Ok(4336)
+                || !out[..120].iter().enumerate().all(|(i,&b)|b==(((i+4080)*17+5)&255) as u8)
+                || out[120..].iter().any(|&b|b!=0xa5){return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_CONTIGUOUS_OK OFFSET=4080 BYTES=120");
+            out.fill(0xa5);
+            if v.seek(h,4900)!=Ok(4900) || v.read_handle(h,&mut out)!=Ok(100)
+                || v.position(h)!=Ok(5000) || !out[..100].iter().enumerate().all(|(i,&b)|b==(((i+4900)*31+9)&255) as u8)
+                || out[100..].iter().any(|&b|b!=0xa5){return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_TAIL_OK OFFSET=4900 BYTES=100");
+            out.fill(0xa5);
+            if v.read_handle(h,&mut out)!=Ok(0) || v.read_handle(peer,&mut out)!=Ok(0)
+                || v.seek(h,u64::MAX)!=Ok(u64::MAX) || v.read_handle(h,&mut out)!=Ok(0)
+                || v.position(h)!=Ok(u64::MAX) || out!=[0xa5;256]{return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_EOF_OK OFFSET=18446744073709551615");
+            // Reject invalid chains even for a request touching only the first cluster.
+            if v.read_handle(bad,&mut out[..16])!=Err(E::Chain) || v.position(bad)!=Ok(0)
+                || v.read_handle(free,&mut out[..16])!=Err(E::Chain) || v.position(free)!=Ok(0)
+                || out!=[0xa5;256]{return Err(E::Format);}
+            serial::line("ZEROOS_P3_EXFAT_API_CHAIN_OK");
+            v.close(h)?;
+            let empty=v.open("/exfat/empty.txt",false)?;
+            if empty==h || v.read_handle(h,&mut out)!=Err(E::Handle) || v.position(empty)!=Ok(0)
+                || v.read_handle(empty,&mut out)!=Ok(0) || out!=[0xa5;256]{return Err(E::Format);}
+            for id in [peer,bad,free,empty]{v.close(id)?;}
+            serial::line("ZEROOS_P3_EXFAT_API_HANDLES_OK");
+            Ok(())
+        }).is_ok() && {serial::line("ZEROOS_P3_EXFAT_API_DONE");true}
+    }
+    pub(crate) fn user_file_at(&mut self,path:&str,read:bool,offset:u64,out:&mut[u8])->Result<u64,crate::vfs::Error> {
+        use crate::vfs::{Vfs,Error as E};
+        let (mount,_)=crate::vfs::split(path)?;
+        let index=match mount {"nvme"=>0,"fat32"=>1,"ntfs"=>2,"exfat"=>3,_=>return Err(E::Unsupported)};
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,index).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            // Same scoped VFS contract on all four read-only volumes.
+            let mut access=|name:&'static str,fs:&mut dyn crate::vfs::Filesystem|->Result<u64,E>{
+                let mut v=Vfs::new();v.mount(name,fs)?;
+                if !read {return v.stat(path);}
+                let h=v.open(path,false)?;
+                v.seek(h,offset)?;
+                let result=v.read_handle(h,out);
+                v.close(h)?;
+                result.map(|n|n as u64)
+            };
+            match index {
+                0=>access("nvme",&mut crate::fat16::Fat16::mount_at(&mut dev,0)?),
+                1=>access("fat32",&mut crate::fat32::Fat32::mount(&mut dev,0)?),
+                2=>access("ntfs",&mut crate::ntfs::Ntfs::mount(&mut dev)?),
+                3=>access("exfat",&mut crate::exfat::Exfat::mount(&mut dev)?),
+                _=>Err(E::Unsupported),
+            }
+        })
+    }
+    pub(crate) fn ext2_nvme_probe(&mut self)->bool {
+        use crate::vfs::Error as E;
+        serial::line("");serial::line("ZEROOS_P3_EXT2_NVME_BEGIN");
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,4).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            crate::ext2::nvme_test(&mut dev)
+        }).is_ok() && {serial::line("ZEROOS_P3_EXT2_NVME_DONE");true}
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};

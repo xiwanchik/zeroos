@@ -48,12 +48,18 @@ for cmd in ['cat '+p for p in names]+['cat /nvme/missing.txt','refresh']:
 s=(r/'src/nvme.rs').read_text();g=(r/'src/gpt.rs').read_text();t=(r/'src/terminal.rs').read_text();main=(r/'src/main.rs').read_text();smp=(r/'src/smp.rs').read_text()
 assert main.index('nvme::self_test')<main.index('smp::self_test')<main.index('terminal::run') and 'slot.completed.load(Ordering::Acquire) == STOP' in smp
 live=s[s.index('pub struct Runtime'):]
-assert 'allocator.reserve' not in live and 'flags&0x200!=0' in live and 'paging::current_cr3()}!=self.root' in live
-assert live.index('pci::nvme_enable_dma(true)')<live.index('paging::with_nvme_mmio')<live.index('open(regs,db,self.pages)')<live.index('operation(&mut dev)')<live.index('regs.write32(0x14,0) && ready(regs,false)')<live.index('let disabled=pci::nvme_enable_dma(false)')<live.index('STORAGE_LIVE_STOP_OK')
-assert 'self.failed=true;return Err(E::Io)' in live and 'transport_ok=!backend.failed && backend.commands>0' in live
+# Current ownership predicate, scoped MMIO, cache accounting and stop path.
+owner=live[live.index('fn owns_controller('):live.index('fn valid_read_queue(')]
+assert 'allocator.reserve' not in live and 'flags&0x200==0' in owner and 'paging::current_cr3()}==self.root' in owner and '==self.owner' in owner
+session=live[live.index('fn with_session<T>'):live.index('pub(crate) fn quiesce(')]
+assert '!self.owns_controller()' in session and 'self.async_active()' in session and 'self.quiesced' in session
+assert session.index('pci::nvme_enable_dma(true)')<session.index('paging::with_nvme_mmio')<session.index('open(regs,db,self.pages)')<session.index('operation(&mut dev)')<session.index('stop_controller(regs)')<session.index('let disabled=pci::nvme_enable_dma(false)')<session.index('STORAGE_LIVE_STOP_OK')
+assert 'regs.write32(0x14,0) && ready(regs,false)' in s[s.index('unsafe fn stop_controller'):s.index('unsafe fn reg64')]
+assert 'self.failed=true;return Err(E::Io)' in session and 'transport_ok=!backend.failed && accounted && backend.io.quiescent()' in session
+assert 'backend.logical_reads==backend.commands+backend.cache_hits' in session and 'backend.commands>0' in session
 assert 'let t=discover(disk).ok()?' in g[g.index('pub fn runtime_partition'):]
 assert all(f'v.mount("{m}", &mut fs)' in live or f'v.mount("{m}",&mut fs)' in live for m in ('nvme','fat32','ntfs','exfat'))
 assert 'storage.read(path,&mut read_buffer[..8192])' in t and '*catalog=new' in t and 'registry.launch(frames,app)' in t
-# Fourteen stop acknowledgements: eleven old sessions plus two config-save sessions and one config read.
-assert 'Count -eq 14' in (r/'smoke.ps1').read_text() and 'STORAGE_LIVE_STOP_OK\\r?$",result))!=14' in (r/'smoke.py').read_text()
+# Six explicit stopped sessions in diagnostic mode; zero in normal mode. Persistent reads have separate queue evidence.
+assert 'STORAGE_LIVE_STOP_OK' in (r/'smoke.ps1').read_text() and 'Count -eq 6' in (r/'smoke.ps1').read_text() and 'STORAGE_LIVE_STOP_OK\\r?$",result))!=6' in (r/'smoke.py').read_text()
 print('PASS: four runtime checksums from actual disk fixture, input sequences, cleanup/poison and routing contract (fixture/static only)')

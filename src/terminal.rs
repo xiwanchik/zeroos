@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -26,6 +26,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"iocache") { Command::IoCache }
     else if line.eq_ignore_ascii_case(b"ioquiesce") { Command::IoQuiesce }
     else if line.eq_ignore_ascii_case(b"iofile") { Command::IoFile }
+    else if line.eq_ignore_ascii_case(b"iouserfile") { Command::IoUserFile }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -237,6 +238,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut replacement:Option<(u64,u64)>=None; // old PID, new PID
     let mut cancel_free:Option<u64>=None;
     let mut error_probe:Option<(u64,u64,bool)>=None; // PID, free frames, recovery
+    let mut file_probe:Option<(u64,u64)>=None; // PID, free frames
+    let mut file_pair:Option<(u64,u64,u64)>=None; // two PIDs, free frames
     loop {
         let scheduled = tasks.auto_slice();
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
@@ -434,6 +437,36 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         let _=tasks.finish_io_wait(pid,token,-5i64 as u64);
                     },
                 }
+            }
+        }
+        let file_serviced=if (file_probe.is_some() || file_pair.is_some()) && !storage.async_active() && !smp_probe.active() {tasks.service_file_probe(storage)} else {false};
+        let scheduled=scheduled || file_serviced;
+        if let Some((pid,free))=file_probe {
+            if let Some(ok)=tasks.file_probe_done(pid) {
+                if !ok || tasks.reap(frames)!=1 || frames.remaining()!=free || tasks.list().next().is_some() {
+                    serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();
+                }
+                file_probe=None;
+                serial::line("");serial::write("ZEROOS_P3_USER_FILE_CLEAN PID=");serial::number(pid);
+                serial::write(" FREE=");serial::number(free);serial::line("");
+                let Some((a,b))=tasks.spawn_file_pair(frames) else {serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();};
+                if a==b || frames.remaining()!=free-12 {serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();}
+                file_pair=Some((a,b,free));
+                serial::line("");serial::write("ZEROOS_P3_FILE_PAIR_BEGIN A=");serial::number(a);
+                serial::write(" B=");serial::number(b);serial::write(" FREE=");serial::number(free);serial::line("");
+            }
+        }
+        if let Some((a,b,free))=file_pair {
+            let first=tasks.file_probe_done(a);let second=tasks.file_probe_done(b);
+            if first==Some(false) || second==Some(false) {serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();}
+            if first==Some(true) && second==Some(true) {
+                if tasks.reap(frames)!=2 || frames.remaining()!=free || tasks.list().next().is_some() {
+                    serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();
+                }
+                file_pair=None;
+                serial::line("");serial::write("ZEROOS_P3_FILE_PAIR_CLEAN A=");serial::number(a);
+                serial::write(" B=");serial::number(b);serial::write(" FREE=");serial::number(free);serial::line("");
+                if !crate::ext2::self_test() || !storage.ext2_nvme_probe(){serial::line("EXT2_ADMISSION_SELF_TEST_FAILED");crate::halt();}
             }
         }
         let mut incoming=None;
@@ -649,10 +682,22 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
+                    Command::IoUserFile => {
+                        if file_probe.is_some() || file_pair.is_some() || storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
+                            console.line("User file probe requires idle storage and an empty task table.");
+                        } else {
+                            let free=frames.remaining();
+                            let Some(pid)=tasks.spawn_file_probe(frames) else {serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();};
+                            if frames.remaining()!=free-6 {serial::line("VFS_USER_FILE_SELF_TEST_FAILED");crate::halt();}
+                            file_probe=Some((pid,free));
+                            serial::line("");serial::write("ZEROOS_P3_USER_FILE_BEGIN PID=");serial::number(pid);
+                            serial::write(" FREE=");serial::number(free);serial::line("");
+                        }
+                    }
                     Command::IoFile => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
                             console.line("File API probe requires idle storage and an empty task table.");
-                        } else if !storage.file_api_probe() || !storage.file_api_fat32_probe() || !storage.file_api_ntfs_probe() {serial::line("VFS_FILE_API_SELF_TEST_FAILED");crate::halt();}
+                        } else if !storage.file_api_probe() || !storage.file_api_fat32_probe() || !storage.file_api_ntfs_probe() || !storage.file_api_exfat_probe() {serial::line("VFS_FILE_API_SELF_TEST_FAILED");crate::halt();}
                     }
                     Command::IoQuiesce => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
