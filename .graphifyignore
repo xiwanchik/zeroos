@@ -1,0 +1,20 @@
+# Development-only graph; no binary fixtures or generated output.
+target/
+esp/
+logs/
+.vm/
+graphify-out/
+fixtures/
+*.img
+*.img.gz
+*.elf
+*.bin
+*.fd
+*.ppm
+*.webp
+*.zip
+*.pem
+*.key
+*.env
+credentials.json
+.secrets/
