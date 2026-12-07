@@ -566,7 +566,8 @@ impl Runtime {
                             serial::write(" DMA=");serial::number(backend.commands as u64);serial::line("");
                         }
                         if trace {log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);}
-                        else {log("ZEROOS_P3_CACHE_DMA_CMDS: ",backend.commands as u64);}
+                        else if persistent {log("ZEROOS_P3_CACHE_DMA_CMDS: ",backend.commands as u64);}
+                        else {log("ZEROOS_P3_COHERENCE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
                             evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
                             next_queue=Some(backend.io);
@@ -593,8 +594,10 @@ impl Runtime {
             serial::write(" PHASE=");serial::number(phase as u64);serial::line("");
             serial::line("ZEROOS_P3_NVME_READ_QUIESCENT");
             }
-        } else {
+        } else if trace {
             serial::line("STORAGE_LIVE_STOP_OK");
+        } else {
+            serial::line("ZEROOS_P3_COHERENCE_STOP_OK");
         }
         result
     }
@@ -653,6 +656,51 @@ impl Runtime {
             || out!=before || end!=(base+5)&0xffff || self.cache_cid()!=end {return false;}
         serial::line("ZEROOS_P3_CACHE_BOUNDS_OK");
         log("ZEROOS_P3_CACHE_DONE CID=",end as u64);
+        true
+    }
+    // Test only the existing authorized disposable scratch sector.
+    // All writes remain uncached, FUA + flush, with full guard checks.
+    fn coherence_write(&mut self,old:&[u8;512],new:&[u8;512])->Result<(),crate::vfs::Error> {
+        use crate::vfs::Error as E;
+        self.with_session(SCRATCH_LBA,false,false,|disk| {
+            if !crate::gpt::scratch_allowed(disk) {return Err(E::Format);}
+            scratch_guards(disk)?;
+            let mut actual=[0u8;512];
+            disk.read_blocks(SCRATCH_LBA,1,&mut actual).map_err(|_|E::Io)?;
+            if &actual!=old || old==new {return Err(E::Format);}
+            disk.write_blocks(SCRATCH_LBA,1,new).map_err(|_|E::Io)?;
+            disk.flush().map_err(|_|E::Io)?;
+            serial::line("ZEROOS_P3_COHERENCE_FLUSH_OK");
+            scratch_guards(disk)?;
+            Ok(())
+        })
+    }
+    pub(crate) fn cache_coherence_probe(&mut self)->bool {
+        if self.failed || self.async_active() || !self.owns_controller() || self.read_queue.is_none() {return false;}
+        // No manual invalidation here: use the real write/reset path.
+        let mut original=[0u8;512];let mut actual=[0u8;512];
+        let base=self.cache_cid();
+        serial::line("");log("ZEROOS_P3_COHERENCE_BEGIN CID=",base as u64);
+        if self.read_cached_sector(SCRATCH_LBA,&mut original)!=Ok(false)
+            || self.cache_cid()!=(base+1)&0xffff
+            || self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Ok(true)
+            || actual!=original || self.cache_cid()!=(base+1)&0xffff {return false;}
+        let a=write_pattern(0x53);let b=write_pattern(0xb9);
+        let next=if original==a {b} else if original==b || original==[0;512] {a} else {return false;};
+        let digest=|bytes:&[u8;512]|bytes.iter().fold(2166136261u32,|h,&v|(h^u32::from(v)).wrapping_mul(16777619));
+        log("ZEROOS_P3_COHERENCE_WARM FNV32=",digest(&original) as u64);
+        for (index,(old,new)) in [(&original,&next),(&next,&original)].into_iter().enumerate() {
+            if self.coherence_write(old,new).is_err() || self.read_queue.is_some()
+                || self.cache.iter().any(|e|e.lba!=u64::MAX) {self.failed=true;return false;}
+            // After the write has stopped, this read must reopen at CID0
+            // and issue a real command; the next read must be a hit.
+            if self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Ok(false) || self.cache_cid()!=1
+                || &actual!=new || self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Ok(true)
+                || &actual!=new || self.cache_cid()!=1 {return false;}
+            serial::write("ZEROOS_P3_COHERENCE_READ INDEX=");serial::number(index as u64);
+            serial::write(" CID=1 FNV32=");serial::number(digest(&actual) as u64);serial::line("");
+        }
+        serial::line("ZEROOS_P3_COHERENCE_RESTORED");
         true
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {

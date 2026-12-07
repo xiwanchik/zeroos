@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
         bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
         end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
-        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==5 and
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==8 and
                 err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
                 cache[9].start()<bound[0].start()<end[0].start()):
             raise RuntimeError('missing cache evidence')
@@ -225,6 +225,27 @@ with tempfile.TemporaryDirectory() as tmp:
                 if d[1]!='1' or not last<d.start()<row.start():
                     raise RuntimeError('invalid cache DMA miss')
             cid,last=next_cid,row.start()
+        coh=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_BEGIN CID=37\r?$',result))
+        warm=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_WARM FNV32=(\d+)\r?$',result))
+        flush=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_FLUSH_OK\r?$',result))
+        writes=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_DMA_CMDS: ([1-9]\d*)\r?$',result))
+        stops=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_STOP_OK\r?$',result))
+        reads=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_READ INDEX=([01]) CID=1 FNV32=(\d+)\r?$',result))
+        restored=list(re.finditer(r'(?m)^ZEROOS_P3_COHERENCE_RESTORED\r?$',result))
+        if not (len(coh)==len(warm)==len(restored)==1 and len(flush)==len(writes)==len(stops)==len(reads)==2 and
+                end[0].start()<coh[0].start()<dma[5].start()<warm[0].start() and dma[5][1]=='1' and reads[1].start()<restored[0].start()):
+            raise RuntimeError('missing cache coherence evidence')
+        original=warm[0][1]
+        if original not in ('1299645893','127087045','1810274757'):
+            raise RuntimeError('unexpected scratch contents')
+        changed='1810274757' if original=='127087045' else '127087045'
+        last=warm[0].start()
+        for i,expected_hash in enumerate((changed,original)):
+            d=dma[6+i]
+            if not (last<flush[i].start()<writes[i].start()<stops[i].start()<d.start()<reads[i].start()
+                    and int(writes[i][1])>=7 and d[1]=='1' and int(reads[i][1])==i and reads[i][2]==expected_hash):
+                raise RuntimeError('stale cache, flush or restore mismatch')
+            last=reads[i].start()
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

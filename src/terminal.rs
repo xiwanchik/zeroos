@@ -650,7 +650,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::IoCache => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
                             console.line("Cache probe requires idle storage and an empty task table.");
-                        } else if !storage.cache_probe() {serial::line("NVME_CACHE_SELF_TEST_FAILED");crate::halt();}
+                        } else if !storage.cache_probe() || !storage.cache_coherence_probe() {serial::line("NVME_CACHE_SELF_TEST_FAILED");crate::halt();}
                     }
                     Command::IoCheck => {
                         if let Some(free)=cancel_free.take() {

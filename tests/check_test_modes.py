@@ -326,6 +326,12 @@ assert 'let cached=persistent && trace;' in nvme and 'if cached {backend.cache=S
 assert 'backend.logical_reads==backend.commands+backend.cache_hits' in nvme
 assert 'if self.cache.is_some() || lba!=self.write_target' in nvme
 assert 'ZEROOS_P3_VFS_CACHE REQUESTS=' in nvme and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in s and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in linux
+# P3.6c actual scratch write/flush/stop, cold miss and warm hit.
+assert 'self.with_session(SCRATCH_LBA,false,false' in nvme
+assert 'self.cache.iter().any(|e|e.lba!=u64::MAX)' in nvme
+assert 'storage.cache_coherence_probe()' in terminal
+for marker in ('ZEROOS_P3_COHERENCE_BEGIN CID=','ZEROOS_P3_COHERENCE_WARM FNV32=','ZEROOS_P3_COHERENCE_FLUSH_OK','ZEROOS_P3_COHERENCE_DMA_CMDS: ','ZEROOS_P3_COHERENCE_STOP_OK','ZEROOS_P3_COHERENCE_READ INDEX=','ZEROOS_P3_COHERENCE_RESTORED'):
+    assert marker in nvme and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

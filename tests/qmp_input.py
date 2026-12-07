@@ -323,6 +323,7 @@ def exercise(port, log):
                 keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
             keyseq((*'iocheck','ret'));wait_guest('ZEROOS_P3_IO_ERROR_CLEAN')
             keyseq((*'iocache','ret'));wait_guest('ZEROOS_P3_CACHE_DONE CID=')
+            wait_guest('ZEROOS_P3_COHERENCE_RESTORED')
 
 
 

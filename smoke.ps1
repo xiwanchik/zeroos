@@ -346,7 +346,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
-        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 5 -or
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 8 -or
             $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
             $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
             $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
@@ -364,6 +364,31 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $last=$r.Index;$cid=$next
         }
 
+        $cohBegin=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_BEGIN CID=37\r?$'))
+        $warm=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_WARM FNV32=([0-9]+)\r?$'))
+        $flush=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_FLUSH_OK\r?$'))
+        $writes=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_DMA_CMDS: ([1-9][0-9]*)\r?$'))
+        $stops=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_STOP_OK\r?$'))
+        $reads=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_READ INDEX=([01]) CID=1 FNV32=([0-9]+)\r?$'))
+        $restored=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_COHERENCE_RESTORED\r?$'))
+        if ($cohBegin.Count -ne 1 -or $warm.Count -ne 1 -or $flush.Count -ne 2 -or $writes.Count -ne 2 -or
+            $stops.Count -ne 2 -or $reads.Count -ne 2 -or $restored.Count -ne 1 -or
+            $cohBegin[0].Index -le $cacheEnd[0].Index -or $cacheDma[5].Index -le $cohBegin[0].Index -or
+            $cacheDma[5].Index -ge $warm[0].Index -or $restored[0].Index -le $reads[1].Index) {return $false}
+        $original=$warm[0].Groups[1].Value
+        if ($original -notin @('1299645893','127087045','1810274757')) {return $false}
+        $changed=if ($original -ceq '127087045') {'1810274757'} else {'127087045'}
+        $expectedHash=@($changed,$original);$last=$warm[0].Index
+        for ($i=0;$i -lt 2;$i++) {
+            $d=$cacheDma[6+$i]
+            if ($flush[$i].Index -le $last -or $writes[$i].Index -le $flush[$i].Index -or
+                [int]$writes[$i].Groups[1].Value -lt 7 -or $stops[$i].Index -le $writes[$i].Index -or
+                $d.Index -le $stops[$i].Index -or $d.Groups[1].Value -cne '1' -or
+                $reads[$i].Index -le $d.Index -or [int]$reads[$i].Groups[1].Value -ne $i -or
+                $reads[$i].Groups[2].Value -cne $expectedHash[$i]) {return $false}
+            $last=$reads[$i].Index
+        }
+        if ($cacheDma[5].Groups[1].Value -cne '1') {return $false}
 
     }
     if ($effectiveMode -eq 'FULL') {
