@@ -1,3 +1,12 @@
+# P3.9c — local FULL result (2026-12-07)
+
+- Source ZIP `ZeroOS-P3.9c-ext2-External-NVMe.zip` SHA256 `d42e8502a36310904ed27c11a837796f0ddde9760036dee086be90036046285a`; exact source Git tree `adb24a84cb99cd503280280594fd6bf32e5f7889` (reconstructed from ZIP; not a runtime-tested Git commit SHA).
+- Logs `ZeroOS-logs-20261207-212219.zip` SHA256 `e244119ee8017a337b85de52c14ae7bf04436080e42b8ba573f507835d008ec0`, ZIP CRC valid. SMART selected FULL, 6/6 TCG PASS, endurance=false. All six VM stderr files empty.
+- Normal profile durations 20.44/24.57/26.87 s; diagnostic 40.66/45.28/48.21 s for 1/2/4 CPUs respectively. Every serial log contains ordered ext2 NVMe BEGIN, RANGE_OK OFFSET=4000 BYTES=256, FULL_OK BYTES=5000 FNV32=3995708437 and DONE.
+- P3 remains open; offline e2fsck, WHPX, relevant endurance and physical hardware qualification are not established by this report. No Direct/READY publication.
+
+---
+
 # P3.9c — external ext2 fixture (candidate)
 
 P3.9b accepted: local source ZeroOS-P3.9b-ext2-NVMe-ImportFix.zip SHA256 68ff8ac389adf2af723d1a4e84c3a1f363a740e08bf1e92e8eb749cfc2973e2c; ZeroOS-logs-20261207-210608.zip SHA256 f2bd2a9a269a067254c1ff777118cc4b24f3ab5f9dbdb977b94bf5ad61b0a9e3, CRC valid. SMART escalated FULL, 6/6 TCG, endurance=false, Rust release 23.58s, smoke 212.11s. Independently replayed exact ext2 gate on all six serial logs (86 DMA rows per profile, four ordered NVMe markers, exact 5000 bytes FNV32 3995708437). Six unchanged NVMe backing SHA256 1C8F221CD5D2E97E8429C28ACD39B0A186D6EF4257AF83063B63F316092CF04B, six empty VM stderr, no self-test failure/panic/discarded completion markers. EFI SHA256 273FB78050BF4DC7587CD29392B066AFFB3E8C5CC4F639643E5E28CACC89B938. Existing unused_unsafe user.rs:646, WHPX skipped prior FAIL_WARNINGS. Import fix confirmed; no physical hardware or endurance claim.

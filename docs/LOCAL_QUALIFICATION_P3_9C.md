@@ -20,3 +20,5 @@ Owner requested Graphify (https://github.com/Graphify-Labs/graphify) for codebas
 Build the graph against the exact candidate source; inspect source paths and edges, then use scoped graphify query, path and explain commands before making cross-subsystem changes. Rebuild/update the graph after source changes; record the analyzed Git commit or snapshot hash and Graphify version. Review inferred edges against real Rust, assembly, scripts and tests. Include relevant architecture and requirements documents; exclude generated binaries, disk images, build directories, captured logs and secrets. Keep graph reports and compact useful graph artifacts separate from Developer import archives so the 100 MiB limit is not affected. Graph evidence supports, but never replaces, source review or runtime tests.
 
 Graphify is not installed in the current assistant environment; no actual graph has yet been generated or validated.
+
+Source import now committed on this branch. Exact original candidate source tree: adb24a84cb99cd503280280594fd6bf32e5f7889. Follow-up changes are documentation only. Graphify workflow runs after push.
