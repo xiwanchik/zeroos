@@ -51,7 +51,9 @@ linux=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4')
 assert entries(p,arr)==[(128,8127,basic),(8192,78191,basic),(78208,110975,basic),(111104,143871,basic),(143872,145919,linux)]
 bad=bytearray(arr);struct.pack_into('<Q',bad,4*128+32,143871);rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
 bad=bytearray(arr);bad[4*128+16:4*128+32]=arr[16:32];rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
-assert raw[143872*512:145920*512]==(r/'tests/ext2-external.img').read_bytes()
+from make_ext2_nvme_indirect import build
+assert raw==build()
+assert raw[143872*512:145920*512] != (r/'tests/ext2-external.img').read_bytes()
 # Restore only explicitly changed PMBR / primary GPT bytes before comparing old data region.
 restored=bytearray(raw[:143872*512]);allowed=[(458,462),(512+16,512+20),(512+32,512+40),(512+48,512+56),(512+88,512+92),(64*512+512,64*512+640)]
 for a,b in allowed:restored[a:b]=original[a:b]
@@ -72,5 +74,5 @@ print('PASS: independent GPT PMBR, primary/backup CRC32, ranges, overlap, preser
 # Preserve P3.9c and prove the correction changes only its unsupported group hint.
 old=gzip.decompress((r/'tests/nvme-ext2-p3.9c.img.gz').read_bytes())
 assert hashlib.sha256(old).hexdigest().upper()=='C508AEEB17A281529A5A0B6C844530436876242B623FF1C9A3586A173FE56F79'
-new=(r/'fixtures/nvme-ext2-test.img').read_bytes();off=143872*512+4124
+new=gzip.decompress((r/'tests/nvme-ext2-p3.9c-fix1.img.gz').read_bytes());off=143872*512+4124
 assert old[off]==21 and new[off]==0 and old[:off]==new[:off] and old[off+1:]==new[off+1:]

@@ -13,6 +13,9 @@ on:
       - 'fixtures/ext2-indirect.img'
       - 'tests/check_ext2_indirect.py'
       - 'tests/check_ext2_indirect_fsck.sh'
+      - 'tests/check_ext2_nvme_indirect.py'
+      - 'tests/check_ext2_nvme_indirect_fsck.sh'
+      - 'tests/make_ext2_nvme_indirect.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,8 +44,8 @@ jobs:
           assert len(image)==74727936
           pin=json.loads(pathlib.Path('tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
           assert hashlib.sha256(image).hexdigest().upper()==pin.upper()
-          assert image[143872*512:145920*512]==data
-          print('PASS: external filesystem equals pinned NVMe fifth partition byte for byte')
+          assert hashlib.sha256(image[143872*512:145920*512]).hexdigest()=='dc6bcd2faae49408e1201800cb656dce5b485c37566d81d99b0ea97e09299bdc'
+          print('PASS: original external filesystem and current two-file partition pinned')
           PY
       - name: Run independent read-only e2fsck
         run: |
@@ -57,6 +60,11 @@ jobs:
           sha256sum fixtures/ext2-indirect.img | tee evidence/indirect-sha256.txt
           sh tests/check_ext2_indirect_fsck.sh 2>&1 | tee evidence/indirect-e2fsck.txt
           sha256sum -c evidence/indirect-sha256.txt
+      - name: Check current two-file NVMe partition
+        run: |
+          set -euo pipefail
+          python3 tests/check_ext2_nvme_indirect.py | tee evidence/nvme-indirect-raw.txt
+          sh tests/check_ext2_nvme_indirect_fsck.sh 2>&1 | tee evidence/nvme-indirect-e2fsck.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

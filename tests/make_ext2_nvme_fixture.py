@@ -17,7 +17,7 @@ table=bytearray(source[64*512:96*512]);assert not any(table[512:640]);table[512:
 for lba in (64,145920):img[lba*512:(lba+32)*512]=table
 for here,other,table_lba,old in ((1,145952,64,1),(145952,1,145920,143904)):
  h=bytearray(source[old*512:(old+1)*512]);struct.pack_into('<QQ',h,24,here,other);struct.pack_into('<Q',h,48,145919);struct.pack_into('<Q',h,72,table_lba);struct.pack_into('<I',h,88,zlib.crc32(table));struct.pack_into('<I',h,16,0);struct.pack_into('<I',h,16,zlib.crc32(h[:92]));img[here*512:(here+1)*512]=h
-pin=json.loads((r/'tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
+pin='39B98992DF46389A93B3658804DC8A72AE36A33C7B0690AA00482784E593F68E'
 assert hashlib.sha256(img).hexdigest().upper()==pin
-(r/'tests/nvme-ext2-test.img.gz').write_bytes(gzip.compress(img,compresslevel=9,mtime=0))
+(r/'tests/nvme-ext2-p3.9c-fix1.img.gz').write_bytes(gzip.compress(img,compresslevel=9,mtime=0))
 print('PASS: derived image reproduced; original untouched')

@@ -178,7 +178,9 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
         || guard!=[0xa5;512] {return Err(Error::Format);}
     let mut fs=Ext2::mount(dev)?;let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
     let entry=v.root_entry("ext2",0)?.ok_or(Error::Missing)?;
-    if entry.name()? !="hello.bin" || entry.size!=5000 || v.root_entry("ext2",1)?.is_some()
+    let indirect=v.root_entry("ext2",1)?.ok_or(Error::Missing)?;
+    if entry.name()? !="hello.bin" || entry.size!=5000 || indirect.name()? !="indirect.bin" || indirect.size!=53265
+        || v.root_entry("ext2",2)?.is_some()
         || v.stat("/ext2/hello.bin")!=Ok(5000) || v.stat("/ext2/missing.bin")!=Err(Error::Missing)
         || v.open("/ext2/hello.bin",true)!=Err(Error::ReadOnly){return Err(Error::Format);}
     let h=v.open("/ext2/hello.bin",false)?;let mut out=[0xa5u8;256];v.seek(h,4000)?;
@@ -199,5 +201,28 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
     if v.read_handle(h,&mut out)!=Ok(0) || v.position(h)!=Ok(5000){return Err(Error::Format);}
     v.close(h)?;if v.read_handle(h,&mut out)!=Err(Error::Handle){return Err(Error::Format);}
     serial::write("ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=");serial::number(digest as u64);serial::line("");
+    // Same physical read-only partition and scoped NVMe session. Keep the
+    // memory fault suite intact; verify every byte on the actual device too.
+    const SIZE:usize=13*4096+17;
+    const CROSS:u64=12*4096-19;
+    if v.stat("/ext2/indirect.bin")!=Ok(SIZE as u64) || v.open("/ext2/indirect.bin",true)!=Err(Error::ReadOnly){return Err(Error::Format);}
+    let h=v.open("/ext2/indirect.bin",false)?;
+    let expected=|pos:usize| ((pos*37+pos/4096*11+19)&255) as u8;
+    if v.seek(h,CROSS)!=Ok(CROSS) || v.read_handle(h,&mut out)!=Ok(256)
+        || v.position(h)!=Ok(CROSS+256) || !out.iter().enumerate().all(|(i,&b)|b==expected(CROSS as usize+i)){return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256");
+    v.seek(h,0)?;let mut pos=0usize;let mut digest=2166136261u32;
+    // Block-sized reads bound repeated metadata validation and DMA overhead.
+    let mut block=[0u8;4096];
+    while pos<SIZE{
+        let n=v.read_handle(h,&mut block)?;
+        if n!=(SIZE-pos).min(block.len()) || !block[..n].iter().enumerate().all(|(i,&b)|b==expected(pos+i)){return Err(Error::Format);}
+        for &b in &block[..n]{digest=(digest^u32::from(b)).wrapping_mul(16777619);}pos+=n;
+    }
+    v.seek(h,SIZE as u64-17)?;out.fill(0xa5);
+    if v.read_handle(h,&mut out)!=Ok(17) || v.read_handle(h,&mut out)!=Ok(0) || v.position(h)!=Ok(SIZE as u64)
+        || !out[..17].iter().enumerate().all(|(i,&b)|b==expected(SIZE-17+i)) || out[17..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}
+    v.close(h)?;if v.read_handle(h,&mut out)!=Err(Error::Handle){return Err(Error::Format);}
+    serial::write("ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=");serial::number(digest as u64);serial::line("");
     Ok(())
 }

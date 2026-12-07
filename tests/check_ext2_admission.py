@@ -30,14 +30,14 @@ def valid(rows):
     result='\n'.join(rows)+'\n';pc=list(re.finditer('(?m)^ZEROOS_P3_FILE_PAIR_CLEAN.*$',result));dma=list(re.finditer('(?m)^ZEROOS_P3_CACHE_DMA_CMDS: (\\d+)$',result))
     try:exec(code,{'re':re,'result':result,'pc':pc,'dma':dma});return True
     except (RuntimeError,IndexError):return False
-nvme=['ZEROOS_P3_EXT2_NVME_BEGIN', 'ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256', 'ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437', 'ZEROOS_P3_EXT2_NVME_DONE']
+nvme=['ZEROOS_P3_EXT2_NVME_BEGIN', 'ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256', 'ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437', 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256', 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341', 'ZEROOS_P3_EXT2_NVME_DONE']
 indirect='ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'
 full=base+[indirect]+nvme[:-1]+['ZEROOS_P3_CACHE_DMA_CMDS: 312',nvme[-1]]
 assert valid(full)
 for bad in (base[:2],base+[base[-1]], [base[0],base[2],base[1]],[base[0],'ZEROOS_P3_CACHE_DMA_CMDS: 1',*base[1:]], [base[0],base[1].replace('256','255'),base[2]]):assert not valid(bad+full[len(base):])
-for bad in (full[:4]+full[5:],full[:3]+[indirect,indirect]+full[4:],full[:3]+[indirect.replace('3103856341','1')]+full[4:],full[:-1],full+[nvme[-1]],full[:3]+full[4:],full[:-2]+['ZEROOS_P3_CACHE_DMA_CMDS: 0',full[-1]],full[:-3]+[full[-3].replace('3995708437','1'),*full[-2:]]):assert not valid(bad)
+for bad in (full[:4]+full[5:],full[:3]+[indirect,indirect]+full[4:],full[:3]+[indirect.replace('3103856341','1')]+full[4:],full[:-1],full+[nvme[-1]],full[:3]+full[4:],full[:-2]+['ZEROOS_P3_CACHE_DMA_CMDS: 0',full[-1]],full[:-5]+[full[-5].replace('3995708437','1'),*full[-4:]],full[:-3]+[full[-3].replace('3103856341','1'),*full[-2:]],full[:-4]+full[-3:],full[:-4]+[full[-3],full[-4],*full[-2:]]):assert not valid(bad)
 for name in ('smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
-    assert base[2] in (r/name).read_text() and nvme[-1] in (r/name).read_text() and indirect in (r/name).read_text()
+    assert base[2] in (r/name).read_text() and nvme[-1] in (r/name).read_text() and indirect in (r/name).read_text() and all(m in (r/name).read_text() for m in nvme[-3:-1])
 assert 'runtime_partition(disk,4)' in (r/'src/nvme.rs').read_text() and 'crate::ext2::nvme_test(&mut dev)' in (r/'src/nvme.rs').read_text()
 assert 'storage.ext2_nvme_probe()' in (r/'src/terminal.rs').read_text()
 assert 'dev.read_blocks(2048,1,&mut guard)!=Err(BlockError::Range)' in s
