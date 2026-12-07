@@ -51,7 +51,10 @@ linux=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4')
 assert entries(p,arr)==[(128,8127,basic),(8192,78191,basic),(78208,110975,basic),(111104,143871,basic),(143872,145919,linux)]
 bad=bytearray(arr);struct.pack_into('<Q',bad,4*128+32,143871);rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
 bad=bytearray(arr);bad[4*128+16:4*128+32]=arr[16:32];rejects(entries,p[:-1]+(zlib.crc32(bad),),bad)
-from make_ext2_nvme_indirect import build
+from make_ext2_nvme_indirect import build as build_previous
+import gzip
+assert gzip.decompress((r/'tests/nvme-ext2-p3.9e.img.gz').read_bytes())==build_previous()
+from make_ext2_nvme_groups import build
 assert raw==build()
 assert raw[143872*512:145920*512] != (r/'tests/ext2-external.img').read_bytes()
 # Restore only explicitly changed PMBR / primary GPT bytes before comparing old data region.

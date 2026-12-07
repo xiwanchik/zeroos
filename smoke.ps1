@@ -27,8 +27,8 @@ foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast'
 }
 Remove-Item -LiteralPath 'logs/results.txt','logs/test-mode.txt','logs/test-timing.txt','logs/boot-environment.json' -ErrorAction SilentlyContinue
 $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
-$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } elseif ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { 'fast_15ms' } else { 'fast_12ms' }
-$keyTimerPolicy = if (($pacing -eq 'fast_12ms' -or $pacing -eq 'fast_15ms') -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') { 'high_resolution_preferred' } else { 'legacy_sleep' }
+$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } elseif ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { 'fast_15ms' } elseif ($env:ZEROOS_QMP_SPEED1_KEYS -eq '1') { 'fast_12ms' } else { 'fast_10ms' }
+$keyTimerPolicy = if (($pacing -eq 'fast_10ms' -or $pacing -eq 'fast_12ms' -or $pacing -eq 'fast_15ms') -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') { 'high_resolution_preferred' } else { 'legacy_sleep' }
 @("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "key_timer_policy=$keyTimerPolicy", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
 Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.
@@ -484,7 +484,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($e2range.Count -ne 1 -or $e2reject.Count -ne 1 -or $e2range[0].Index -le $pc[0].Index -or
             $e2reject[0].Index -le $e2range[0].Index -or @($cacheDma|Where-Object {$_.Index -gt $pc[0].Index -and $_.Index -lt $e2reject[0].Index}).Count -ne 0) {return $false}
         $last=$e2reject[0].Index
-        foreach ($marker in @('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_DONE')) {
+        foreach ($marker in @('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_DONE')) {
             $m=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
             if ($m.Count -ne 1 -or $m[0].Index -le $last) {return $false}
             if ($marker -ceq 'ZEROOS_P3_EXT2_NVME_DONE' -and ($cacheDma[85].Index -le $last -or $cacheDma[85].Index -ge $m[0].Index -or [int]$cacheDma[85].Groups[1].Value -le 0)) {return $false}

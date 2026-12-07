@@ -244,7 +244,13 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
     let mut guard=[0xa5u8;512];
     if dev.capacity()!=Ok(1048576) || dev.read_blocks(2048,1,&mut guard)!=Err(BlockError::Range)
         || guard!=[0xa5;512] {return Err(Error::Format);}
-    let mut fs=Ext2::mount(dev)?;let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
+    let mut fs=Ext2::mount(dev)?;
+    if fs.bpg!=128 || fs.ipg!=32 || fs.groups[1].start!=128 || fs.groups[1].end!=256{return Err(Error::Format);}
+    let mut ino=None;fs.scan(|name,n|{if name==b"indirect.bin"{ino=Some(n);true}else{false}})?;
+    let n=ino.ok_or(Error::Missing)?;if n!=33{return Err(Error::Format);}
+    let layout=fs.inode(n)?;
+    if layout.used!=14 || layout.indirect!=163 || !layout.blocks[..layout.used].iter().enumerate().all(|(k,&b)|b==if k%2==0{6+k as u32}else{134+k as u32}){return Err(Error::Format);}
+    let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
     let entry=v.root_entry("ext2",0)?.ok_or(Error::Missing)?;
     let indirect=v.root_entry("ext2",1)?.ok_or(Error::Missing)?;
     if entry.name()? !="hello.bin" || entry.size!=5000 || indirect.name()? !="indirect.bin" || indirect.size!=53265
@@ -290,7 +296,11 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
     v.seek(h,SIZE as u64-17)?;out.fill(0xa5);
     if v.read_handle(h,&mut out)!=Ok(17) || v.read_handle(h,&mut out)!=Ok(0) || v.position(h)!=Ok(SIZE as u64)
         || !out[..17].iter().enumerate().all(|(i,&b)|b==expected(SIZE-17+i)) || out[17..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}
+    v.seek(h,4077)?;
+    if v.read_handle(h,&mut out)!=Ok(256) || v.position(h)!=Ok(4333) || !out.iter().enumerate().all(|(i,&b)|b==expected(4077+i)){return Err(Error::Format);}
     v.close(h)?;if v.read_handle(h,&mut out)!=Err(Error::Handle){return Err(Error::Format);}
     serial::write("ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=");serial::number(digest as u64);serial::line("");
+    if digest!=3103856341{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341");
     Ok(())
 }

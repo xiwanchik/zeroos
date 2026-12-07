@@ -44,7 +44,7 @@ def build():
 
 if __name__=='__main__':
     image=build()
-    pin=json.loads((r/'tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
+    pin='B9FAF73597113B11BC48B7CEBC62165532BD66CABCA88AB8249C6A54CEC7527F'
     assert sha(image).upper()==pin
-    (r/'tests/nvme-ext2-test.img.gz').write_bytes(gzip.compress(image,compresslevel=9,mtime=0))
+    (r/'tests/nvme-ext2-p3.9e.img.gz').write_bytes(gzip.compress(image,compresslevel=9,mtime=0))
     print('PASS: derived exact two-file NVMe fixture',sha(image))

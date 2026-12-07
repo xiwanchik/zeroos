@@ -23,22 +23,22 @@ assert '$benchOk -and $blockOk' in s and '$writeOk -and $storageOk -and $appsOk 
 assert 'NVMe backing image was modified' in s and 'logs/test-mode.txt' in s
 assert 'logs/test-timing.txt' in s and 'logs/stage-timing.txt' in (r/'start.ps1').read_text()
 # Host-only input pacing: no guest shortcut, preserve explicit baseline.
-assert '$keyHold = 7; $keyGap = 12' in q and '$keyHold = 7; $keyGap = 15' in q and 'ZEROOS_QMP_PREVIOUS_KEYS' in q and '$keyHold = 15; $keyGap = 30' in q
+assert '$keyHold = 7; $keyGap = 10' in q and 'ZEROOS_QMP_SPEED1_KEYS' in q and '$keyHold = 7; $keyGap = 12' in q and '$keyHold = 7; $keyGap = 15' in q and 'ZEROOS_QMP_PREVIOUS_KEYS' in q and '$keyHold = 15; $keyGap = 30' in q
 assert '$Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS' in q
 assert '$keyHold = 30; $keyGap = 60' in q and '$keyHold = 50; $keyGap = 120' in q
 assert '$client.NoDelay = $true' in q and q.count("execute='send-key'")==1
 assert 'key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2}' in q
-# Host-only high-resolution wait: preserve bounded 12/15ms pacing, no global timer changes.
+# Host-only high-resolution wait: preserve bounded 10/12/15ms pacing, no global timer changes.
 assert 'CreateWaitableTimerExW' in q and '2u, 0x00100002u' in q
 assert 'SetWaitableTimer(timer, ref due, 0,' in q and 'WaitForSingleObject(timer, 5000u)' in q
 assert 'while (remaining > 0)' in q and 'Stopwatch.GetTimestamp() - start' in q
 assert '$keyWait.Wait($keyGap)' in q and 'else { Start-Sleep -Milliseconds $keyGap }' in q
 assert 'if ($null -ne $keyWait) { $keyWait.Dispose() }' in q
-assert '($keyGap -eq 12 -or $keyGap -eq 15) -and -not $BenchmarkOnly -and -not $VerifyWhpx' in q
+assert '($keyGap -eq 10 -or $keyGap -eq 12 -or $keyGap -eq 15) -and -not $BenchmarkOnly -and -not $VerifyWhpx' in q
 assert 'ZEROOS_QMP_LEGACY_TIMER' in q and 'ZEROOS_QMP_LEGACY_TIMER' in s
 assert 'key_timer={6}' in q and 'key_timer_policy=$keyTimerPolicy' in s
 assert 'legacy_unavailable' in q and 'Write-Warning "QMP high-resolution key timer unavailable:' in q
-assert "'fast_12ms'" in s and 'ZEROOS_QMP_PREVIOUS_KEYS' in s and "'fast_15ms'" in s and "'fast_30ms'" in s and "'baseline_60ms'" in s
+assert "'fast_10ms'" in s and 'ZEROOS_QMP_SPEED1_KEYS' in s and "'fast_12ms'" in s and 'ZEROOS_QMP_PREVIOUS_KEYS' in s and "'fast_15ms'" in s and "'fast_30ms'" in s and "'baseline_60ms'" in s
 assert 'socket.TCP_NODELAY' in (r/'tests/qmp_input.py').read_text()
 version=re.search(r'^version = "(.*?)"$',(r/'Cargo.toml').read_text(),re.M).group(1)
 allowed=set(re.findall(r"'([^']+)'",p.split('$allowed = @(')[1].split(')')[0]))

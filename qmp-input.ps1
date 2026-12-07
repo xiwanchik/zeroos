@@ -55,7 +55,8 @@ namespace ZeroOS {
 function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
-    $keyHold = 7; $keyGap = 12
+    $keyHold = 7; $keyGap = 10
+    if ($env:ZEROOS_QMP_SPEED1_KEYS -eq '1') { $keyHold = 7; $keyGap = 12 }
     if ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { $keyHold = 7; $keyGap = 15 }
     if ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { $keyHold = 15; $keyGap = 30 }
     if ($Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { $keyHold = 30; $keyGap = 60 }
@@ -69,7 +70,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
     $keyTimerMode = 'legacy_sleep'
     try {
         # Preserve qualified baseline/slow/endurance and benchmark-only timings.
-        if (($keyGap -eq 12 -or $keyGap -eq 15) -and -not $BenchmarkOnly -and -not $VerifyWhpx -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') {
+        if (($keyGap -eq 10 -or $keyGap -eq 12 -or $keyGap -eq 15) -and -not $BenchmarkOnly -and -not $VerifyWhpx -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') {
             try {
                 $keyWait = New-ZeroQmpKeyTimer
                 $keyTimerMode = 'high_resolution'
@@ -291,7 +292,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
             Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
             Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'; Wait-Guest 'ZEROOS_P3_FAT32_API_DONE'; Wait-Guest 'ZEROOS_P3_NTFS_API_DONE'; Wait-Guest 'ZEROOS_P3_EXFAT_API_DONE'
-            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
+            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
