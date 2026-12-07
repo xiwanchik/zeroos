@@ -51,7 +51,7 @@ def digest(path,blob):
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
-assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","src/ext2.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img","fixtures/ext2-indirect.img"}
+assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","src/ext2.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img","fixtures/ext2-indirect.img","fixtures/ext2-groups.img"}
 assert not set(manifest)-set(actual)
 assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.

@@ -20,7 +20,7 @@ assert pos==6*4096 and names==[(2,b'.',2),(2,b'..',2),(11,b'hello.bin',1)]
 data=a[7*4096:8*4096]+a[6*4096:6*4096+904];assert data==bytes((i*37+19)&255 for i in range(5000))
 assert len(data[4000:4256])==256 and len(data[4990:])==10
 s=(r/'src/ext2.rs').read_text();assert 'impl<Bk:Backend> Filesystem' in s and 'impl WriteBackend' not in s
-assert '0..blocks' in s and 'blocks[..k].contains(&b)' in s and 'for fault in 1..=6' in s
+assert 'start..end' in s and 'blocks[..k].contains(&b)' in s and 'for fault in 1..=6' in s
 assert 'crate::ext2::self_test()' in (r/'src/terminal.rs').read_text()
 # Exercise exact Linux parser, both correct and malformed marker sequences.
 x=(r/'smoke.py').read_text();lo=x.index('        e2range=');hi=x.index('        perf=list(',lo)
@@ -32,12 +32,14 @@ def valid(rows):
     except (RuntimeError,IndexError):return False
 nvme=['ZEROOS_P3_EXT2_NVME_BEGIN', 'ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256', 'ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437', 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256', 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341', 'ZEROOS_P3_EXT2_NVME_DONE']
 indirect='ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'
-full=base+[indirect]+nvme[:-1]+['ZEROOS_P3_CACHE_DMA_CMDS: 312',nvme[-1]]
+groups='ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'
+full=base+[indirect,groups]+nvme[:-1]+['ZEROOS_P3_CACHE_DMA_CMDS: 312',nvme[-1]]
 assert valid(full)
+for bad in (full[:4]+full[5:],full[:4]+[groups,groups]+full[5:],full[:4]+[groups.replace("3103856341","1")]+full[5:],full[:3]+[groups,indirect]+full[5:]):assert not valid(bad)
 for bad in (base[:2],base+[base[-1]], [base[0],base[2],base[1]],[base[0],'ZEROOS_P3_CACHE_DMA_CMDS: 1',*base[1:]], [base[0],base[1].replace('256','255'),base[2]]):assert not valid(bad+full[len(base):])
 for bad in (full[:4]+full[5:],full[:3]+[indirect,indirect]+full[4:],full[:3]+[indirect.replace('3103856341','1')]+full[4:],full[:-1],full+[nvme[-1]],full[:3]+full[4:],full[:-2]+['ZEROOS_P3_CACHE_DMA_CMDS: 0',full[-1]],full[:-5]+[full[-5].replace('3995708437','1'),*full[-4:]],full[:-3]+[full[-3].replace('3103856341','1'),*full[-2:]],full[:-4]+full[-3:],full[:-4]+[full[-3],full[-4],*full[-2:]]):assert not valid(bad)
 for name in ('smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
-    assert base[2] in (r/name).read_text() and nvme[-1] in (r/name).read_text() and indirect in (r/name).read_text() and all(m in (r/name).read_text() for m in nvme[-3:-1])
+    assert base[2] in (r/name).read_text() and nvme[-1] in (r/name).read_text() and indirect in (r/name).read_text() and groups in (r/name).read_text() and all(m in (r/name).read_text() for m in nvme[-3:-1])
 assert 'runtime_partition(disk,4)' in (r/'src/nvme.rs').read_text() and 'crate::ext2::nvme_test(&mut dev)' in (r/'src/nvme.rs').read_text()
 assert 'storage.ext2_nvme_probe()' in (r/'src/terminal.rs').read_text()
 assert 'dev.read_blocks(2048,1,&mut guard)!=Err(BlockError::Range)' in s

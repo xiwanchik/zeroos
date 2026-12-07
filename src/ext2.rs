@@ -1,4 +1,4 @@
-//! Initial ext2 admission: read-only, one group, 4KiB blocks, 128-byte inodes,
+//! Bounded ext2 admission: read-only, one or two groups, 4KiB blocks, 128-byte inodes,
 //! Direct and bounded single-indirect blocks; flat regular-file root only. No writes.
 use crate::{block::{Backend,Device,Geometry,Error as BlockError},vfs::{Error,DirEntry,Filesystem,Vfs},serial};
 const B:u64=4096;
@@ -8,7 +8,16 @@ fn u32at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())
 fn read<Bk:Backend>(dev:&mut Device<Bk>,off:u64,out:&mut[u8])->Result<(),Error>{
     dev.read_at(off,out,&mut [0u8;512]).map_err(|_|Error::Io)
 }
-struct Ext2<'a,Bk>{dev:&'a mut Device<Bk>,blocks:u32,inodes:u32,bb:u32,ib:u32,it:u32,it_end:u32}
+const MAX_GROUPS:usize=2;
+#[derive(Clone,Copy)]
+struct Group {start:u32,end:u32,bb:u32,ib:u32,it:u32,it_end:u32}
+impl Group{
+    const EMPTY:Self=Self{start:0,end:0,bb:0,ib:0,it:0,it_end:0};
+    fn metadata(&self,n:u32)->bool{
+        n<self.start+2 || n==self.bb || n==self.ib || (self.it..self.it_end).contains(&n)
+    }
+}
+struct Ext2<'a,Bk>{dev:&'a mut Device<Bk>,blocks:u32,inodes:u32,bpg:u32,ipg:u32,groups:[Group;MAX_GROUPS]}
 #[derive(Clone,Copy)]
 struct Inode {mode:u16,size:u64,blocks:[u32;MAX_FILE_BLOCKS],used:usize,indirect:u32}
 impl<'a,Bk:Backend> Ext2<'a,Bk>{
@@ -19,33 +28,54 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         if u32at(&s,24)!=2 || u32at(&s,28)!=2 || u32at(&s,20)!=0 || u16at(&s,88)!=128
             || u32at(&s,92)!=0 || u32at(&s,96)!=2 || u32at(&s,100)&!2!=0{return Err(Error::Unsupported);}
         let blocks=u32at(&s,4);let inodes=u32at(&s,0);let bpg=u32at(&s,32);let ipg=u32at(&s,40);
-        if blocks<8 || blocks>bpg || bpg>32768 || u32at(&s,36)!=bpg || inodes<11 || inodes!=ipg || inodes>1024
+        if blocks<8 || bpg==0 || bpg>32768 || bpg%8!=0 || u32at(&s,36)!=bpg
+            || ipg<11 || ipg>1024 || ipg%8!=0 || inodes>1024
             || u32at(&s,84)!=11 || u32at(&s,8)>blocks || u64::from(blocks)*B>dev.capacity().map_err(|_|Error::Io)? {return Err(Error::Format);}
-        let mut g=[0u8;32];read(dev,B,&mut g)?;
-        let bb=u32at(&g,0);let ib=u32at(&g,4);let it=u32at(&g,8);let it_end=it.checked_add((inodes+31)/32).ok_or(Error::Format)?;
-        if bb<2 || ib<2 || it<2 || bb>=blocks || ib>=blocks || it_end>blocks || bb==ib
-            || (it..it_end).contains(&bb) || (it..it_end).contains(&ib){return Err(Error::Format);}
-        let mut fs=Self{dev,blocks,inodes,bb,ib,it,it_end};
-        // Validate bitmap counts and reserved metadata before exposing names.
-        let mut bits=[0u8;4096];read(fs.dev,u64::from(bb)*B,&mut bits)?;
-        let allocated=|n:u32|bits[(n/8) as usize]&(1u8<<(n%8))!=0;
-        if !(0..2).chain([bb,ib]).chain(it..it_end).all(allocated)
-            || (0..blocks).filter(|&n|!allocated(n)).count() as u32!=u32at(&s,12)
-            || u32::from(u16at(&g,12))!=u32at(&s,12){return Err(Error::Format);}
-        read(fs.dev,u64::from(ib)*B,&mut bits)?;
-        let allocated=|n:u32|bits[(n/8) as usize]&(1u8<<(n%8))!=0;
-        if !(0..10).all(allocated) || (0..inodes).filter(|&n|!allocated(n)).count() as u32!=u32at(&s,16)
-            || u32::from(u16at(&g,14))!=u32at(&s,16){return Err(Error::Format);}
+        let count=(blocks-1)/bpg+1;
+        if count>MAX_GROUPS as u32 || ipg.checked_mul(count)!=Some(inodes){return Err(Error::Unsupported);}
+        // This subset excludes sparse_super and all descriptor relocation/checksum
+        // features. Every group reserves its own superblock and GDT blocks.
+        let mut groups=[Group::EMPTY;MAX_GROUPS];let mut free_blocks=0u32;let mut free_inodes=0u32;
+        let mut bits=[0u8;4096];
+        for index in 0..count {
+            let start=index*bpg;let end=(start+bpg).min(blocks);
+            if end-start<8{return Err(Error::Format);}
+            let mut g=[0u8;32];read(dev,B+u64::from(index)*32,&mut g)?;
+            let bb=u32at(&g,0);let ib=u32at(&g,4);let it=u32at(&g,8);
+            let it_end=it.checked_add((ipg+31)/32).ok_or(Error::Format)?;
+            if bb<start+2 || ib<start+2 || it<start+2 || bb>=end || ib>=end || it_end>end || bb==ib
+                || (it..it_end).contains(&bb) || (it..it_end).contains(&ib)
+                || u16at(&g,18)!=0 || u16at(&g,28)!=0{return Err(Error::Format);}
+            let group=Group{start,end,bb,ib,it,it_end};
+            // Each bitmap uses group-relative indices, not global block/inode numbers.
+            read(dev,u64::from(bb)*B,&mut bits)?;
+            let allocated=|n:u32|{let relative=n-start;bits[(relative/8) as usize]&(1u8<<(relative%8))!=0};
+            let free=(start..end).filter(|&n|!allocated(n)).count() as u32;
+            if !(start..start+2).chain([bb,ib]).chain(it..it_end).all(allocated)
+                || free!=u32::from(u16at(&g,12)){return Err(Error::Format);}
+            free_blocks+=free;
+            read(dev,u64::from(ib)*B,&mut bits)?;
+            let allocated=|n:u32|bits[(n/8) as usize]&(1u8<<(n%8))!=0;
+            let free=(0..ipg).filter(|&n|!allocated(n)).count() as u32;
+            if (index==0 && !(0..10).all(allocated)) || free!=u32::from(u16at(&g,14)){return Err(Error::Format);}
+            free_inodes+=free;groups[index as usize]=group;
+        }
+        if free_blocks!=u32at(&s,12) || free_inodes!=u32at(&s,16){return Err(Error::Format);}
+        let mut fs=Self{dev,blocks,inodes,bpg,ipg,groups};
         let root=fs.inode(2)?;if root.mode!=0x4000 || root.size!=B || root.used!=1{return Err(Error::Unsupported);}
         Ok(fs)
     }
     fn bit(&mut self,block:u32,n:u32)->Result<bool,Error>{let mut byte=[0u8;1];read(self.dev,u64::from(block)*B+u64::from(n/8),&mut byte)?;Ok(byte[0]&(1u8<<(n%8))!=0)}
     fn data_block(&mut self,n:u32)->Result<(),Error>{
-        if n<2 || n>=self.blocks || n==self.bb || n==self.ib || (self.it..self.it_end).contains(&n) || !self.bit(self.bb,n)? {return Err(Error::Chain);}Ok(())
+        if n>=self.blocks{return Err(Error::Chain);}
+        let group=self.groups[(n/self.bpg) as usize];
+        if n>=group.end || group.metadata(n) || !self.bit(group.bb,n-group.start)? {return Err(Error::Chain);}Ok(())
     }
     fn inode(&mut self,n:u32)->Result<Inode,Error>{
-        if n==0 || n>self.inodes || !self.bit(self.ib,n-1)?{return Err(Error::Format);}
-        let mut i=[0u8;128];read(self.dev,u64::from(self.it)*B+u64::from(n-1)*128,&mut i)?;
+        if n==0 || n>self.inodes{return Err(Error::Format);}
+        let group=self.groups[((n-1)/self.ipg) as usize];let local=(n-1)%self.ipg;
+        if !self.bit(group.ib,local)?{return Err(Error::Format);}
+        let mut i=[0u8;128];read(self.dev,u64::from(group.it)*B+u64::from(local)*128,&mut i)?;
         let mode=u16at(&i,0)&0xf000;
         if !matches!(mode,0x4000|0x8000) || u16at(&i,26)==0 || u32at(&i,20)!=0 || u32at(&i,32)!=0 || u32at(&i,104)!=0{return Err(Error::Unsupported);}
         let size=u64::from(u32at(&i,4))|(if mode==0x8000{u64::from(u32at(&i,108))<<32}else{0});
@@ -157,6 +187,44 @@ fn indirect_test()->Result<(),Error>{
     for fault in 1..=8{let mut dev=Device::new(IndirectFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("indirect.bin").is_ok(){return Err(Error::Format);}}}
     serial::write("ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=");serial::number(digest as u64);serial::line("");Ok(())
 }
+// Separately formatted, two-group read-only fixture; no real-device writes.
+struct GroupsFixture {fault:u8}
+impl Backend for GroupsFixture{
+    fn geometry(&self)->Geometry{Geometry{blocks:2048,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        let raw=include_bytes!("../fixtures/ext2-groups.img");
+        if count==0 || count>2 || lba>=2048 || u64::from(count)>2048-lba || dst.len()!=count as usize*512{return Err(BlockError::Range);}
+        let start=lba as usize*512;dst.copy_from_slice(&raw[start..start+dst.len()]);
+        let g=4096+32;let ino=132*4096;let ptr=163*4096;
+        let (off,value)=match self.fault{
+            1=>(g,2u32),2=>(g+8,130),3=>(g+12,(31<<16)|114),
+            4=>(ino+40,128),5=>(ino+40,129),6=>(ino+44,150),
+            7=>(131*4096,0),8=>(ptr,130),9=>(1024+32,64),_=>(usize::MAX,0)
+        };
+        if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
+    }
+}
+fn groups_test()->Result<(),Error>{
+    const SIZE:usize=13*4096+17;
+    let mut dev=Device::new(GroupsFixture{fault:0}).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut dev)?;let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
+    let entry=v.root_entry("ext2",0)?.ok_or(Error::Missing)?;
+    if entry.name()? !="groups.bin" || entry.size!=SIZE as u64 || v.root_entry("ext2",1)?.is_some()
+        || v.stat("/ext2/groups.bin")!=Ok(SIZE as u64) || v.open("/ext2/groups.bin",true)!=Err(Error::ReadOnly){return Err(Error::Format);}
+    let h=v.open("/ext2/groups.bin",false)?;let mut chunk=[0xa5u8;1024];
+    let expected=|pos:usize| ((pos*37+pos/4096*11+19)&255) as u8;
+    for offset in [4096u64-19,12*4096-19,13*4096-19]{
+        let n=(SIZE as u64-offset).min(256) as usize;v.seek(h,offset)?;
+        if v.read_handle(h,&mut chunk[..256])!=Ok(n) || !chunk[..n].iter().enumerate().all(|(i,&b)|b==expected(offset as usize+i)){return Err(Error::Format);}
+    }
+    v.seek(h,0)?;let mut pos=0;let mut digest=2166136261u32;
+    while pos<SIZE{let n=v.read_handle(h,&mut chunk)?;if n!=(SIZE-pos).min(chunk.len()) || !chunk[..n].iter().enumerate().all(|(i,&b)|b==expected(pos+i)){return Err(Error::Format);}for &b in &chunk[..n]{digest=(digest^u32::from(b)).wrapping_mul(16777619);}pos+=n;}
+    v.seek(h,SIZE as u64-17)?;chunk.fill(0xa5);
+    if v.read_handle(h,&mut chunk)!=Ok(17) || v.read_handle(h,&mut chunk)!=Ok(0) || !chunk[..17].iter().enumerate().all(|(i,&b)|b==expected(SIZE-17+i)) || chunk[17..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}
+    v.close(h)?;if v.read_handle(h,&mut chunk)!=Err(Error::Handle){return Err(Error::Format);}
+    for fault in 1..=9{let mut dev=Device::new(GroupsFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("groups.bin").is_ok(){return Err(Error::Format);}}}
+    serial::write("ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=");serial::number(digest as u64);serial::line("");Ok(())
+}
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{
         let mut dev=Device::new(Fixture{fault:0}).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;let mut v=Vfs::new();v.mount("ext2",&mut fs)?;
@@ -167,7 +235,7 @@ pub(crate) fn self_test()->bool{
         v.seek(h,4990)?;out.fill(0xa5);if v.read_handle(h,&mut out)!=Ok(10) || v.read_handle(h,&mut out)!=Ok(0) || !out[..10].iter().enumerate().all(|(i,&b)|b==((i+4990)*37+19) as u8) || out[10..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}v.close(h)?;
         serial::line("ZEROOS_P3_EXT2_RANGE_OK OFFSET=4000 BYTES=256");
         for fault in 1..=6{let mut dev=Device::new(Fixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("hello.bin").is_ok(){return Err(Error::Format);}}}
-        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;Ok(())
+        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;groups_test()?;Ok(())
     };run().is_ok()
 }
 
