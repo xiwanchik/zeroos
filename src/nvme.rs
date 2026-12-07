@@ -345,14 +345,14 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     });
     let disabled=pci::nvme_enable_dma(false);
     if !ok || !disabled {return None;}
-    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None,error_probe_stopped:false,cache:[CacheEntry::EMPTY;CACHE_SLOTS]})
+    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None,error_probe_stopped:false,quiesced:false,cache:[CacheEntry::EMPTY;CACHE_SLOTS]})
 }
 
 /// BSP-owned disposable QEMU fixture. Persist only fully acknowledged
 /// read queue state across calls. MMIO never spans a scheduler iteration.
 /// Bus mastering stays enabled ONLY during a reserved-buffer async request.
 /// Writes/readback use independent reset sessions.
-pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool, cache:[CacheEntry;CACHE_SLOTS] }
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool, quiesced:bool, cache:[CacheEntry;CACHE_SLOTS] }
 // Clean, direct-mapped, namespace-local sector cache; no dirty data.
 const CACHE_SLOTS:usize=8;
 fn cache_slot(lba:u64)->usize {(lba%CACHE_SLOTS as u64) as usize}
@@ -396,7 +396,7 @@ impl Runtime {
     // Explicit disposable-fixture diagnostic only; never expose this
     // out-of-range read to an ordinary caller or issue an invalid write.
     pub(crate) fn start_async_error_probe(&mut self)->Result<u32,Error> {
-        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        if self.failed || self.async_active() || !self.owns_controller() || self.quiesced {return Err(Error::Io);}
         self.invalidate_cache();
         self.start_async_inner(&[BLOCKS])
     }
@@ -413,7 +413,7 @@ impl Runtime {
         true
     }
     fn start_async_inner(&mut self,lbas:&[u64])->Result<u32,Error> {
-        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        if self.failed || self.async_active() || !self.owns_controller() || self.quiesced {return Err(Error::Io);}
         let mut list=[0u64;ASYNC_MAX];list[..lbas.len()].copy_from_slice(lbas);
         if self.read_queue.is_none() {self.invalidate_cache();}
         let mut saved=self.read_queue.take();
@@ -522,7 +522,7 @@ impl Runtime {
     #[inline(never)]
     fn with_session<T>(&mut self,target:u64,persistent:bool,trace:bool,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         use crate::vfs::Error as E;
-        if self.failed || self.async_active() || !self.owns_controller()
+        if self.failed || self.async_active() || !self.owns_controller() || self.quiesced
             || (persistent && target!=u64::MAX) {return Err(E::Io);}
         // Any reset/write session invalidates all clean entries before
         // access. Existing fixture writes retain FUA + explicit flush.
@@ -601,6 +601,94 @@ impl Runtime {
         }
         result
     }
+    // Clean-cache policy: never defer writes. Every authorized write uses
+    // FUA and a successful explicit namespace Flush before reporting success.
+    // Quiesce is a BSP lifecycle barrier, not ACPI suspend or PCI power-off.
+    // Reject outstanding I/O without changing ownership or DMA state.
+    pub(crate) fn quiesce(&mut self)->Result<(),Error> {
+        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        if self.quiesced {return Ok(());}
+        self.invalidate_cache();
+        let mut saved=self.read_queue.take();
+        let mut flush_cid=None;
+        let mut clean=false;
+        let mapped=unsafe {
+            if saved.is_some() && !pci::nvme_enable_dma(true) {
+                self.failed=true;let _=pci::nvme_enable_dma(false);return Err(Error::Io);
+            }
+            paging::with_nvme_mmio(self.bar,|regs,db| {
+                clean=if let Some(mut q)=saved.take() {
+                    let start=q.cid;
+                    let ok=self.valid_read_queue(regs,&q)
+                        && q.submit(regs,db,command(0,1,0,0,0,0))
+                        && q.quiescent() && q.cid==(start+1)&0xffff;
+                    if ok {flush_cid=Some(q.cid);}
+                    ok
+                } else {
+                    // No saved queue means no outstanding writes: all write
+                    // sessions already flushed and stopped before returning.
+                    regs.read32(0x14)==Some(0)
+                        && regs.read32(0x1c).is_some_and(|s|s!=u32::MAX && s&3==0)
+                };
+                stop_controller(regs)
+            })
+        };
+        let disabled=unsafe {pci::nvme_enable_dma(false)};
+        if !mapped || !clean || !disabled {self.failed=true;return Err(Error::Io);}
+        self.quiesced=true;
+        serial::line("");
+        if let Some(cid)=flush_cid {log("ZEROOS_P3_QUIESCE_FLUSH CID=",cid as u64);}
+        else {serial::line("ZEROOS_P3_QUIESCE_ALREADY_STOPPED");}
+        serial::line("ZEROOS_P3_QUIESCE_STOP_OK");
+        Ok(())
+    }
+    // Reopen lazily on the next request. No queue/DMA state is carried
+    // across this boundary; a failed device cannot be resumed by this API.
+    pub(crate) fn resume_storage(&mut self)->Result<(),Error> {
+        if !self.owns_controller() || self.failed || !self.quiesced
+            || self.async_active() || self.read_queue.is_some() {return Err(Error::Io);}
+        self.invalidate_cache();
+        self.quiesced=false;
+        Ok(())
+    }
+    pub(crate) fn quiesce_probe(&mut self)->bool {
+        if self.cache_cid()!=1 || self.quiesced {return false;}
+        let mut before=[0u8;512];let mut actual=[0u8;512];
+        if self.read_cached_sector(SCRATCH_LBA,&mut before)!=Ok(true) {return false;}
+        if self.start_async(&[7])!=Ok(1) {return false;}
+        if self.quiesce()!=Err(Error::Io) || !self.async_active() || self.quiesced {return false;}
+        serial::line("");serial::line("ZEROOS_P3_QUIESCE_BUSY_OK");
+        // Actual pending request must complete with its original CID.
+        loop {
+            match self.poll_async() {
+                Ok(None)=>core::hint::spin_loop(),
+                Ok(Some(s))=>{
+                    if s.cid!=2 || s.index!=0 || s.lba!=7 || !s.last
+                        || !s.bytes.iter().enumerate().all(|(i,&b)|b==((7*31+i*17+(i>>8)*13) as u8)) {return false;}
+                    break;
+                },
+                Err(_)=>return false,
+            }
+        }
+        if self.cache_cid()!=2 || self.async_active() {return false;}
+        serial::line("ZEROOS_P3_QUIESCE_DRAIN CID=2");
+        if self.quiesce()!=Ok(()) || !self.quiesced || self.read_queue.is_some()
+            || self.cache.iter().any(|e|e.lba!=u64::MAX) {return false;}
+        // Repeated quiesce is idempotent and all entry points reject access.
+        let untouched=[0x5au8;512];actual=untouched;
+        if self.quiesce()!=Ok(()) || self.start_async(&[7])!=Err(Error::Io)
+            || self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Err(Error::Io) || actual!=untouched
+            || self.read("/nvme/hello.txt",&mut actual)!=Err(crate::vfs::Error::Io)
+            || self.async_active() || self.read_queue.is_some() || !self.quiesced {return false;}
+        serial::line("ZEROOS_P3_QUIESCE_BLOCKED_OK");
+        if self.resume_storage()!=Ok(()) || self.resume_storage()!=Err(Error::Io)
+            || self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Ok(false)
+            || actual!=before || self.cache_cid()!=1
+            || self.read_cached_sector(SCRATCH_LBA,&mut actual)!=Ok(true)
+            || actual!=before || self.cache_cid()!=1 {return false;}
+        serial::line("ZEROOS_P3_QUIESCE_REOPEN CID=1");
+        true
+    }
     fn invalidate_cache(&mut self) {
         for entry in &mut self.cache {entry.lba=u64::MAX;}
     }
@@ -610,7 +698,7 @@ impl Runtime {
     // the real CQ acknowledgement, guard and DMA-disable checks.
     pub(crate) fn read_cached_sector(&mut self,lba:u64,out:&mut [u8;512])->Result<bool,Error> {
         if lba>=BLOCKS {return Err(Error::Range);}
-        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        if self.failed || self.async_active() || !self.owns_controller() || self.quiesced {return Err(Error::Io);}
         let slot=cache_slot(lba);
         if self.cache[slot].lba==lba {
             out.copy_from_slice(&self.cache[slot].bytes);
@@ -750,7 +838,7 @@ impl Runtime {
     // Writes a known pattern to one sector of the disposable snapshot only.
     // Two separate controller sessions prove data survives a controller reset.
     pub fn write_check(&mut self)->Result<u32,crate::vfs::Error>{
-        if self.async_active() {return Err(crate::vfs::Error::Io);}
+        if self.async_active() || self.quiesced {return Err(crate::vfs::Error::Io);}
         let result=self.write_check_inner();
         if result.is_err(){self.failed=true;}
         result
@@ -796,7 +884,7 @@ impl Runtime {
     /// Overwrite a single preallocated FAT16 file, fixed at 64 bytes.
     /// Never updates directory metadata or FAT allocation tables.
     pub fn save_note(&mut self,text:&[u8])->Result<u32,crate::vfs::Error>{
-        if self.async_active() {return Err(crate::vfs::Error::Io);}
+        if self.async_active() || self.quiesced {return Err(crate::vfs::Error::Io);}
         use crate::vfs::Error as E;
         if text.is_empty() || text.len()>64 || !text.iter().all(|b|(32..=126).contains(b)){return Err(E::Buffer);}
         let mut expected=[0u8;512];expected[..64].fill(b' ');expected[..text.len()].copy_from_slice(text);
@@ -829,7 +917,7 @@ impl Runtime {
         })
     }
     pub fn save_settings(&mut self, value:crate::settings::Settings)->Result<(),crate::vfs::Error>{
-        if self.async_active() {return Err(crate::vfs::Error::Io);}
+        if self.async_active() || self.quiesced {return Err(crate::vfs::Error::Io);}
         use crate::vfs::Error as E;
         let expected=value.sector();
         let result:Result<(),E>=(|| {

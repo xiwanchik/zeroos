@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
         bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
         end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
-        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==8 and
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==9 and
                 err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
                 cache[9].start()<bound[0].start()<end[0].start()):
             raise RuntimeError('missing cache evidence')
@@ -246,6 +246,14 @@ with tempfile.TemporaryDirectory() as tmp:
                     and int(writes[i][1])>=7 and d[1]=='1' and int(reads[i][1])==i and reads[i][2]==expected_hash):
                 raise RuntimeError('stale cache, flush or restore mismatch')
             last=reads[i].start()
+        last=restored[0].start()
+        for marker in ('ZEROOS_P3_QUIESCE_BUSY_OK','ZEROOS_P3_QUIESCE_DRAIN CID=2','ZEROOS_P3_QUIESCE_FLUSH CID=3','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_QUIESCE_BLOCKED_OK','ZEROOS_P3_QUIESCE_REOPEN CID=1'):
+            hits=list(re.finditer(r'(?m)^'+re.escape(marker)+r'\r?$',result))
+            if len(hits)!=1 or hits[0].start()<=last:
+                raise RuntimeError('invalid quiesce evidence: '+marker)
+            if marker.endswith('REOPEN CID=1') and not (last<dma[8].start()<hits[0].start() and dma[8][1]=='1'):
+                raise RuntimeError('quiesce reopen did not issue fresh read')
+            last=hits[0].start()
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

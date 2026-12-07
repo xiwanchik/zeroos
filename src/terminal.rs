@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -24,6 +24,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"ioerror") { Command::IoError }
     else if line.eq_ignore_ascii_case(b"ioreset") { Command::IoReset }
     else if line.eq_ignore_ascii_case(b"iocache") { Command::IoCache }
+    else if line.eq_ignore_ascii_case(b"ioquiesce") { Command::IoQuiesce }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -647,6 +648,11 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
+                    Command::IoQuiesce => {
+                        if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
+                            console.line("Quiesce probe requires idle storage and an empty task table.");
+                        } else if !storage.quiesce_probe() {serial::line("NVME_QUIESCE_SELF_TEST_FAILED");crate::halt();}
+                    }
                     Command::IoCache => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
                             console.line("Cache probe requires idle storage and an empty task table.");
@@ -933,7 +939,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else{console.line("GPU benchmark rejected or failed");}
                     }
                     Command::GpuStop => { if gpu.stop() {console.line("GPU stopped");} else {console.line("GPU stop rejected or failed");} }
-                    Command::Halt => { if storage.async_active() {console.line("NVMe busy.");} else {console.line("CPU halted. Close the VM."); crate::halt();} }
+                    Command::Halt => { if storage.quiesce().is_err() {console.line("NVMe busy or unable to stop safely.");} else {console.line("CPU halted. Close the VM."); crate::halt();} }
                     Command::Unknown => console.line("Unknown command. Type HELP."),
                 }
                 console.write(PROMPT);

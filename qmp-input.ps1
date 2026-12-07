@@ -219,6 +219,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('i','o','c','h','e','c','k','ret'); Wait-Guest 'ZEROOS_P3_IO_ERROR_CLEAN'
             Send-Keys @('i','o','c','a','c','h','e','ret'); Wait-Guest 'ZEROOS_P3_CACHE_DONE CID='
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
+            Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.

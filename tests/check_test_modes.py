@@ -332,6 +332,14 @@ assert 'self.cache.iter().any(|e|e.lba!=u64::MAX)' in nvme
 assert 'storage.cache_coherence_probe()' in terminal
 for marker in ('ZEROOS_P3_COHERENCE_BEGIN CID=','ZEROOS_P3_COHERENCE_WARM FNV32=','ZEROOS_P3_COHERENCE_FLUSH_OK','ZEROOS_P3_COHERENCE_DMA_CMDS: ','ZEROOS_P3_COHERENCE_STOP_OK','ZEROOS_P3_COHERENCE_READ INDEX=','ZEROOS_P3_COHERENCE_RESTORED'):
     assert marker in nvme and marker in s and marker in linux
+# P3.6d: quiesce rejects active I/O, flushes exact saved queue, stops and
+# disables DMA before publishing paused state. Fresh lazy reopen only.
+assert 'pub(crate) fn quiesce(' in nvme and 'pub(crate) fn resume_storage(' in nvme
+assert 'q.submit(regs,db,command(0,1,0,0,0,0))' in nvme
+assert 'if !mapped || !clean || !disabled {self.failed=true;return Err(Error::Io);}' in nvme
+assert 'storage.quiesce().is_err()' in terminal and 'storage.quiesce_probe()' in terminal
+for marker in ('ZEROOS_P3_QUIESCE_BUSY_OK','ZEROOS_P3_QUIESCE_DRAIN CID=2','ZEROOS_P3_QUIESCE_FLUSH CID=','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_QUIESCE_BLOCKED_OK','ZEROOS_P3_QUIESCE_REOPEN CID=1'):
+    assert marker in nvme and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

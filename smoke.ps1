@@ -346,7 +346,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
-        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 8 -or
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 9 -or
             $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
             $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
             $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
@@ -389,6 +389,13 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $last=$reads[$i].Index
         }
         if ($cacheDma[5].Groups[1].Value -cne '1') {return $false}
+        $last=$restored[0].Index
+        foreach ($marker in @('ZEROOS_P3_QUIESCE_BUSY_OK','ZEROOS_P3_QUIESCE_DRAIN CID=2','ZEROOS_P3_QUIESCE_FLUSH CID=3','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_QUIESCE_BLOCKED_OK','ZEROOS_P3_QUIESCE_REOPEN CID=1')) {
+            $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
+            if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
+            if ($marker -ceq 'ZEROOS_P3_QUIESCE_REOPEN CID=1' -and ($cacheDma[8].Index -le $last -or $cacheDma[8].Index -ge $r[0].Index -or $cacheDma[8].Groups[1].Value -cne '1')) {return $false}
+            $last=$r[0].Index
+        }
 
     }
     if ($effectiveMode -eq 'FULL') {
