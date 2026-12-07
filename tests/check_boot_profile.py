@@ -19,7 +19,7 @@ assert '(50, .12)' in qpy and '(30, .06)' in qpy
 assert 'ZEROOS_QMP_SLOW_KEYS' in qpy and 'ZEROOS_QMP_SLOW_KEYS' in qps
 assert "'hold-time'=50" not in qps and 'Start-Sleep -Milliseconds 120' not in qps
 assert "'hold-time':50" not in qpy and 'time.sleep(.12)' not in qpy
-assert qps.count("'hold-time'=$keyHold")==4 and qpy.count("'hold-time':hold")==6
+assert qps.count("'hold-time'=$keyHold")==1 and qps.count("execute='send-key'")==1 and qpy.count("'hold-time':hold")==6
 run=(root/'run.ps1').read_text();assert 'ValidateSet("tcg","whpx")' in run and '$Accelerator = "tcg"' in run and "'-accel',$Accelerator" in run
 assert '-accel tcg' in ps and 'accelerator=tcg' in ps and 'input_pacing=$pacing' in ps
 # Values must be positive, unique and complete; no arbitrary speed threshold.

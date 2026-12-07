@@ -27,8 +27,8 @@ foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast'
 }
 Remove-Item -LiteralPath 'logs/results.txt','logs/test-mode.txt','logs/test-timing.txt','logs/boot-environment.json' -ErrorAction SilentlyContinue
 $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
-$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } else { 'fast_15ms' }
-$keyTimerPolicy = if ($pacing -eq 'fast_15ms' -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') { 'high_resolution_preferred' } else { 'legacy_sleep' }
+$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } elseif ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { 'fast_15ms' } else { 'fast_12ms' }
+$keyTimerPolicy = if (($pacing -eq 'fast_12ms' -or $pacing -eq 'fast_15ms') -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') { 'high_resolution_preferred' } else { 'legacy_sleep' }
 @("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "key_timer_policy=$keyTimerPolicy", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
 Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.

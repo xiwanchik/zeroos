@@ -19,7 +19,7 @@ after=$(sha256sum "$img")
 if ! awk '
 /^e2fsck [0-9]/ { if (++header!=1) bad=1; next }
 /^Pass [1-5]: Checking / { if (substr($0,6,1)!=++pass) bad=1; next }
-/^\.\.\/fixtures\/ext2-indirect\.img: [0-9]+\/[0-9]+ files .* [0-9]+\/[0-9]+ blocks$/ { if (++summary!=1) bad=1; next }
+/^\.\.\/fixtures\/ext2-groups\.img: [0-9]+\/[0-9]+ files .* [0-9]+\/[0-9]+ blocks$/ { if (++summary!=1) bad=1; next }
 /^$/ {next}
 {bad=1}
 END {exit !(header==1 && pass==5 && summary==1 && !bad)}' "$log"; then

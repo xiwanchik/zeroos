@@ -55,7 +55,8 @@ namespace ZeroOS {
 function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
-    $keyHold = 7; $keyGap = 15
+    $keyHold = 7; $keyGap = 12
+    if ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { $keyHold = 7; $keyGap = 15 }
     if ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { $keyHold = 15; $keyGap = 30 }
     if ($Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { $keyHold = 30; $keyGap = 60 }
     if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
@@ -68,7 +69,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
     $keyTimerMode = 'legacy_sleep'
     try {
         # Preserve qualified baseline/slow/endurance and benchmark-only timings.
-        if ($keyGap -eq 15 -and -not $BenchmarkOnly -and -not $VerifyWhpx -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') {
+        if (($keyGap -eq 12 -or $keyGap -eq 15) -and -not $BenchmarkOnly -and -not $VerifyWhpx -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') {
             try {
                 $keyWait = New-ZeroQmpKeyTimer
                 $keyTimerMode = 'high_resolution'

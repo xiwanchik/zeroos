@@ -2,7 +2,9 @@
 import json, socket, time, re, hashlib, os
 
 def exercise(port, log):
-    hold, gap = (7, .015)
+    hold, gap = (7, .012)
+    if os.environ.get("ZEROOS_QMP_PREVIOUS_KEYS") == "1":
+        hold, gap = (7, .015)
     if os.environ.get("ZEROOS_QMP_SAFE_KEYS") == "1":
         hold, gap = (15, .03)
     if os.environ.get("ZEROOS_QMP_BASELINE_KEYS") == "1":
