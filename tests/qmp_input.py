@@ -34,7 +34,7 @@ def exercise(port, log):
                 while time.monotonic()<deadline:
                     data=log.read_text(encoding='ascii',errors='replace')
                     if marker in data and (occurrences==1 or data.splitlines().count(marker)>=occurrences): return
-                    time.sleep(.1 if os.environ.get("ZEROOS_SLOW_POLL") == "1" else .02)
+                    time.sleep(.1 if os.environ.get("ZEROOS_SLOW_POLL") == "1" else .02 if gap >= .03 or os.environ.get("ZEROOS_QMP_PREVIOUS_POLL") == "1" else .01)
                 raise RuntimeError('Guest marker timeout: '+marker)
             call('qmp_capabilities')
             wait_guest('IDLE_TIMER_WAKE_OK')
@@ -332,7 +332,7 @@ def exercise(port, log):
             wait_guest('ZEROOS_P3_COHERENCE_RESTORED')
             keyseq((*'ioquiesce','ret'));wait_guest('ZEROOS_P3_QUIESCE_REOPEN CID=1')
             keyseq((*'iofile','ret'));wait_guest('ZEROOS_P3_FILE_API_DONE');wait_guest('ZEROOS_P3_FAT32_API_DONE');wait_guest('ZEROOS_P3_NTFS_API_DONE');wait_guest('ZEROOS_P3_EXFAT_API_DONE')
-            keyseq((*'iouserfile','ret'));wait_guest('ZEROOS_P3_USER_FILE_CLEAN PID=');wait_guest('ZEROOS_P3_FILE_PAIR_CLEAN A=');wait_guest('ZEROOS_P3_EXT2_REJECT_OK CASES=6');wait_guest('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256');wait_guest('ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_DONE')
+            keyseq((*'iouserfile','ret'));wait_guest('ZEROOS_P3_USER_FILE_CLEAN PID=');wait_guest('ZEROOS_P3_FILE_PAIR_CLEAN A=');wait_guest('ZEROOS_P3_EXT2_REJECT_OK CASES=6');wait_guest('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256');wait_guest('ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_DONE')
 
 
 

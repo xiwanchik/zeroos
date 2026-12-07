@@ -3,7 +3,7 @@ from pathlib import Path
 r=Path(__file__).resolve().parents[1]
 s=(r/'smoke.ps1').read_text(); q=(r/'qmp-input.ps1').read_text(); py=(r/'tests/qmp_input.py').read_text()
 assert 'Start-Sleep -Milliseconds $bootPollMs' in s and '250 } else { 50 }' in s
-assert 'Start-Sleep -Milliseconds $pollMs' in q and '100 } else { 20 }' in q
+assert 'Start-Sleep -Milliseconds $pollMs' in q and '100 } elseif' in q and '20 } else { 10 }' in q and 'ZEROOS_QMP_PREVIOUS_POLL' in q and 'ZEROOS_QMP_PREVIOUS_POLL' in py
 assert 'guest_wait_calls=' in q and 'guest_wait_ms=' in q and 'guest_wait_polls=' in q
 assert '$timer.Elapsed.TotalSeconds -lt 10' in q and 'Guest marker timeout:' in q
 start=q.index("Send-Keys @('h','e','l','x'")

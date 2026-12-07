@@ -9,6 +9,7 @@ impl DirEntry {
     }
 }
 pub trait Filesystem {
+    fn nested_paths(&self)->bool{false}
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error>;
     fn read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, Error>;
     // Incremental API: a backend must explicitly implement metadata and
@@ -33,6 +34,15 @@ pub(crate) fn split(path: &str) -> Result<(&str, &str), Error> {
     if !valid_mount(mount) || !valid_component(name) { return Err(Error::Path); }
     Ok((mount, name))
 }
+// Keep the legacy/user-ABI split flat. Only explicitly opted-in mounts accept
+// nested paths via the bounded internal VFS API.
+pub(crate) fn valid_relative(name:&str)->bool{
+    name.len()<=255 && name.split('/').count()<=4 && name.split('/').all(valid_component)
+}
+fn split_internal(path:&str)->Result<(&str,&str),Error>{
+    let (mount,name)=path.strip_prefix('/').and_then(|p|p.split_once('/')).ok_or(Error::Path)?;
+    if !valid_mount(mount) || !valid_relative(name){return Err(Error::Path);}Ok((mount,name))
+}
 impl<'a> Vfs<'a> {
     pub fn new() -> Self { Self { mounts: [None, None, None, None],handles:[None;HANDLES],next_id:1 } }
     pub fn mount(&mut self, name: &'static str, fs: &'a mut dyn Filesystem) -> Result<(), Error> {
@@ -44,14 +54,16 @@ impl<'a> Vfs<'a> {
         self.mounts.iter().position(|m|m.as_ref().is_some_and(|m|m.name==name)).ok_or(Error::Mount)
     }
     pub fn stat(&mut self,path:&str)->Result<u64,Error>{
-        let (mount,name)=split(path)?;
+        let (mount,name)=split_internal(path)?;
         let index=self.mount_index(mount)?;
+        if name.contains('/') && !self.mounts[index].as_ref().ok_or(Error::Mount)?.fs.nested_paths(){return Err(Error::Path);}
         self.mounts[index].as_mut().ok_or(Error::Mount)?.fs.stat_file(name)
     }
     // Handles are local to this mounted session; no raw pointers or user ABI.
     pub fn open(&mut self,path:&str,write:bool)->Result<u64,Error>{
-        let (mount,name)=split(path)?;
+        let (mount,name)=split_internal(path)?;
         let index=self.mount_index(mount)?;
+        if name.contains('/') && !self.mounts[index].as_ref().ok_or(Error::Mount)?.fs.nested_paths(){return Err(Error::Path);}
         if write {return Err(Error::ReadOnly);}
         let slot=self.handles.iter().position(Option::is_none).ok_or(Error::Full)?;
         let size=self.mounts[index].as_mut().ok_or(Error::Mount)?.fs.stat_file(name)?;
@@ -89,8 +101,11 @@ impl<'a> Vfs<'a> {
         Ok(n)
     }
     pub fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
-        let (mount, name) = split(path)?;
-        self.read_root(mount, name, out)
+        let (mount,name)=split_internal(path)?;
+        let index=self.mount_index(mount)?;
+        let fs=&mut self.mounts[index].as_mut().ok_or(Error::Mount)?.fs;
+        if name.contains('/') && !fs.nested_paths(){return Err(Error::Path);}
+        fs.read_file(name,out)
     }
     pub fn read_root(&mut self, mount: &str, name: &str, out: &mut [u8]) -> Result<usize, Error> {
         if !valid_mount(mount) || !valid_component(name) { return Err(Error::Path); }
@@ -137,7 +152,7 @@ pub fn boot_test<B: crate::block::Backend>(dev: &mut crate::block::Device<B>, ca
     if entry.name().ok()? != "HELLO.TXT" || entry.size != 5 || vfs.root_entry("probe", 1).ok()?.is_some() { return None; }
     serial::line("VFS_ROUTING_SELF_TEST_OK");
     let mut guard = [0xa5; 16];
-    for path in ["nvme/HELLO.TXT", "/nvme/../HELLO.TXT", "/nvme/.", "/nvme//HELLO.TXT", "/nvme/", "/nvme/A:B", "/nvme/A\\B"] {
+    for path in ["nvme/HELLO.TXT", "/nvme/../HELLO.TXT", "/nvme/.", "/nvme//HELLO.TXT", "/nvme/", "/nvme/A:B", "/nvme/A\\B", "/nvme/folder/HELLO.TXT"] {
         if vfs.read(path, &mut guard) != Err(Error::Path) { return None; }
     }
     if vfs.read("/missing/HELLO.TXT", &mut guard) != Err(Error::Mount)

@@ -23,6 +23,9 @@ on:
       - 'tests/check_ext2_nvme_groups.py'
       - 'tests/check_ext2_nvme_groups_fsck.sh'
       - 'tests/make_ext2_nvme_groups.py'
+      - 'fixtures/ext2-nested.img'
+      - 'tests/check_ext2_nested.py'
+      - 'tests/check_ext2_nested_fsck.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -79,6 +82,11 @@ jobs:
           sh tests/check_ext2_groups_fsck.sh 2>&1 | tee evidence/groups-e2fsck.txt
           python3 tests/check_ext2_nvme_groups.py | tee evidence/nvme-groups-raw.txt
           sh tests/check_ext2_nvme_groups_fsck.sh 2>&1 | tee evidence/nvme-groups-e2fsck.txt
+      - name: Check independently formatted nested fixture
+        run: |
+          set -euo pipefail
+          python3 tests/check_ext2_nested.py | tee evidence/nested-raw.txt
+          sh tests/check_ext2_nested_fsck.sh 2>&1 | tee evidence/nested-e2fsck.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
