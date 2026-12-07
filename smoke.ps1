@@ -329,6 +329,30 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ($Data.Substring($errRows[$pair[0]].Index,$errRows[$pair[1]].Index-$errRows[$pair[0]].Index) -notmatch '(?s)TASK REAPED: 1\r?\n.*TASK TABLE EMPTY') {return $false}
         }
 
+        $cacheBegin=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BEGIN CID=32\r?$'))
+        $cacheRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_READ INDEX=([0-9]+) LBA=([0-9]+) HIT=([01]) START=([0-9]+) END=([0-9]+)\r?$'))
+        $cacheDma=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DMA_CMDS: ([0-9]+)\r?$'))
+        $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
+        $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
+        $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 5 -or
+            $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
+            $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
+            $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
+            $cacheEnd[0].Index -le $cacheBound[0].Index) {return $false}
+        $lbas=@(7,7,24,7,23,23,7,24,7,7);$hits=@(0,1,0,1,0,1,0,1,0,1)
+        $cid=32;$last=$cacheBegin[0].Index;$dmaIndex=0
+        for ($i=0;$i -lt 10;$i++) {
+            $r=$cacheRows[$i];$next=($cid+1-$hits[$i])%65536
+            if ($r.Index -le $last -or [int]$r.Groups[1].Value -ne $i -or [int]$r.Groups[2].Value -ne $lbas[$i] -or
+                [int]$r.Groups[3].Value -ne $hits[$i] -or [int]$r.Groups[4].Value -ne $cid -or [int]$r.Groups[5].Value -ne $next) {return $false}
+            if ($hits[$i] -eq 0) {
+                $d=$cacheDma[$dmaIndex];$dmaIndex++
+                if ($d.Index -le $last -or $d.Index -ge $r.Index -or $d.Groups[1].Value -cne '1') {return $false}
+            }
+            $last=$r.Index;$cid=$next
+        }
+
 
     }
     if ($effectiveMode -eq 'FULL') {

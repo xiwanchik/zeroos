@@ -325,14 +325,19 @@ pub unsafe fn self_test(map:&MemoryMap,allocator:&mut EarlyAllocator<'_>,app:&mu
     });
     let disabled=pci::nvme_enable_dma(false);
     if !ok || !disabled {return None;}
-    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None,error_probe_stopped:false})
+    Some(Runtime {bar,pages,root:paging::current_cr3(),owner:(core::arch::x86_64::__cpuid(1).ebx>>24) as u8,failed:false,read_queue:None,async_read:None,error_probe_stopped:false,cache:[CacheEntry::EMPTY;CACHE_SLOTS]})
 }
 
 /// BSP-owned disposable QEMU fixture. Persist only fully acknowledged
 /// read queue state across calls. MMIO never spans a scheduler iteration.
 /// Bus mastering stays enabled ONLY during a reserved-buffer async request.
 /// Writes/readback use independent reset sessions.
-pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool }
+pub struct Runtime { bar:u64, pages:[u64;5], root:u64, owner:u8, failed:bool, read_queue:Option<Queue>, async_read:Option<AsyncRead>, error_probe_stopped:bool, cache:[CacheEntry;CACHE_SLOTS] }
+// Clean, direct-mapped, namespace-local sector cache; no dirty data.
+const CACHE_SLOTS:usize=8;
+#[derive(Clone,Copy)]
+struct CacheEntry {lba:u64,bytes:[u8;512]}
+impl CacheEntry {const EMPTY:Self=Self{lba:u64::MAX,bytes:[0;512]};}
 pub(crate) const ASYNC_MAX:usize=32;
 pub(crate) struct AsyncSector {pub index:usize,pub lba:u64,pub cid:u32,pub bytes:[u8;512],pub last:bool}
 struct AsyncRead {io:Queue,start:u32,done:usize,count:usize,lbas:[u64;ASYNC_MAX]}
@@ -370,6 +375,8 @@ impl Runtime {
     // Explicit disposable-fixture diagnostic only; never expose this
     // out-of-range read to an ordinary caller or issue an invalid write.
     pub(crate) fn start_async_error_probe(&mut self)->Result<u32,Error> {
+        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        self.invalidate_cache();
         self.start_async_inner(&[BLOCKS])
     }
     pub(crate) fn error_probe_stopped(&self)->bool {
@@ -379,6 +386,7 @@ impl Runtime {
     // The following fresh request must open/reset anew; no old I/O is replayed.
     pub(crate) fn reset_error_probe(&mut self)->bool {
         if !self.owns_controller() || !self.error_probe_stopped() || self.read_queue.is_some() {return false;}
+        self.invalidate_cache();
         self.error_probe_stopped=false;
         self.failed=false;
         true
@@ -483,16 +491,19 @@ impl Runtime {
         self.with_device_mode(u64::MAX,operation)
     }
     fn with_device_mode<T>(&mut self,target:u64,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
-        self.with_session(target,false,operation)
+        self.with_session(target,false,true,operation)
     }
     fn with_read_device<T>(&mut self,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
-        self.with_session(u64::MAX,true,operation)
+        self.with_session(u64::MAX,true,true,operation)
     }
     #[inline(never)]
-    fn with_session<T>(&mut self,target:u64,persistent:bool,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
+    fn with_session<T>(&mut self,target:u64,persistent:bool,trace:bool,operation:impl FnOnce(&mut Device<Nvme<'_>>)->Result<T,crate::vfs::Error>)->Result<T,crate::vfs::Error> {
         use crate::vfs::Error as E;
         if self.failed || self.async_active() || !self.owns_controller()
             || (persistent && target!=u64::MAX) {return Err(E::Io);}
+        // Any reset/write session invalidates all clean entries before
+        // access. Existing fixture writes retain FUA + explicit flush.
+        if !persistent {self.invalidate_cache();}
         let mut result=Err(E::Io);
         let mut transport_ok=false;
         let mut next_queue=None;
@@ -518,7 +529,8 @@ impl Runtime {
                         let backend=dev.into_inner();
                         transport_ok=!backend.failed && backend.commands>0 && backend.io.quiescent()
                             && regs.read32(0x1c).is_some_and(|s|s&3==1);
-                        log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);
+                        if trace {log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);}
+                        else {log("ZEROOS_P3_CACHE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
                             evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
                             next_queue=Some(backend.io);
@@ -536,6 +548,7 @@ impl Runtime {
         if persistent {
             let Some((reused,start,end,commands,head,phase))=evidence else {self.failed=true;return Err(E::Io);};
             self.read_queue=next_queue;
+            if trace {
             serial::write("ZEROOS_P3_NVME_READ_QUEUE REUSED=");serial::number(reused as u64);
             serial::write(" START_CID=");serial::number(start as u64);
             serial::write(" END_CID=");serial::number(end as u64);
@@ -543,10 +556,68 @@ impl Runtime {
             serial::write(" HEAD=");serial::number(head as u64);
             serial::write(" PHASE=");serial::number(phase as u64);serial::line("");
             serial::line("ZEROOS_P3_NVME_READ_QUIESCENT");
+            }
         } else {
             serial::line("STORAGE_LIVE_STOP_OK");
         }
         result
+    }
+    fn invalidate_cache(&mut self) {
+        for entry in &mut self.cache {entry.lba=u64::MAX;}
+    }
+    fn cache_cid(&self)->u32 {self.read_queue.as_ref().map_or(0,|q|q.cid)}
+    // Opt-in raw-sector read-through API, BSP only. A hit does not map
+    // MMIO or enable bus mastering. A miss publishes bytes only after
+    // the real CQ acknowledgement, guard and DMA-disable checks.
+    pub(crate) fn read_cached_sector(&mut self,lba:u64,out:&mut [u8;512])->Result<bool,Error> {
+        if lba>=BLOCKS {return Err(Error::Range);}
+        if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
+        let slot=(lba%CACHE_SLOTS as u64) as usize;
+        if self.cache[slot].lba==lba {
+            out.copy_from_slice(&self.cache[slot].bytes);
+            return Ok(true);
+        }
+        let start=self.cache_cid();
+        let mut bytes=[0u8;512];
+        if self.with_session(u64::MAX,true,false,|disk| {
+            disk.read_blocks(lba,1,&mut bytes).map_err(|_|crate::vfs::Error::Io)
+        }).is_err() || self.cache_cid()!=(start+1)&0xffff {
+            self.invalidate_cache();self.failed=true;return Err(Error::Io);
+        }
+        self.cache[slot]=CacheEntry{lba,bytes};
+        out.copy_from_slice(&bytes);
+        Ok(false)
+    }
+    // Real reads, not synthetic data: compare each byte and CQ sequence.
+    pub(crate) fn cache_probe(&mut self)->bool {
+        if self.failed || self.async_active() || !self.owns_controller() || self.read_queue.is_none() {return false;}
+        self.invalidate_cache();
+        let mut out=[0u8;512];
+        let base=self.cache_cid();
+        serial::line("");log("ZEROOS_P3_CACHE_BEGIN CID=",base as u64);
+        for (index,(lba,hit)) in [(7u64,false),(7,true),(24,false),(7,true),(23,false),
+            (23,true),(7,false),(24,true),(7,false),(7,true)].into_iter().enumerate() {
+            if index==8 {
+                self.invalidate_cache();
+                log("ZEROOS_P3_CACHE_INVALIDATE CID=",self.cache_cid() as u64);
+            }
+            let start=self.cache_cid();
+            if self.read_cached_sector(lba,&mut out)!=Ok(hit)
+                || !out.iter().enumerate().all(|(i,&v)|v==((lba*31+i as u64*17+((i as u64)>>8)*13) as u8))
+                || self.cache_cid()!=(start+u32::from(!hit))&0xffff {return false;}
+            serial::write("ZEROOS_P3_CACHE_READ INDEX=");serial::number(index as u64);
+            serial::write(" LBA=");serial::number(lba);
+            serial::write(" HIT=");serial::number(hit as u64);
+            serial::write(" START=");serial::number(start as u64);
+            serial::write(" END=");serial::number(self.cache_cid() as u64);serial::line("");
+        }
+        let end=self.cache_cid();
+        let before=out;
+        if self.read_cached_sector(BLOCKS,&mut out)!=Err(Error::Range)
+            || out!=before || end!=(base+5)&0xffff || self.cache_cid()!=end {return false;}
+        serial::line("ZEROOS_P3_CACHE_BOUNDS_OK");
+        log("ZEROOS_P3_CACHE_DONE CID=",end as u64);
+        true
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};

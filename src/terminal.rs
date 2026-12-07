@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -23,6 +23,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"iocheck") { Command::IoCheck }
     else if line.eq_ignore_ascii_case(b"ioerror") { Command::IoError }
     else if line.eq_ignore_ascii_case(b"ioreset") { Command::IoReset }
+    else if line.eq_ignore_ascii_case(b"iocache") { Command::IoCache }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -638,13 +639,18 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI"),
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
                     Command::Idle => {
                         console.write("IDLE TIMER WAKES: "); console.number(idle.wakes); console.line("");
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
+                    }
+                    Command::IoCache => {
+                        if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
+                            console.line("Cache probe requires idle storage and an empty task table.");
+                        } else if !storage.cache_probe() {serial::line("NVME_CACHE_SELF_TEST_FAILED");crate::halt();}
                     }
                     Command::IoCheck => {
                         if let Some(free)=cancel_free.take() {

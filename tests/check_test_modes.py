@@ -302,6 +302,16 @@ assert 'state.count==1 && state.done==0 && state.lba()==BLOCKS' in nvme
 assert 'storage.reset_error_probe()' in terminal and 'storage.start_async_error_probe()' in terminal
 for marker in ('ZEROOS_P3_IO_ERROR_BEGIN PID=','ZEROOS_P3_IO_ERROR_CQ SC=128 CID=','ZEROOS_P3_IO_ERROR PID=','ZEROOS_P3_IO_ERROR_RESET PID=','ZEROOS_P3_IO_ERROR_CLEAN FREE='):
     assert (marker in nvme or marker in terminal) and marker in s and marker in linux
+# P3.6a clean read-through cache. All misses use real scoped DMA;
+# hits return before any MMIO, reset/write sessions invalidate.
+assert 'const CACHE_SLOTS:usize=8' in nvme and 'cache:[CacheEntry;CACHE_SLOTS]' in nvme
+assert 'if !persistent {self.invalidate_cache();}' in nvme
+assert 'if self.cache[slot].lba==lba' in nvme and 'self.with_session(u64::MAX,true,false' in nvme
+assert nvme.index('return Ok(true);',nvme.index('fn read_cached_sector'))<nvme.index('self.with_session(u64::MAX,true,false')
+assert 'self.cache[slot]=CacheEntry{lba,bytes}' in nvme
+assert 'storage.cache_probe()' in terminal
+for marker in ('ZEROOS_P3_CACHE_BEGIN CID=','ZEROOS_P3_CACHE_READ INDEX=','ZEROOS_P3_CACHE_DMA_CMDS: ','ZEROOS_P3_CACHE_INVALIDATE CID=','ZEROOS_P3_CACHE_BOUNDS_OK','ZEROOS_P3_CACHE_DONE CID='):
+    assert marker in nvme and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()
 assert 'fn runtime_completed_command(seq:u64)->u64' in smp

@@ -205,6 +205,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 not re.search(rf'(?m)^ZEROOS_P3_IO_COMPLETE PID={bad} ',result) and
                 all(re.search(r'TASK REAPED: 1\r?\n[\s\S]*TASK TABLE EMPTY',result[err[x].start():err[y].start()]) for x,y in ((6,7),(12,13)))):
             raise RuntimeError('invalid error delivery or reset')
+        begin=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BEGIN CID=32\r?$',result))
+        cache=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_READ INDEX=(\d+) LBA=(\d+) HIT=([01]) START=(\d+) END=(\d+)\r?$',result))
+        dma=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DMA_CMDS: (\d+)\r?$',result))
+        drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
+        bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
+        end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==5 and
+                err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
+                cache[9].start()<bound[0].start()<end[0].start()):
+            raise RuntimeError('missing cache evidence')
+        cid,last,dma_index=32,begin[0].start(),0
+        for i,(lba,hit) in enumerate(zip((7,7,24,7,23,23,7,24,7,7),(0,1,0,1,0,1,0,1,0,1))):
+            row=cache[i];next_cid=(cid+1-hit)%65536
+            if tuple(map(int,row.groups()))!=(i,lba,hit,cid,next_cid) or row.start()<=last:
+                raise RuntimeError('invalid cache CID or replacement')
+            if not hit:
+                d=dma[dma_index];dma_index+=1
+                if d[1]!='1' or not last<d.start()<row.start():
+                    raise RuntimeError('invalid cache DMA miss')
+            cid,last=next_cid,row.start()
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))

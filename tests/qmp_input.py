@@ -317,6 +317,7 @@ def exercise(port, log):
                 keyseq((*'reap','ret'));wait_guest('TASK REAPED: 1',reaps+1)
                 keyseq((*'ps','ret'));wait_guest('TASK TABLE EMPTY',empty+1)
             keyseq((*'iocheck','ret'));wait_guest('ZEROOS_P3_IO_ERROR_CLEAN')
+            keyseq((*'iocache','ret'));wait_guest('ZEROOS_P3_CACHE_DONE CID=')
 
 
 
