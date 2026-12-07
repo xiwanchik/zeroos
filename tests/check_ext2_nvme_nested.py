@@ -2,7 +2,7 @@
 from pathlib import Path
 import gzip, hashlib, struct
 r=Path(__file__).resolve().parents[1]; B=4096; start=143872*512;end=145920*512
-image=gzip.decompress((r/'tests/nvme-ext2-test.img.gz').read_bytes());a=image[start:end]
+image=gzip.decompress((r/'tests/nvme-ext2-p3.9i.img.gz').read_bytes());a=image[start:end]
 old=gzip.decompress((r/'tests/nvme-ext2-p3.9g.img.gz').read_bytes());o=old[start:end]
 assert image[:start]==old[:start] and image[end:]==old[end:]
 assert hashlib.sha256(a).hexdigest()=='0f688c3a28d85ff20a02164e1e98c3750f3e985cce2d06b81747c079f8b2f452'

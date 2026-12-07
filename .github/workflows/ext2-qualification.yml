@@ -31,6 +31,16 @@ on:
       - 'tests/check_ext2_nvme_nested.py'
       - 'tests/check_ext2_nvme_nested_fsck.sh'
       - 'tests/make_ext2_nvme_nested.py'
+      - 'fixtures/ext2-nvme-bulk.img'
+      - 'fixtures/ext2-nvme-sparse.img'
+      - 'tests/nvme-ext2-p3.9i.img.gz'
+      - 'tests/nvme-ext2-p3.9j.img.gz'
+      - 'tests/check_ext2_nvme_bulk.py'
+      - 'tests/check_ext2_nvme_bulk_fsck.sh'
+      - 'tests/check_ext2_nvme_sparse.py'
+      - 'tests/check_ext2_nvme_sparse_fsck.sh'
+      - 'tests/make_ext2_nvme_bulk.py'
+      - 'tests/make_ext2_nvme_sparse.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -59,7 +69,7 @@ jobs:
           assert len(image)==74727936
           pin=json.loads(pathlib.Path('tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
           assert hashlib.sha256(image).hexdigest().upper()==pin.upper()
-          assert hashlib.sha256(image[143872*512:145920*512]).hexdigest()=='0f688c3a28d85ff20a02164e1e98c3750f3e985cce2d06b81747c079f8b2f452'
+          assert hashlib.sha256(image[143872*512:145920*512]).hexdigest()=='2832c0a5828528a3353152a96a719c8c6d14341698e4fa30e3609b458b97617f'
           print('PASS: original external filesystem and current two-file partition pinned')
           PY
       - name: Run independent read-only e2fsck
@@ -92,11 +102,18 @@ jobs:
           set -euo pipefail
           python3 tests/check_ext2_nested.py | tee evidence/nested-raw.txt
           sh tests/check_ext2_nested_fsck.sh 2>&1 | tee evidence/nested-e2fsck.txt
-      - name: Check current nested multi-block NVMe partition
+      - name: Check previous nested multi-block NVMe partition
         run: |
           set -euo pipefail
           python3 tests/check_ext2_nvme_nested.py | tee evidence/nvme-nested-raw.txt
           sh tests/check_ext2_nvme_nested_fsck.sh 2>&1 | tee evidence/nvme-nested-e2fsck.txt
+      - name: Check bulk and sparse NVMe partitions
+        run: |
+          set -euo pipefail
+          python3 tests/check_ext2_nvme_bulk.py | tee evidence/nvme-bulk-raw.txt
+          sh tests/check_ext2_nvme_bulk_fsck.sh 2>&1 | tee evidence/nvme-bulk-e2fsck.txt
+          python3 tests/check_ext2_nvme_sparse.py | tee evidence/nvme-sparse-raw.txt
+          sh tests/check_ext2_nvme_sparse_fsck.sh 2>&1 | tee evidence/nvme-sparse-e2fsck.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

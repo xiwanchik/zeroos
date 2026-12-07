@@ -56,7 +56,11 @@ import gzip
 assert gzip.decompress((r/'tests/nvme-ext2-p3.9e.img.gz').read_bytes())==build_previous()
 from make_ext2_nvme_groups import build as build_groups
 assert gzip.decompress((r/'tests/nvme-ext2-p3.9g.img.gz').read_bytes())==build_groups()
-from make_ext2_nvme_nested import build
+from make_ext2_nvme_nested import build as build_nested
+assert gzip.decompress((r/'tests/nvme-ext2-p3.9i.img.gz').read_bytes())==build_nested()
+from make_ext2_nvme_bulk import build as build_bulk
+assert gzip.decompress((r/'tests/nvme-ext2-p3.9j.img.gz').read_bytes())==build_bulk()
+from make_ext2_nvme_sparse import build
 assert raw==build()
 assert raw[143872*512:145920*512] != (r/'tests/ext2-external.img').read_bytes()
 # Restore only explicitly changed PMBR / primary GPT bytes before comparing old data region.

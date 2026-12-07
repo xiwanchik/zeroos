@@ -47,7 +47,7 @@ def build():
     return old[:start]+a+old[end:]
 
 if __name__=='__main__':
-    raw=build();pin=json.loads((r/'tests/p03-baseline.json').read_text())['fixtures']['nvme-ext2-test.img']
+    raw=build();pin='D603D943BB0504605E197A6D36CD00F293C3C5C59230F9E21A18CA7E9B430215'
     assert hashlib.sha256(raw).hexdigest().upper()==pin
-    (r/'tests/nvme-ext2-test.img.gz').write_bytes(gzip.compress(raw,compresslevel=9,mtime=0))
+    (r/'tests/nvme-ext2-p3.9i.img.gz').write_bytes(gzip.compress(raw,compresslevel=9,mtime=0))
     print('PASS: exact nested NVMe fixture',pin)
