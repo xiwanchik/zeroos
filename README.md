@@ -1,6 +1,6 @@
 # Current manual qualification — P3.9i FULL 6/6 accepted
 
-P3.9j local bulk-file read-only candidate pending FULL. See docs/STATUS.md. Main and MASTER_ROADMAP unchanged.
+P3.9j failed compilation; P3.9j-fix1 corrected local candidate pending FULL. See docs/STATUS.md. Main and MASTER_ROADMAP unchanged.
 
 # Active candidate: P3.9c — external ext2 NVMe read-only
 
@@ -473,3 +473,6 @@ User-supplied log archive: all 3 QEMU profiles PASS; 361/361 Windows markers in 
 ### P3.9b compact import
 
 The derived NVMe ext2 fixture is shipped compressed under `tests/` to keep the extracted source package below the Developer import limit. `Get-ZeroFirmware` restores it with .NET on Windows; `run.sh`, `smoke.py`, and direct GPT/policy checks use `tests/prepare_ext2_nvme_fixture.py`. Both reject size or SHA-256 mismatch before use. The original fixture remains unchanged. Do not include generated `fixtures/nvme-ext2-test.img` when repackaging.
+
+
+P3.9j FAIL (build before QEMU): ZeroOS-logs-20261208-001749.zip and ZeroOS-logs-20261208-002225.zip (latest SHA256 3576e5b993932cba0770a922cb69bfdfc1c2a1df5b8dbe1798bacd342f1597b0), both CRC valid, same rustc expected expression at src/ext2.rs:359: local source path accidentally inserted in BulkFixture inode offset. No FULL results. P3.9j-fix1 restores inode 35 offset 132*4096+2*128 (540928), verifies six fault locations against actual image and source in existing raw audit. 17 targeted host scripts PASS, independent libext2fs readback of all four files PASS, Python and shell syntax checked; actual Rust compiler/QEMU not available locally, FULL required. No functional scope, marker, fixture, pacing, or MASTER_ROADMAP changes. Corrected ZIP SHA256 47bb6909a70161e9f054b90e7e63e07fe6f4151712450e4c757b81ca1040e7dc; 268 files, CRC valid, 87172495 expanded bytes. Candidate source not published as accepted. P3.9i independent offline qualification run 47921738856 artifact 16104917506, source 4c9568f54fe5e57ba9eb190b7392797966565b85: all seven checks clean, including nested NVMe SHA256 0f688c3a28d85ff20a02164e1e98c3750f3e985cce2d06b81747c079f8b2f452 unchanged. Graphify 47921738823 artifact 16105472209 source same, graph SHA256 c3e6379fb062016519451c7f59da730fae7ba97222f3fcc18dfe7bc8bbc9714e, 2389 nodes/6160 links. Bulk e2fsck still pending before write admission.
