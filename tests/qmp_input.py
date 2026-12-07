@@ -328,7 +328,7 @@ def exercise(port, log):
             wait_guest('ZEROOS_P3_COHERENCE_RESTORED')
             keyseq((*'ioquiesce','ret'));wait_guest('ZEROOS_P3_QUIESCE_REOPEN CID=1')
             keyseq((*'iofile','ret'));wait_guest('ZEROOS_P3_FILE_API_DONE');wait_guest('ZEROOS_P3_FAT32_API_DONE');wait_guest('ZEROOS_P3_NTFS_API_DONE');wait_guest('ZEROOS_P3_EXFAT_API_DONE')
-            keyseq((*'iouserfile','ret'));wait_guest('ZEROOS_P3_USER_FILE_CLEAN PID=');wait_guest('ZEROOS_P3_FILE_PAIR_CLEAN A=');wait_guest('ZEROOS_P3_EXT2_REJECT_OK CASES=6');wait_guest('ZEROOS_P3_EXT2_NVME_DONE')
+            keyseq((*'iouserfile','ret'));wait_guest('ZEROOS_P3_USER_FILE_CLEAN PID=');wait_guest('ZEROOS_P3_FILE_PAIR_CLEAN A=');wait_guest('ZEROOS_P3_EXT2_REJECT_OK CASES=6');wait_guest('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341');wait_guest('ZEROOS_P3_EXT2_NVME_DONE')
 
 
 

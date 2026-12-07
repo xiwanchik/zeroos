@@ -10,6 +10,9 @@ on:
       - 'tests/check_ext2_fsck.sh'
       - 'tests/check_ext2_external.py'
       - 'tests/p03-baseline.json'
+      - 'fixtures/ext2-indirect.img'
+      - 'tests/check_ext2_indirect.py'
+      - 'tests/check_ext2_indirect_fsck.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,6 +50,11 @@ jobs:
           command -v e2fsck
           e2fsck -V 2>&1 | tee evidence/e2fsck-version.txt
           sh tests/check_ext2_fsck.sh 2>&1 | tee evidence/e2fsck.txt
+      - name: Independently verify single-indirect image
+        run: |
+          set -euo pipefail
+          python3 tests/check_ext2_indirect.py | tee evidence/indirect-raw.txt
+          sh tests/check_ext2_indirect_fsck.sh 2>&1 | tee evidence/indirect-e2fsck.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
