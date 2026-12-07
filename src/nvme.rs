@@ -884,6 +884,58 @@ impl Runtime {
             Ok(())
         }).is_ok() && {serial::line("ZEROOS_P3_FAT32_API_DONE");true}
     }
+    pub(crate) fn file_api_ntfs_probe(&mut self)->bool {
+        use crate::vfs::{Vfs,Error as E};
+        serial::line("");serial::line("ZEROOS_P3_NTFS_API_BEGIN");
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,2).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::ntfs::Ntfs::mount(&mut dev)?;
+            let mut v=Vfs::new();v.mount("ntfs",&mut fs)?;
+            for (i,(name,size)) in [("FRAG.BIN",5000u64),("SMALL.TXT",18)].into_iter().enumerate(){
+                let e=v.root_entry("ntfs",i)?.ok_or(E::Missing)?;
+                if e.name()?!=name || e.size!=size{return Err(E::Format);}
+            }
+            if v.root_entry("ntfs",2)?.is_some() || v.stat("/ntfs/small.txt")!=Ok(18)
+                || v.stat("/ntfs/frag.bin")!=Ok(5000) || v.stat("/ntfs/missing.txt")!=Err(E::Missing)
+                || v.open("/ntfs/frag.bin",true)!=Err(E::ReadOnly){return Err(E::Format);}
+            serial::line("ZEROOS_P3_NTFS_API_DIRECTORY_OK ENTRIES=2");
+            let resident=v.open("/ntfs/small.txt",false)?;
+            let h=v.open("/ntfs/FRAG.BIN",false)?;
+            let peer=v.open("/ntfs/frag.bin",false)?;
+            let extra=v.open("/ntfs/small.txt",false)?;
+            if v.open("/ntfs/frag.bin",false)!=Err(E::Full){return Err(E::Format);}
+            let mut out=[0xa5u8;256];
+            if v.seek(resident,6)!=Ok(6) || v.read_handle(resident,&mut out)!=Ok(12)
+                || &out[..12]!=b"from NTFS!\r\n" || out[12..].iter().any(|&b|b!=0xa5)
+                || v.position(resident)!=Ok(18) || v.position(extra)!=Ok(0){return Err(E::Format);}
+            serial::line("ZEROOS_P3_NTFS_API_RESIDENT_OK OFFSET=6 BYTES=12");
+            out.fill(0xa5);
+            if v.seek(h,4080)!=Ok(4080) || v.read_handle(h,&mut out)!=Ok(256)
+                || v.position(h)!=Ok(4336) || v.position(peer)!=Ok(0)
+                || !out.iter().enumerate().all(|(i,&b)|b==(((i+4080)*37+11)&255) as u8){return Err(E::Format);}
+            serial::line("ZEROOS_P3_NTFS_API_RANGE_OK OFFSET=4080 BYTES=256");
+            out.fill(0xa5);
+            if v.seek(h,4900)!=Ok(4900) || v.read_handle(h,&mut out)!=Ok(100)
+                || v.position(h)!=Ok(5000) || !out[..100].iter().enumerate().all(|(i,&b)|b==(((i+4900)*37+11)&255) as u8)
+                || out[100..].iter().any(|&b|b!=0xa5){return Err(E::Format);}
+            serial::line("ZEROOS_P3_NTFS_API_TAIL_OK OFFSET=4900 BYTES=100");
+            out.fill(0xa5);
+            if v.read_handle(h,&mut out)!=Ok(0) || v.read_handle(resident,&mut out)!=Ok(0)
+                || v.seek(h,u64::MAX)!=Ok(u64::MAX) || v.read_handle(h,&mut out)!=Ok(0)
+                || v.position(h)!=Ok(u64::MAX) || out!=[0xa5;256]{return Err(E::Format);}
+            serial::line("ZEROOS_P3_NTFS_API_EOF_OK OFFSET=18446744073709551615");
+            if v.read_handle(peer,&mut out[..16])!=Ok(16) || v.position(peer)!=Ok(16)
+                || !out[..16].iter().enumerate().all(|(i,&b)|b==((i*37+11)&255) as u8){return Err(E::Format);}
+            v.close(h)?;
+            let replacement=v.open("/ntfs/frag.bin",false)?;
+            if replacement==h || v.read_handle(h,&mut out)!=Err(E::Handle)
+                || v.position(replacement)!=Ok(0){return Err(E::Format);}
+            for id in [resident,peer,extra,replacement]{v.close(id)?;}
+            serial::line("ZEROOS_P3_NTFS_API_HANDLES_OK");
+            Ok(())
+        }).is_ok() && {serial::line("ZEROOS_P3_NTFS_API_DONE");true}
+    }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};
         let (mount,_)=vfs::split(path)?;

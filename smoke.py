@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
         bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
         end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
-        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==11 and
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==12 and
                 err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
                 cache[9].start()<bound[0].start()<end[0].start()):
             raise RuntimeError('missing cache evidence')
@@ -267,6 +267,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise RuntimeError('invalid FAT32 file API evidence: '+marker)
             if marker.endswith('API_DONE') and not (last<dma[10].start()<hits[0].start() and int(dma[10][1])>0):
                 raise RuntimeError('FAT32 file API did not use real NVMe session')
+            last=hits[0].start()
+        for marker in ('ZEROOS_P3_NTFS_API_BEGIN','ZEROOS_P3_NTFS_API_DIRECTORY_OK ENTRIES=2','ZEROOS_P3_NTFS_API_RESIDENT_OK OFFSET=6 BYTES=12','ZEROOS_P3_NTFS_API_RANGE_OK OFFSET=4080 BYTES=256','ZEROOS_P3_NTFS_API_TAIL_OK OFFSET=4900 BYTES=100','ZEROOS_P3_NTFS_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_NTFS_API_HANDLES_OK','ZEROOS_P3_NTFS_API_DONE'):
+            hits=list(re.finditer(r'(?m)^'+re.escape(marker)+r'\r?$',result))
+            if len(hits)!=1 or hits[0].start()<=last:
+                raise RuntimeError('invalid NTFS file API evidence: '+marker)
+            if marker.endswith('API_DONE') and not (last<dma[11].start()<hits[0].start() and int(dma[11][1])>0):
+                raise RuntimeError('NTFS file API did not use real NVMe session')
             last=hits[0].start()
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))

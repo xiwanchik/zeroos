@@ -346,7 +346,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
-        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 11 -or
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 12 -or
             $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
             $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
             $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
@@ -408,6 +408,13 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
             if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
             if ($marker -ceq 'ZEROOS_P3_FAT32_API_DONE' -and ($cacheDma[10].Index -le $last -or $cacheDma[10].Index -ge $r[0].Index -or [int]$cacheDma[10].Groups[1].Value -le 0)) {return $false}
+            $last=$r[0].Index
+        }
+
+        foreach ($marker in @('ZEROOS_P3_NTFS_API_BEGIN','ZEROOS_P3_NTFS_API_DIRECTORY_OK ENTRIES=2','ZEROOS_P3_NTFS_API_RESIDENT_OK OFFSET=6 BYTES=12','ZEROOS_P3_NTFS_API_RANGE_OK OFFSET=4080 BYTES=256','ZEROOS_P3_NTFS_API_TAIL_OK OFFSET=4900 BYTES=100','ZEROOS_P3_NTFS_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_NTFS_API_HANDLES_OK','ZEROOS_P3_NTFS_API_DONE')) {
+            $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
+            if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
+            if ($marker -ceq 'ZEROOS_P3_NTFS_API_DONE' -and ($cacheDma[11].Index -le $last -or $cacheDma[11].Index -ge $r[0].Index -or [int]$cacheDma[11].Groups[1].Value -le 0)) {return $false}
             $last=$r[0].Index
         }
 

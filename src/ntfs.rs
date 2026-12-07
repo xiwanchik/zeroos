@@ -153,19 +153,52 @@ impl<'a,B:Backend> Ntfs<'a,B>{
             }p+=n;
         }Err(Error::Format)
     }
-
-}
-impl<B:Backend> Filesystem for Ntfs<'_,B>{
-    fn root_entry(&mut self,index:usize)->Result<Option<DirEntry>,Error>{Ok(self.entry(index)?.map(|e|e.dir))}
-    fn read_file(&mut self,name:&str,out:&mut [u8])->Result<usize,Error>{
+    // Resolve the same validated directory reference for whole-file and
+    // ranged reads; reject duplicate names and stale MFT sequence numbers.
+    fn file_record(&mut self,name:&str)->Result<(Entry,[u8;REC]),Error>{
         let mut found=None;
         for i in 0..64 {match self.entry(i)? {Some(e) if e.dir.name()?.eq_ignore_ascii_case(name)=>{if found.is_some(){return Err(Error::Format);}found=Some(e);},Some(_)=>{},None=>break}}
         let e=found.ok_or(Error::Missing)?;let b=self.record(e.reference&0x0000_ffff_ffff_ffff)?;
         if u16(&b,22)&2!=0 || u64::from(u16(&b,16))!=e.reference>>48{return Err(Error::Format);}
+        Ok((e,b))
+    }
+}
+impl<B:Backend> Filesystem for Ntfs<'_,B>{
+    fn root_entry(&mut self,index:usize)->Result<Option<DirEntry>,Error>{Ok(self.entry(index)?.map(|e|e.dir))}
+    fn read_file(&mut self,name:&str,out:&mut [u8])->Result<usize,Error>{
+        let (e,b)=self.file_record(name)?;
         let a=attr(&b,0x80,b"")?;
         if a[8]==0 {let v=resident(a)?;if v.len() as u64!=e.dir.size{return Err(Error::Format);}if v.len()>out.len(){return Err(Error::Buffer);}out[..v.len()].copy_from_slice(v);return Ok(v.len());}
         let r=runs(a,self.clusters,self.cluster)?;if r.size!=e.dir.size{return Err(Error::Format);}if r.size>out.len() as u64{return Err(Error::Buffer);}
         let size=r.size as usize;self.read_runs(&r,0,&mut out[..size])?;Ok(size)
+    }
+    fn stat_file(&mut self,name:&str)->Result<u64,Error>{
+        let (e,b)=self.file_record(name)?;
+        let a=attr(&b,0x80,b"")?;
+        let size=if a[8]==0 {resident(a)?.len() as u64}
+            else {runs(a,self.clusters,self.cluster)?.size};
+        if size!=e.dir.size{return Err(Error::Format);}
+        Ok(size)
+    }
+    // Resident bytes come from a fixed-size verified FILE record.
+    // Nonresident bytes use the existing bounded validated extent map.
+    fn read_range(&mut self,name:&str,offset:u64,out:&mut [u8])->Result<usize,Error>{
+        let (e,b)=self.file_record(name)?;
+        let a=attr(&b,0x80,b"")?;
+        if a[8]==0 {
+            let v=resident(a)?;
+            if v.len() as u64!=e.dir.size{return Err(Error::Format);}
+            let n=e.dir.size.saturating_sub(offset).min(out.len() as u64) as usize;
+            if n==0{return Ok(0);}
+            let start=offset as usize;
+            out[..n].copy_from_slice(&v[start..start+n]);
+            return Ok(n);
+        }
+        let r=runs(a,self.clusters,self.cluster)?;
+        if r.size!=e.dir.size{return Err(Error::Format);}
+        let n=r.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        if n!=0 {self.read_runs(&r,offset,&mut out[..n])?;}
+        Ok(n)
     }
 }
 pub fn self_test<B:Backend>(dev:&mut Device<B>)->Option<()> {
