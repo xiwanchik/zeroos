@@ -1,7 +1,7 @@
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 
-Active phase: **P3 — storage, VFS and persistence; P3.9d local FULL 6/6 PASS, independent offline indirect fixture check pending**. P0/P1/P2 CLOSED. Last fully accepted: P3.9c-fix1. No Direct/READY publication. Developer 0.2.2 unchanged.
+Active phase: **P3 — storage, VFS and persistence; P3.9d local FULL 6/6 accepted for read-only development, P3.9e local NVMe indirect candidate pending FULL. Independent offline checks deferred by owner until before write admission.** P0/P1/P2 CLOSED. No Direct/READY publication. Developer 0.2.2 unchanged.
 
 Manual P2-RUNTIME-9 accepted; P2 CLOSED 9/9 within bounded QEMU TCG profile. Qualified source 8cdc173b776f5a32a783781c9298594f3baaf0d6, ZeroOS-logs-20261207-000733.zip SHA256 e0bafb0bf128ddb25f5cb2bb4ecc521c2ce29213e895ae25bdb7dbfc2f25bdbb, CRC valid. FULL requested/effective 6/6, Rust release 16.96s, smoke 5807.09s. Endurance 1/2/4 CPU: 268/251/252 cycles, guest 1803.439/1801.924/1801.517s, GUI 27/26/26 open/close cycles; independent replay verifies all 771 cycle snapshots and all 79 GUI pairs for each worker's increasing slices/private counter, exact loaded free pages, increasing input, stable PID sets, final empty task table and exact free page return 46271/111775/504931. Six equal NVMe backing hashes 9A21AC9496DB61E4D84239925E5FEC2E0A248DFA8EB96C78260406FD553FF96E, six empty VM stderr, no IRQ overflow or self-test failure in serial logs. Six KEY and six MOUSE latency rows: P99 key 9022..11811 us, mouse 10873..12095 us; samples KEY64 each, MOUSE33 normal/51 diagnostic each. 14 CPU scheduler rows each N64; P99 BSP 1 CPU 12099/11998 us, 2 CPU 170/328 us, 4 CPU 262/454 us, AP P99 25..67 us, HLT 665..926 per mille. EFI SHA256 F24BEF7EDB48F422DCCF1D4B96945DA77FFA4B7FE93DFF44A71F0296F0FD0F6E. No claims beyond enabled x87/SSE/AVX, Q35, bounded ELF and qualified TCG; WHPX skipped prior FAIL_WARNINGS, existing unused_unsafe. Master roadmap gates met; no plan modification.
 
@@ -172,6 +172,10 @@ Manual P2-RUNTIME-7c-1 accepted: 7288eb641e7f3133c55668f8825feff3bf2416f1, ZeroO
 Manual P2-RUNTIME-7c-2 candidate: retain blocking semantics, add VFS one-segment wait.elf and fault.elf. Wait code assembled with GNU as and Clang, identical 86 bytes, no relocations. Waiter checks EINVAL self-wait, ESRCH missing PID, yield return, then blocks on older live BSP worker and exits 77 only after success. Independent AP UD2 must produce actual vector 6/RIP BASE after exact ACK, with waiter still blocked. QMP cancels target and requires wake, successful AP exit, exact reclamation of both AP tasks and drain of all three tasks. Four-vCPU gate requires different APs for waiter/fault; 2-vCPU same AP. Preserve all prior FULL gates. No new Rust/QEMU results claimed. Ordinary EXEC unified admission and broader fault/exit tests pending.
 
 Manual workflow: Developer 0.2.2, import full source ZIP, SMART (must select FULL); return actual logs. No Direct/READY publication or automation. Historical sections do not override current state.
+
+
+P3.9d local FULL 6/6 accepted for read-only development. Owner explicitly approved deferring independent e2fsck during strictly read-only ext2 development; clean independent offline checks remain mandatory before write admission. Graphify run 47900110118 startup_failure, zero jobs; optional analysis tool, not a phase gate. P3.9e local candidate prepared for actual NVMe single-indirect reads, preserving the original 5000-byte regression, all four other partitions, GPT, and memory-backed tests. Both payloads audited; new Rust/QEMU FULL and independent offline checks pending. Candidate source not yet published; synchronize on acceptance. No main or MASTER_ROADMAP change.
+
 <!-- zeroos-state-v1:end -->
 
 # ZeroOS — STATUS
