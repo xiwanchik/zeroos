@@ -54,7 +54,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/check_ext2_indirect.py | tee evidence/indirect-raw.txt
+          sha256sum fixtures/ext2-indirect.img | tee evidence/indirect-sha256.txt
           sh tests/check_ext2_indirect_fsck.sh 2>&1 | tee evidence/indirect-e2fsck.txt
+          sha256sum -c evidence/indirect-sha256.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
