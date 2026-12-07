@@ -1,13 +1,17 @@
 # QEMU monitor is loopback-only, used solely for simulated guest input.
 function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
-    # Real PS/2 input remains mandatory. Use the original pacing for troubleshooting.
-    $keyHold = 30; $keyGap = 60
+    # Real PS/2 input remains mandatory. Preserve baseline pacing for
+    # endurance/explicit comparisons and slow pacing for troubleshooting.
+    $keyHold = 15; $keyGap = 30
+    if ($Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { $keyHold = 30; $keyGap = 60 }
     if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
     Write-Host "QMP INPUT PACING hold=${keyHold}ms interval=${keyGap}ms"
     $pollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 100 } else { 20 }
     $waitStats = @{Calls=0;Polls=0;Milliseconds=0.0}
+    $keyStats = @{Calls=0;RpcMs=0.0;SleepMs=0.0}
     $client = [System.Net.Sockets.TcpClient]::new()
     try {
+        $client.NoDelay = $true
         $client.Connect('127.0.0.1', $Port)
         $stream = $client.GetStream()
         $stream.ReadTimeout = 5000; $stream.WriteTimeout = 5000
@@ -47,8 +51,13 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         }
         function Send-Keys($keys) {
             foreach ($key in $keys) {
+                $keyStats.Calls++
+                $keyTimer=[Diagnostics.Stopwatch]::StartNew()
                 Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
+                $keyStats.RpcMs+=$keyTimer.Elapsed.TotalMilliseconds
+                $keyTimer.Restart()
                 Start-Sleep -Milliseconds $keyGap
+                $keyStats.SleepMs+=$keyTimer.Elapsed.TotalMilliseconds
             }
         }
         $stageTimer = [Diagnostics.Stopwatch]::StartNew()
@@ -537,20 +546,14 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Test-3D
             return
         }
-        foreach ($key in @('h','e','l','x','backspace','p','ret')) {
-            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
-            Start-Sleep -Milliseconds $keyGap
-        }
+        Send-Keys @('h','e','l','x','backspace','p','ret')
         Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='rel';data=@{axis='x';value=25}},@{type='rel';data=@{axis='y';value=15}})}}
         Wait-Guest 'MOUSE_LIVE_MOVE_OK'
         Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$true}})}}
         Wait-Guest 'MOUSE_LIVE_PRESS_OK'
         Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$false}})}}
         Wait-Guest 'MOUSE_LIVE_RELEASE_OK'
-        foreach ($key in @('d','e','s','k','t','o','p','ret')) {
-            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
-            Start-Sleep -Milliseconds $keyGap
-        }
+        Send-Keys @('d','e','s','k','t','o','p','ret')
         Wait-Guest 'DESKTOP_LIVE_OPEN_OK'
         Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$true}})}}
         Wait-Guest 'DESKTOP_LIVE_INFO_OK'
@@ -562,10 +565,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         Wait-Guest 'DESKTOP_LIVE_TERMINAL_OK'
         Send-Qmp @{execute='input-send-event';arguments=@{events=@(@{type='btn';data=@{button='left';down=$false}})}}
         Start-Sleep -Milliseconds 150
-        foreach ($key in @('h','e','l','p','ret')) {
-            Send-Qmp @{execute='send-key';arguments=@{keys=@(@{type='qcode';data=$key});'hold-time'=$keyHold}}
-            Start-Sleep -Milliseconds $keyGap
-        }
+        Send-Keys @('h','e','l','p','ret')
         Wait-Guest 'DESKTOP_LIVE_RESUME_OK'
         End-Stage 'terminal_desktop'
         function Send-Button([bool]$down) {
@@ -717,6 +717,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         End-Stage 'process_table'
     } finally {
         $client.Dispose()
+        ('{0} key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2} key_hold_ms={4} key_gap_ms={5}' -f ([IO.Path]::GetFileName($Log)),$keyStats.Calls,$keyStats.RpcMs,$keyStats.SleepMs,$keyHold,$keyGap) | Add-Content 'logs/test-timing.txt'
         $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs)
         $line | Add-Content 'logs/test-timing.txt'
     }

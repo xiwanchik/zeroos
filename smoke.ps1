@@ -27,7 +27,7 @@ foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast'
 }
 Remove-Item -LiteralPath 'logs/results.txt','logs/test-mode.txt','logs/test-timing.txt','logs/boot-environment.json' -ErrorAction SilentlyContinue
 $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
-$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } else { 'fast_60ms' }
+$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } else { 'fast_30ms' }
 @("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
 Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.

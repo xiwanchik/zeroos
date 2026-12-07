@@ -1,3 +1,9 @@
+# P3.6b — host test pacing optimization (pending)
+
+Host test pacing candidate (P3.6b kernel unchanged, still awaiting FULL): user requested shorter test runs. Measured last accepted P3.6a smoke 451.24s: QMP/runtime 410.68s (91.0%), boot 37.48s, remaining 3.08s. Guest marker wait totals 12.60s across six profiles. Reduce default actual QMP send-key hold/interval 30/60ms -> 15/30ms, enable TCP_NODELAY on local QMP, consolidate three duplicate key loops without changing key sequences. Record actual key count, RPC and sleep time per profile in test-timing.txt. ZEROOS_QMP_BASELINE_KEYS=1 restores 30/60ms; ZEROOS_QMP_SLOW_KEYS=1 restores 50/120ms; Windows endurance retains 30/60ms unless slow explicitly selected. Linux diagnostic input uses same default and overrides. No guest injection shortcut, no test count/markers/deadline/snapshot/EFI change, no parallel VMs or silent fallback. Target 4–5 minutes, unmeasured; faster cadence requires FULL and must fail closed on missing markers. If pacing causes regression, qualify baseline or adjust pacing before acceptance. No new runtime results.
+
+---
+
 # P3.6b — VFS clean read cache
 
 P3.6a accepted: f5da704f34d4e504783daad3f52d851733046d4a, ZeroOS-logs-20261207-165422.zip SHA256 46e4797add96bdc0b0fba6a50aa4d64dba5751206c871f6d53a86224aa1b7c8a, CRC valid. FULL explicitly requested/effective 6/6 TCG, endurance=false, Rust release 17.77s, smoke 451.24s. Independently parsed all 60 raw cache reads: 30 hits and 30 one-command DMA misses, exact LBA/index/CID, each profile CID32..37, invalidation at CID36, bounds and eviction checks. Six unchanged NVMe backing hashes 9A21AC9496DB61E4D84239925E5FEC2E0A248DFA8EB96C78260406FD553FF96E, six empty VM stderr, no self-test failure/panic/discarded completion. Existing unused_unsafe user.rs:645; WHPX skipped prior FAIL_WARNINGS. No new endurance claim.

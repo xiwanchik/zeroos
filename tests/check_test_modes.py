@@ -20,6 +20,14 @@ assert "Wait-Guest 'VIRTIO_GPU_BENCHMARK_OK'" in q.split('if ($BenchmarkOnly)')[
 assert '$benchOk -and $blockOk' in s and '$writeOk -and $storageOk -and $appsOk -and $compositorOk' in s
 assert 'NVMe backing image was modified' in s and 'logs/test-mode.txt' in s
 assert 'logs/test-timing.txt' in s and 'logs/stage-timing.txt' in (r/'start.ps1').read_text()
+# Host-only input pacing: no guest shortcut, preserve explicit baseline.
+assert '$keyHold = 15; $keyGap = 30' in q
+assert '$Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS' in q
+assert '$keyHold = 30; $keyGap = 60' in q and '$keyHold = 50; $keyGap = 120' in q
+assert '$client.NoDelay = $true' in q and q.count("execute='send-key'")==1
+assert 'key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2}' in q
+assert "'fast_30ms'" in s and "'baseline_60ms'" in s
+assert 'socket.TCP_NODELAY' in (r/'tests/qmp_input.py').read_text()
 version=re.search(r'^version = "(.*?)"$',(r/'Cargo.toml').read_text(),re.M).group(1)
 allowed=set(re.findall(r"'([^']+)'",p.split('$allowed = @(')[1].split(')')[0]))
 paths={'Cargo.toml','Cargo.lock','build.ps1','build.sh','firmware.ps1','run.ps1','run.sh'}

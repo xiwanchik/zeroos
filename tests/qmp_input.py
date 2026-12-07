@@ -2,9 +2,14 @@
 import json, socket, time, re, hashlib, os
 
 def exercise(port, log):
-    hold, gap = (50, .12) if os.environ.get("ZEROOS_QMP_SLOW_KEYS") == "1" else (30, .06)
+    hold, gap = (15, .03)
+    if os.environ.get("ZEROOS_QMP_BASELINE_KEYS") == "1":
+        hold, gap = (30, .06)
+    if os.environ.get("ZEROOS_QMP_SLOW_KEYS") == "1":
+        hold, gap = (50, .12)
     print(f"QMP INPUT PACING hold={hold}ms interval={gap*1000:.0f}ms")
     with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.settimeout(5)
         with conn.makefile('rwb') as stream:
             assert 'QMP' in json.loads(stream.readline())
