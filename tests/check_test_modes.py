@@ -21,12 +21,12 @@ assert '$benchOk -and $blockOk' in s and '$writeOk -and $storageOk -and $appsOk 
 assert 'NVMe backing image was modified' in s and 'logs/test-mode.txt' in s
 assert 'logs/test-timing.txt' in s and 'logs/stage-timing.txt' in (r/'start.ps1').read_text()
 # Host-only input pacing: no guest shortcut, preserve explicit baseline.
-assert '$keyHold = 15; $keyGap = 30' in q
+assert '$keyHold = 7; $keyGap = 15' in q and '$keyHold = 15; $keyGap = 30' in q
 assert '$Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS' in q
 assert '$keyHold = 30; $keyGap = 60' in q and '$keyHold = 50; $keyGap = 120' in q
 assert '$client.NoDelay = $true' in q and q.count("execute='send-key'")==1
 assert 'key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2}' in q
-assert "'fast_30ms'" in s and "'baseline_60ms'" in s
+assert "'fast_15ms'" in s and "'fast_30ms'" in s and "'baseline_60ms'" in s
 assert 'socket.TCP_NODELAY' in (r/'tests/qmp_input.py').read_text()
 version=re.search(r'^version = "(.*?)"$',(r/'Cargo.toml').read_text(),re.M).group(1)
 allowed=set(re.findall(r"'([^']+)'",p.split('$allowed = @(')[1].split(')')[0]))
@@ -41,7 +41,7 @@ actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
 assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs"}
 assert not set(manifest)-set(actual)
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s
@@ -339,6 +339,15 @@ assert 'q.submit(regs,db,command(0,1,0,0,0,0))' in nvme
 assert 'if !mapped || !clean || !disabled {self.failed=true;return Err(Error::Io);}' in nvme
 assert 'storage.quiesce().is_err()' in terminal and 'storage.quiesce_probe()' in terminal
 for marker in ('ZEROOS_P3_QUIESCE_BUSY_OK','ZEROOS_P3_QUIESCE_DRAIN CID=2','ZEROOS_P3_QUIESCE_FLUSH CID=','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_QUIESCE_BLOCKED_OK','ZEROOS_P3_QUIESCE_REOPEN CID=1'):
+    assert marker in nvme and marker in s and marker in linux
+# P3.7a: scoped file handles, real FAT16 range reads and explicit read-only mode.
+vfs=(r/'src/vfs.rs').read_text();fat16=(r/'src/fat16.rs').read_text()
+assert 'const HANDLES:usize=4' in vfs and 'id.checked_add(1)' in vfs
+assert 'fn read_handle(' in vfs and 'fn seek(' in vfs and 'fn close(' in vfs
+assert 'if write {return Err(Error::ReadOnly);}' in vfs
+assert 'fn read_range(' in fat16 and 'self.data+u64::from(c-2)*512+start-pos' in fat16
+assert 'storage.file_api_probe()' in terminal
+for marker in ('ZEROOS_P3_FILE_API_BEGIN','ZEROOS_P3_FILE_API_OPEN_OK SIZE=700 SLOTS=4','ZEROOS_P3_FILE_API_RANGE_OK OFFSET=500 BYTES=200','ZEROOS_P3_FILE_API_EOF_OK OFFSET=4294967296','ZEROOS_P3_FILE_API_CHAIN_OK','ZEROOS_P3_FILE_API_HANDLES_OK','ZEROOS_P3_FILE_API_DONE'):
     assert marker in nvme and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
 smp=(r/'src/smp.rs').read_text()

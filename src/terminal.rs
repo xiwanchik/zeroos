@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -25,6 +25,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"ioreset") { Command::IoReset }
     else if line.eq_ignore_ascii_case(b"iocache") { Command::IoCache }
     else if line.eq_ignore_ascii_case(b"ioquiesce") { Command::IoQuiesce }
+    else if line.eq_ignore_ascii_case(b"iofile") { Command::IoFile }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
     else if line.eq_ignore_ascii_case(b"clear") { Command::Clear }
@@ -648,6 +649,11 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
+                    Command::IoFile => {
+                        if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
+                            console.line("File API probe requires idle storage and an empty task table.");
+                        } else if !storage.file_api_probe() {serial::line("VFS_FILE_API_SELF_TEST_FAILED");crate::halt();}
+                    }
                     Command::IoQuiesce => {
                         if storage.async_active() || smp_probe.active() || tasks.list().next().is_some() {
                             console.line("Quiesce probe requires idle storage and an empty task table.");
@@ -844,7 +850,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                                 let hex=b"0123456789ABCDEF";console.write("HEX: ");for &b in &read_buffer[..n.min(16)]{console.byte(hex[(b>>4) as usize]);console.byte(hex[(b&15) as usize]);console.byte(b' ');}console.line("");
                                 if path.eq_ignore_ascii_case("/nvme/save.txt") {console.write("NOTE TEXT: ");for &b in &read_buffer[..n]{console.byte(b);}console.line("");}
                             }
-                            Err(e) => { use crate::vfs::Error::*;console.line(match e {Missing=>"STORAGE LIVE ERROR: MISSING",Path=>"STORAGE LIVE ERROR: PATH",Mount=>"STORAGE LIVE ERROR: MOUNT",Buffer=>"STORAGE LIVE ERROR: BUFFER",Chain=>"STORAGE LIVE ERROR: CHAIN",Format=>"STORAGE LIVE ERROR: FORMAT",Io=>"STORAGE LIVE ERROR: IO",Full=>"STORAGE LIVE ERROR: FULL"}); }
+                            Err(e) => { use crate::vfs::Error::*;console.line(match e {Missing=>"STORAGE LIVE ERROR: MISSING",Path=>"STORAGE LIVE ERROR: PATH",Mount=>"STORAGE LIVE ERROR: MOUNT",Buffer=>"STORAGE LIVE ERROR: BUFFER",Chain=>"STORAGE LIVE ERROR: CHAIN",Format=>"STORAGE LIVE ERROR: FORMAT",Io=>"STORAGE LIVE ERROR: IO",Full=>"STORAGE LIVE ERROR: FULL",Handle=>"STORAGE LIVE ERROR: HANDLE",ReadOnly=>"STORAGE LIVE ERROR: READ ONLY",Unsupported=>"STORAGE LIVE ERROR: UNSUPPORTED"}); }
                         }
                     }
                     Command::Save => {

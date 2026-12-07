@@ -119,6 +119,36 @@ impl<B: Backend> Filesystem for Fat16<'_, B> {
     fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
         Fat16::read_file(self, &short_name(path)?, out)
     }
+    fn stat_file(&mut self,name:&str)->Result<u64,Error>{
+        Ok(self.lookup(&short_name(name)?)?.size as u64)
+    }
+    // Validate the entire bounded FAT chain, but fetch data only where the
+    // requested byte range intersects a cluster. No full-file allocation.
+    // On failure output may be partial, and the handle offset is unchanged.
+    fn read_range(&mut self,name:&str,offset:u64,out:&mut [u8])->Result<usize,Error>{
+        let f=self.lookup(&short_name(name)?)?;
+        let size=f.size as u64;
+        if size==0 {return if f.first==0 {Ok(0)} else {Err(Error::Chain)};}
+        if size>u64::from(self.clusters)*512 {return Err(Error::Chain);}
+        let count=size.saturating_sub(offset).min(out.len() as u64);
+        if count==0 {return Ok(0);}
+        let end=offset+count;
+        let mut pos=0u64;let mut c=f.first;let mut scratch=[0u8;512];
+        while pos<size {
+            if !self.valid_cluster(c) {return Err(Error::Chain);}
+            let next_pos=(pos+512).min(size);
+            let start=pos.max(offset);let stop=next_pos.min(end);
+            if start<stop {
+                self.dev.read_at(self.data+u64::from(c-2)*512+start-pos,
+                    &mut out[(start-offset) as usize..(stop-offset) as usize],&mut scratch).map_err(|_|Error::Io)?;
+            }
+            let mut entry=[0u8;2];
+            self.dev.read_at(self.fat+u64::from(c)*2,&mut entry,&mut scratch).map_err(|_|Error::Io)?;
+            c=u16at(&entry,0);pos=next_pos;
+        }
+        if c<0xfff8 {return Err(Error::Chain);}
+        Ok(count as usize)
+    }
 }
 
 /// Validate the preallocated SAVE.TXT record on the exact disposable fixture.

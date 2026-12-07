@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
         bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
         end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
-        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==9 and
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==10 and
                 err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
                 cache[9].start()<bound[0].start()<end[0].start()):
             raise RuntimeError('missing cache evidence')
@@ -253,6 +253,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise RuntimeError('invalid quiesce evidence: '+marker)
             if marker.endswith('REOPEN CID=1') and not (last<dma[8].start()<hits[0].start() and dma[8][1]=='1'):
                 raise RuntimeError('quiesce reopen did not issue fresh read')
+            last=hits[0].start()
+        for marker in ('ZEROOS_P3_FILE_API_BEGIN','ZEROOS_P3_FILE_API_OPEN_OK SIZE=700 SLOTS=4','ZEROOS_P3_FILE_API_RANGE_OK OFFSET=500 BYTES=200','ZEROOS_P3_FILE_API_EOF_OK OFFSET=4294967296','ZEROOS_P3_FILE_API_CHAIN_OK','ZEROOS_P3_FILE_API_HANDLES_OK','ZEROOS_P3_FILE_API_DONE'):
+            hits=list(re.finditer(r'(?m)^'+re.escape(marker)+r'\r?$',result))
+            if len(hits)!=1 or hits[0].start()<=last:
+                raise RuntimeError('invalid file API evidence: '+marker)
+            if marker.endswith('API_DONE') and not (last<dma[9].start()<hits[0].start() and int(dma[9][1])>0):
+                raise RuntimeError('file API did not use real NVMe session')
             last=hits[0].start()
         clocks=list(re.finditer(r'(?m)^ZEROOS_P2_PERF TSC_HZ=([1-9]\d*)\r?$',result))
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))

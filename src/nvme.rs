@@ -653,7 +653,7 @@ impl Runtime {
     }
     pub(crate) fn quiesce_probe(&mut self)->bool {
         if self.cache_cid()!=1 || self.quiesced {return false;}
-        let mut before=[0u8;512];let mut actual=[0u8;512];
+        let mut before=[0u8;512];let mut actual:[u8;512];
         if self.read_cached_sector(SCRATCH_LBA,&mut before)!=Ok(true) {return false;}
         if self.start_async(&[7])!=Ok(1) {return false;}
         if self.quiesce()!=Err(Error::Io) || !self.async_active() || self.quiesced {return false;}
@@ -790,6 +790,50 @@ impl Runtime {
         }
         serial::line("ZEROOS_P3_COHERENCE_RESTORED");
         true
+    }
+    // Real mounted FAT16 session. Preserve legacy VFS and raw-cache
+    // regressions; this separate session measures actual commands.
+    pub(crate) fn file_api_probe(&mut self)->bool {
+        use crate::vfs::{Vfs,Error as E};
+        serial::line("");serial::line("ZEROOS_P3_FILE_API_BEGIN");
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,0).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            let mut fs=crate::fat16::Fat16::mount_at(&mut dev,0)?;
+            let mut v=Vfs::new();v.mount("nvme",&mut fs)?;
+            let path="/nvme/hello.txt";
+            if v.stat(path)!=Ok(700) || v.stat("/nvme/missing.txt")!=Err(E::Missing)
+                || v.open(path,true)!=Err(E::ReadOnly) || v.open("/nvme/../hello.txt",false)!=Err(E::Path)
+                || v.open("/missing/hello.txt",false)!=Err(E::Mount) {return Err(E::Format);}
+            let h=v.open(path,false)?;let peer=v.open(path,false)?;
+            let empty=v.open("/nvme/empty.txt",false)?;
+            let bad=v.open("/nvme/bad.bin",false)?;
+            if v.open(path,false)!=Err(E::Full) || v.position(h)!=Ok(0) || v.position(peer)!=Ok(0) {return Err(E::Format);}
+            serial::line("ZEROOS_P3_FILE_API_OPEN_OK SIZE=700 SLOTS=4");
+            let mut out=[0xa5u8;256];
+            if v.seek(h,500)!=Ok(500) || v.read_handle(h,&mut out)!=Ok(200)
+                || v.position(h)!=Ok(700) || v.position(peer)!=Ok(0)
+                || !out[..200].iter().enumerate().all(|(i,&b)|b==(((i+500)*17+31)&255) as u8)
+                || out[200..].iter().any(|&b|b!=0xa5) {return Err(E::Format);}
+            serial::line("ZEROOS_P3_FILE_API_RANGE_OK OFFSET=500 BYTES=200");
+            out.fill(0xa5);
+            if v.read_handle(h,&mut out)!=Ok(0) || v.read_handle(empty,&mut out)!=Ok(0)
+                || v.seek(h,0x1_0000_0000)!=Ok(0x1_0000_0000)
+                || v.read_handle(h,&mut out)!=Ok(0) || v.position(h)!=Ok(0x1_0000_0000)
+                || out!=[0xa5;256] {return Err(E::Format);}
+            serial::line("ZEROOS_P3_FILE_API_EOF_OK OFFSET=4294967296");
+            if v.read_handle(peer,&mut out[..16])!=Ok(16) || v.position(peer)!=Ok(16)
+                || !out[..16].iter().enumerate().all(|(i,&b)|b==((i*17+31)&255) as u8)
+                || v.read_handle(bad,&mut out[..16])!=Err(E::Chain) || v.position(bad)!=Ok(0) {return Err(E::Format);}
+            serial::line("ZEROOS_P3_FILE_API_CHAIN_OK");
+            v.close(h)?;
+            let replacement=v.open(path,false)?;
+            if replacement==h || v.close(h)!=Err(E::Handle) || v.seek(h,0)!=Err(E::Handle)
+                || v.read_handle(h,&mut out)!=Err(E::Handle) || v.position(replacement)!=Ok(0) {return Err(E::Format);}
+            for id in [peer,empty,bad,replacement] {v.close(id)?;}
+            serial::line("ZEROOS_P3_FILE_API_HANDLES_OK");
+            Ok(())
+        }).is_ok() && {serial::line("ZEROOS_P3_FILE_API_DONE");true}
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};

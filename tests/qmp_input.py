@@ -2,7 +2,9 @@
 import json, socket, time, re, hashlib, os
 
 def exercise(port, log):
-    hold, gap = (15, .03)
+    hold, gap = (7, .015)
+    if os.environ.get("ZEROOS_QMP_SAFE_KEYS") == "1":
+        hold, gap = (15, .03)
     if os.environ.get("ZEROOS_QMP_BASELINE_KEYS") == "1":
         hold, gap = (30, .06)
     if os.environ.get("ZEROOS_QMP_SLOW_KEYS") == "1":
@@ -325,6 +327,7 @@ def exercise(port, log):
             keyseq((*'iocache','ret'));wait_guest('ZEROOS_P3_CACHE_DONE CID=')
             wait_guest('ZEROOS_P3_COHERENCE_RESTORED')
             keyseq((*'ioquiesce','ret'));wait_guest('ZEROOS_P3_QUIESCE_REOPEN CID=1')
+            keyseq((*'iofile','ret'));wait_guest('ZEROOS_P3_FILE_API_DONE')
 
 
 

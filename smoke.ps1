@@ -27,7 +27,7 @@ foreach ($old in @('ram256-cpu1','ram512-cpu2','ram2048-cpu4','ram512-cpu2-fast'
 }
 Remove-Item -LiteralPath 'logs/results.txt','logs/test-mode.txt','logs/test-timing.txt','logs/boot-environment.json' -ErrorAction SilentlyContinue
 $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
-$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } else { 'fast_30ms' }
+$pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } else { 'fast_15ms' }
 @("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
 Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.
@@ -346,7 +346,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
-        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 9 -or
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 10 -or
             $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
             $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
             $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
@@ -394,6 +394,13 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
             if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
             if ($marker -ceq 'ZEROOS_P3_QUIESCE_REOPEN CID=1' -and ($cacheDma[8].Index -le $last -or $cacheDma[8].Index -ge $r[0].Index -or $cacheDma[8].Groups[1].Value -cne '1')) {return $false}
+            $last=$r[0].Index
+        }
+
+        foreach ($marker in @('ZEROOS_P3_FILE_API_BEGIN','ZEROOS_P3_FILE_API_OPEN_OK SIZE=700 SLOTS=4','ZEROOS_P3_FILE_API_RANGE_OK OFFSET=500 BYTES=200','ZEROOS_P3_FILE_API_EOF_OK OFFSET=4294967296','ZEROOS_P3_FILE_API_CHAIN_OK','ZEROOS_P3_FILE_API_HANDLES_OK','ZEROOS_P3_FILE_API_DONE')) {
+            $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
+            if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
+            if ($marker -ceq 'ZEROOS_P3_FILE_API_DONE' -and ($cacheDma[9].Index -le $last -or $cacheDma[9].Index -ge $r[0].Index -or [int]$cacheDma[9].Groups[1].Value -le 0)) {return $false}
             $last=$r[0].Index
         }
 

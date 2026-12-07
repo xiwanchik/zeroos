@@ -1,6 +1,6 @@
 //! Bounded, read-only virtual filesystem; independent of the on-disk format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Io, Format, Missing, Buffer, Chain, Path, Mount, Full }
+pub enum Error { Io, Format, Missing, Buffer, Chain, Path, Mount, Full, Handle, ReadOnly, Unsupported }
 #[derive(Clone, Copy)]
 pub struct DirEntry { pub name: [u8; 64], pub len: usize, pub size: u64 }
 impl DirEntry {
@@ -11,9 +11,16 @@ impl DirEntry {
 pub trait Filesystem {
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error>;
     fn read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, Error>;
+    // Incremental API: a backend must explicitly implement metadata and
+    // ranged reads; never silently load the whole file into a temporary buffer.
+    fn stat_file(&mut self, _name:&str)->Result<u64,Error>{Err(Error::Unsupported)}
+    fn read_range(&mut self,_name:&str,_offset:u64,_out:&mut [u8])->Result<usize,Error>{Err(Error::Unsupported)}
 }
 struct Mount<'a> { name: &'static str, fs: &'a mut dyn Filesystem }
-pub struct Vfs<'a> { mounts: [Option<Mount<'a>>; 4] }
+const HANDLES:usize=4;
+#[derive(Clone,Copy)]
+struct OpenFile {id:u64,mount:usize,name:[u8;255],len:usize,size:u64,offset:u64}
+pub struct Vfs<'a> { mounts: [Option<Mount<'a>>; 4], handles:[Option<OpenFile>;HANDLES],next_id:u64 }
 fn valid_mount(name: &str) -> bool {
     !name.is_empty() && name.len() <= 16 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -27,11 +34,59 @@ pub(crate) fn split(path: &str) -> Result<(&str, &str), Error> {
     Ok((mount, name))
 }
 impl<'a> Vfs<'a> {
-    pub fn new() -> Self { Self { mounts: [None, None, None, None] } }
+    pub fn new() -> Self { Self { mounts: [None, None, None, None],handles:[None;HANDLES],next_id:1 } }
     pub fn mount(&mut self, name: &'static str, fs: &'a mut dyn Filesystem) -> Result<(), Error> {
         if !valid_mount(name) || self.mounts.iter().flatten().any(|m| m.name == name) { return Err(Error::Mount); }
         let slot = self.mounts.iter_mut().find(|s| s.is_none()).ok_or(Error::Full)?;
         *slot = Some(Mount { name, fs }); Ok(())
+    }
+    fn mount_index(&self,name:&str)->Result<usize,Error>{
+        self.mounts.iter().position(|m|m.as_ref().is_some_and(|m|m.name==name)).ok_or(Error::Mount)
+    }
+    pub fn stat(&mut self,path:&str)->Result<u64,Error>{
+        let (mount,name)=split(path)?;
+        let index=self.mount_index(mount)?;
+        self.mounts[index].as_mut().ok_or(Error::Mount)?.fs.stat_file(name)
+    }
+    // Handles are local to this mounted session; no raw pointers or user ABI.
+    pub fn open(&mut self,path:&str,write:bool)->Result<u64,Error>{
+        let (mount,name)=split(path)?;
+        let index=self.mount_index(mount)?;
+        if write {return Err(Error::ReadOnly);}
+        let slot=self.handles.iter().position(Option::is_none).ok_or(Error::Full)?;
+        let size=self.mounts[index].as_mut().ok_or(Error::Mount)?.fs.stat_file(name)?;
+        let id=self.next_id;
+        self.next_id=id.checked_add(1).ok_or(Error::Full)?;
+        let mut bytes=[0u8;255];bytes[..name.len()].copy_from_slice(name.as_bytes());
+        self.handles[slot]=Some(OpenFile{id,mount:index,name:bytes,len:name.len(),size,offset:0});
+        Ok(id)
+    }
+    fn handle_index(&self,id:u64)->Result<usize,Error>{
+        self.handles.iter().position(|h|h.is_some_and(|h|h.id==id)).ok_or(Error::Handle)
+    }
+    pub fn position(&self,id:u64)->Result<u64,Error>{
+        Ok(self.handles[self.handle_index(id)?].ok_or(Error::Handle)?.offset)
+    }
+    pub fn seek(&mut self,id:u64,offset:u64)->Result<u64,Error>{
+        let slot=self.handle_index(id)?;
+        self.handles[slot].as_mut().ok_or(Error::Handle)?.offset=offset;
+        Ok(offset)
+    }
+    pub fn close(&mut self,id:u64)->Result<(),Error>{
+        let slot=self.handle_index(id)?;
+        self.handles[slot]=None;Ok(())
+    }
+    pub fn read_handle(&mut self,id:u64,out:&mut [u8])->Result<usize,Error>{
+        let slot=self.handle_index(id)?;
+        let h=self.handles[slot].ok_or(Error::Handle)?;
+        let count=(h.size.saturating_sub(h.offset)).min(out.len() as u64) as usize;
+        if count==0 {return Ok(0);}
+        let name=core::str::from_utf8(&h.name[..h.len]).map_err(|_|Error::Format)?;
+        let fs=&mut self.mounts[h.mount].as_mut().ok_or(Error::Mount)?.fs;
+        let n=fs.read_range(name,h.offset,&mut out[..count])?;
+        if n!=count {return Err(Error::Format);}
+        self.handles[slot].as_mut().ok_or(Error::Handle)?.offset=h.offset.checked_add(n as u64).ok_or(Error::Format)?;
+        Ok(n)
     }
     pub fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
         let (mount, name) = split(path)?;

@@ -2,7 +2,8 @@
 function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
-    $keyHold = 15; $keyGap = 30
+    $keyHold = 7; $keyGap = 15
+    if ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { $keyHold = 15; $keyGap = 30 }
     if ($Endurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { $keyHold = 30; $keyGap = 60 }
     if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { $keyHold = 50; $keyGap = 120 }
     Write-Host "QMP INPUT PACING hold=${keyHold}ms interval=${keyGap}ms"
@@ -220,6 +221,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('i','o','c','a','c','h','e','ret'); Wait-Guest 'ZEROOS_P3_CACHE_DONE CID='
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
             Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
+            Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
