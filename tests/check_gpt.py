@@ -68,3 +68,9 @@ assert 'self.disk.read_blocks(self.part.first.checked_add(lba)' in s and 'crate:
 for marker in re.findall(r'"(GPT_[A-Z_]+_OK|GPT PARTITIONS: 5)"',s):
     assert all(marker in (r/name).read_text() for name in ('smoke.py','smoke.ps1'))
 print('PASS: independent GPT PMBR, primary/backup CRC32, ranges, overlap, preserved FAT volumes and partition/VFS wiring (fixture/model/static)')
+
+# Preserve P3.9c and prove the correction changes only its unsupported group hint.
+old=gzip.decompress((r/'tests/nvme-ext2-p3.9c.img.gz').read_bytes())
+assert hashlib.sha256(old).hexdigest().upper()=='C508AEEB17A281529A5A0B6C844530436876242B623FF1C9A3586A173FE56F79'
+new=(r/'fixtures/nvme-ext2-test.img').read_bytes();off=143872*512+4124
+assert old[off]==21 and new[off]==0 and old[:off]==new[:off] and old[off+1:]==new[off+1:]

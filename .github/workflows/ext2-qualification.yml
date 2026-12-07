@@ -30,7 +30,7 @@ jobs:
           python3 - <<'PY' | tee evidence/partition-check.txt
           import gzip, hashlib, json, pathlib
           p=pathlib.Path('tests/ext2-external.img')
-          expected='3a72648edd903ac65b8d951d89a9d355261ac3f10123fa57a0b2c5a0bd829e69'
+          expected='418c14f2adc6a52aeae5bd37ed8f3231ece1199683a1a8cbee6eb292f0a9b630'
           data=p.read_bytes()
           assert len(data)==1048576 and hashlib.sha256(data).hexdigest()==expected
           with gzip.open('tests/nvme-ext2-test.img.gz','rb') as f:

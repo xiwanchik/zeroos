@@ -1206,3 +1206,6 @@ No phase is accepted by Bridge. Next: independent review of the evidence; do not
 ### P2-RUNTIME-4a candidate — manual
 
 Base 6bdca62e5c8bcaf526351c28c27eed67a8712306. Local GNU assembler accepted the naked probe instruction sequence; no Rust compilation, QEMU, guest XSAVE or fresh FAST/FULL results claimed. MODE=1 is fallback, not proof of AVX. Required: real guest logs for 1/2/4 CPUs and both existing profiles; then continue actual user-context conversion and migration verification.
+
+
+P3.9c-fix1 accepted 2026-12-07: local archive SHA256 d1a5f90edae9e83da426ba4ca1f28def37b22380e567c59a1513c37c0d6f36ed; logs ZeroOS-logs-20261207-215336.zip SHA256 1a981fbaca0017fe0b0da54c123f1f705c3b8a694b35b82e5d80f7659fb8b8b9; CRC valid. SMART effective FULL 6/6 TCG, endurance=false, Rust release 21.29s, smoke 207.94s. Normal 21.51/25.27/27.27s, diagnostic 40.87/45.38/47.61s. All six ext2 5000-byte checksums FNV32=3995708437; six NVMe backing SHA256 39B98992DF46389A93B3658804DC8A72AE36A33C7B0690AA00482784E593F68E unchanged; six empty VM stderr; existing unused_unsafe warning; WHPX skipped prior FAIL_WARNINGS. Clean independent e2fsck -fn evidence run 47893839203. P3 remains open, no general writes or new hardware/endurance claim. Next bounded read-only extension: single indirect blocks; multi-group, nested paths and large file support remain open.
