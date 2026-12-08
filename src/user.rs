@@ -663,8 +663,13 @@ impl UserFiles {
     const fn new()->Self {Self{slots:[None;4],next:1}}
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
+// Only the explicitly admitted diagnostic task owns this bounded command plan.
+struct MutationPlan {steps:[u8;10],len:usize,data:[u8;24],consumed:bool,committed:bool}
+impl MutationPlan {
+    const fn new()->Self{Self{steps:[0;10],len:0,data:[0;24],consumed:false,committed:false}}
+}
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<bool>, file_handles:UserFiles, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -782,24 +787,49 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
 // Dedicated diagnostic capability: an exact fixture namespace transaction.
 // Copy both the request and its data through the task-owned stack alias.
 // No raw LBA, writable mount, or mutation privilege for ordinary file probes.
-fn serve_mutation_request(space:&paging::UserSpace,committed:&mut bool,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
-    if *committed {return -1;}
+fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
+    if plan.consumed {return -1;}
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
     let mut raw=[0u8;64];
     for (i,b) in raw.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
     let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
-    if word(0)!=7 {return -38;}
     const PATH:&[u8]=b"/ext2/work/saved.bin";
     const PAYLOAD:&[u8]=b"ZeroOS lifecycle payload";
+    let op=word(0);
+    if op==13 {
+        if word(8)!=0 || word(16)!=0 || word(24)!=0 || word(32)!=0 {return -22;}
+        *plan=MutationPlan::new();return 0;
+    }
+    if (8..=12).contains(&op) {
+        // Request paths are relative to the isolated ext2 capability. Rename
+        // destination selectors 1/2 mean renamed-long.bin/saved.bin.
+        const COMMANDS:[(u64,&[u8],u64);10]=[
+            (8,b"work",0),(9,b"work/draft.bin",0),(10,b"work/draft.bin",1),
+            (11,b"work/renamed-long.bin",0),(9,b"work/saved.bin",0),
+            (11,b"work/saved.bin",0),(12,b"work",0),(8,b"work",0),
+            (9,b"work/draft.bin",0),(10,b"work/draft.bin",2)];
+        let Some(&(expected,path,arg))=COMMANDS.get(plan.len) else{return -22;};
+        if op!=expected || word(8)!=arg || word(32)!=path.len() as u64 || &raw[40..40+path.len()]!=path {return -22;}
+        if op==9 {
+            if word(24)!=PAYLOAD.len() as u64 {return -22;}
+            let Some(source)=file_stack_alias(space,word(16),word(24)) else{return -14;};
+            let mut data=[0u8;24];
+            for (i,b) in data.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+            if data.as_slice()!=PAYLOAD {return -22;}
+            plan.data=data;
+        }else if word(16)!=0 || word(24)!=0 {return -22;}
+        plan.steps[plan.len]=op as u8;plan.len+=1;return 0;
+    }
+    if op!=7 {return -38;}
     if word(8)!=0 || word(24)!=PAYLOAD.len() as u64 || word(32)!=PATH.len() as u64 || &raw[40..40+PATH.len()]!=PATH {return -22;}
     let Some(source)=file_stack_alias(space,word(16),word(24)) else {return -14;};
     let mut payload=[0u8;24];
     for (i,b) in payload.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
-    if payload.as_slice()!=PAYLOAD {return -22;}
-    // Consume before any DMA, including failure; never retry a partial write.
-    *committed=true;
-    if !storage.ext2_user_mutation(&payload) {return -5;}
-    PAYLOAD.len() as i64
+    if payload.as_slice()!=PAYLOAD || plan.len!=plan.steps.len() || plan.data!=payload {return -22;}
+    // Consume before any DMA, even on failure. Mark committed only after readback.
+    plan.consumed=true;
+    if !storage.ext2_user_mutation(&plan.data,&plan.steps) {return -5;}
+    plan.committed=true;PAYLOAD.len() as i64
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
 const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
@@ -975,7 +1005,7 @@ impl TaskTable {
         if self.slots.iter().any(Option::is_some) {return None;}
         let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_mutation.elf"))?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        t.file_probe=true;t.file_mutation=Some(false);Some(pid)
+        t.file_probe=true;t.file_mutation=Some(MutationPlan::new());Some(pid)
     }
     // Two actual BSP jobs, each with a fresh private address space and
     // descriptor table. Admission is atomic from the scheduler's perspective.
@@ -1018,7 +1048,7 @@ impl TaskTable {
         self.guard();
         let Some(t)=self.slots.iter().flatten().find(|t|t.process.pid==pid && t.file_probe) else {return Some(false);};
         if t.owner.is_some() || !finished(t.process.state) {return None;}
-        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation!=Some(false))
+        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation.as_ref().map_or(true,|p|p.committed))
     }
     pub(crate) fn io_wait_request(&self)->Option<(u64,u64)> {
         self.guard();

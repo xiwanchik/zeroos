@@ -23,13 +23,13 @@ This is pre-alpha software. It is not qualified for physical computers, general 
 | Phase | Focus | Status |
 | --- | --- | --- |
 | P0–P2 | Boot, memory, processes, SMP and interrupts | Qualified in bounded QEMU tests |
-| P3 | Storage, VFS and filesystem | In progress — P3.12c-fix1 accepted |
+| P3 | Storage, VFS and filesystem | In progress — P3.12d candidate |
 | P4 | Native userland and SDK | Planned |
 | P6 Alpha | Desktop, compositor and native apps | Next product milestone after P4 |
 | P5 | Network, USB and sound | After Desktop Alpha |
 | P6–P12 | Graphics, hardware and compatibility | Planned |
 
-**Current source snapshot:** P3.12c-fix1. Local Windows qualification: six QEMU TCG profiles passed, and two independent persistence boots passed with matching full-disk hashes. The user-originated write is limited to one explicitly admitted diagnostic transaction. General user file operations, crash recovery and P3 closure remain open. This is not a hardware or endurance qualification.
+**Current source snapshot:** P3.12d (candidate, runtime qualification pending). Last accepted: P3.12c-fix1. Local Windows qualification: six QEMU TCG profiles passed, and two independent persistence boots passed with matching full-disk hashes. The user-originated write is limited to one explicitly admitted diagnostic transaction. General user file operations, crash recovery and P3 closure remain open. This is not a hardware or endurance qualification.
 
 ## Desktop Alpha
 

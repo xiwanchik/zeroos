@@ -6,13 +6,14 @@ from check_ext2_lifecycle import BASE, SPEC
 import json
 ROOT=Path(__file__).resolve().parents[1]
 PREFIX='ZEROOS_P3_USER_MUTATION_'
-RESULTS=[-14,-22,-14,-22,24,-1]
+RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22]+[0]*10+[24,-1]
 
-def valid(text,phase):
+def valid(text,phase,results=RESULTS):
+    commit=len(results)-2
     if not disk_valid(text,phase):return False
     rows=list(re.finditer(r'(?m)^'+PREFIX+r'[^\r\n]*',text))
     if phase=='read':return not rows
-    if len(rows)!=9:return False
+    if len(rows)!=len(results)+3:return False
     begin=re.fullmatch(PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)',rows[0][0])
     if not begin:return False
     pid,free=begin.groups()
@@ -25,17 +26,17 @@ def valid(text,phase):
     blocks=[m for m in re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text) if m.start()>rows[0].start()]
     exits=[m for m in re.finditer(r'(?m)^TASK ELF EXIT: '+pid+r' STATUS: ([0-9]+)\r?$',text) if m.start()>rows[0].start()]
     exit=exits[0] if len(exits)==1 else None
-    if len(blocks)!=6 or not exit or exit[1]!='77' or rows[0].start()<=ready.start():return False
+    if len(blocks)!=len(results) or not exit or exit[1]!='77' or rows[0].start()<=ready.start():return False
     last=0
-    for i,result in enumerate(RESULTS):
+    for i,result in enumerate(results):
         row=rows[i+1];m=re.fullmatch(PREFIX+r'RET PID='+pid+r' TOKEN=([1-9][0-9]*) RESULT='+str(result%(1<<64)),row[0])
         if not m or not last<int(m[1])<1<<64:return False
         last=int(m[1])
         if not rows[i].start()<blocks[i].start()<row.start():return False
-        if i<4 and row.start()>=base.start():return False
-        if i==4 and not (blocks[i].start()<base.start() and row.start()>stop.start()):return False
-    return (rows[7][0]==PREFIX+'REAP PID='+pid+' HANDLES=0' and rows[8][0]==PREFIX+'CLEAN PID='+pid+' FREE='+free
-        and rows[6].start()<exit.start()<rows[7].start() and rows[8].start()<done.start())
+        if i<commit and row.start()>=base.start():return False
+        if i==commit and not (blocks[i].start()<base.start() and row.start()>stop.start()):return False
+    return (rows[len(results)+1][0]==PREFIX+'REAP PID='+pid+' HANDLES=0' and rows[len(results)+2][0]==PREFIX+'CLEAN PID='+pid+' FREE='+free
+        and rows[len(results)].start()<exit.start()<rows[len(results)+1].start() and rows[len(results)+2].start()<done.start())
 
 def static():
     with tempfile.TemporaryDirectory() as td:
@@ -48,26 +49,26 @@ def static():
         assert (typ,flags,off,va,pa,align)==(1,5,4096,0x400000000000,0x400000000000,4096) and 0<size<=mem<=4096
         print(f'PASS: independently rebuilt mutation ELF, RX payload {size} bytes')
     user=(ROOT/'src/user.rs').read_text();terminal=(ROOT/'src/terminal.rs').read_text();nvme=(ROOT/'src/nvme.rs').read_text();ext=(ROOT/'src/ext2.rs').read_text();life=(ROOT/'src/ext2_lifecycle.rs').read_text();ps=(ROOT/'persistence.ps1').read_text()
-    assert user.count('file_mutation:None')==2 and user.count('file_mutation=Some(false)')==1
+    assert user.count('file_mutation:None')==2 and user.count('file_mutation=Some(MutationPlan::new())')==1
     assert 'include_bytes!("../apps/file_mutation.elf")' in user
     assert 'if !matches!(op,0|1|3|4|5|6) {return -38;}' in user
     h=user.split('fn serve_mutation_request(',1)[1].split('fn finished(',1)[0]
-    order=['if *committed','file_stack_alias(space,ptr,64)','word(0)!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','*committed=true','storage.ext2_user_mutation(&payload)']
+    order=['if plan.consumed','file_stack_alias(space,ptr,64)','if op!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','plan.consumed=true','storage.ext2_user_mutation(&plan.data,&plan.steps)','plan.committed=true']
     at=0
     for token in order:at=h.index(token,at)+len(token)
-    assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user and 't.file_mutation!=Some(false)' in user
+    assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user and 't.file_mutation.as_ref().map_or(true,|p|p.committed)' in user
     assert 'if !diagnostic || storage.async_active()' in terminal and 'tasks.spawn_file_mutation(frames)' in terminal
-    assert 'commit_fixture_lifecycle_payload(disk,payload)' in nvme and 'lifecycle_stage_payload(&mut stage,payload)' in ext
-    assert 'stage.life_transaction_payload(payload)' in ext and 'self.life_sequence(data)' in life
+    assert 'commit_fixture_lifecycle_plan(disk,payload,steps)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps)' in ext
+    assert 'stage.life_transaction_plan(payload,steps)' in ext and 'self.life_sequence(data,steps)' in life
     assert 'self.life_create(dir,"draft.bin",false,data)' in life
-    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 9' in ps and '$blocks.Count -ne 6' in ps
+    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 24' in ps and '$blocks.Count -ne 21' in ps
     print('PASS: capability, private stack copying, one-shot admission, actual payload propagation, host task evidence (static)')
 
 def model():
     pid='1099';free='12345';rows=START+[PREFIX+f'BEGIN PID={pid} FREE={free}']
     for i,r in enumerate(RESULTS):
         rows.append(('zero> ' if i==0 else '')+f'TASK BLOCK: {pid}')
-        if i==4:rows+=WRITE+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
+        if i==19:rows+=WRITE+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
         rows.append(PREFIX+f'RET PID={pid} TOKEN={100+i*2} RESULT={r%(1<<64)}')
     rows += [f'TASK ELF EXIT: {pid} STATUS: 77',PREFIX+f'REAP PID={pid} HANDLES=0',PREFIX+f'CLEAN PID={pid} FREE={free}','ZEROOS_P3_EXT2_PERSIST_WRITE_OK']
     assert valid('\n'.join(rows),'write') and valid('\r\n'.join(rows),'write')
@@ -112,7 +113,8 @@ def replay_current(path):
         report=get('persistence-result.txt');text=get('persistence-write.serial.log')
         assert 'reason=CPL3 mutation task evidence' in report and 'final_status=FAIL' in report
         assert 'write_exit_code=0' in report and 'write_qmp_quit_ack=1' in report
-        assert valid(text,'write')
+        legacy=[-14,-22,-14,-22,24,-1]
+        assert valid(text,'write',legacy) and not valid(text,'write')
         begin=re.search(r'(?m)^'+PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=',text)
         pid=begin[1]
         blocks=list(re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text))
@@ -122,8 +124,8 @@ def replay_current(path):
             off=int(row[1])*512;result[off:off+512]=bytes.fromhex(row[2])
         assert hashlib.sha256(result).hexdigest()==spec['result_sha256']==expected['partition_sha256']
         # Preserve strictness on actual evidence: insert a duplicate block after admission.
-        pos=blocks[1].start();assert not valid(text[:pos]+blocks[1][0]+'\n'+text[pos:],'write')
-        assert not valid(text.replace('STATUS: 77','STATUS: 76'),'write')
+        pos=blocks[1].start();assert not valid(text[:pos]+blocks[1][0]+'\n'+text[pos:],'write',legacy)
+        assert not valid(text.replace('STATUS: 77','STATUS: 76'),'write',legacy)
         print('PASS: actual failed write log replay; one pre-admission block, six current blocks, exact sector hash; read phase not run')
 
 if __name__=='__main__':

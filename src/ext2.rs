@@ -758,6 +758,7 @@ pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<()
 
 // Separate diagnostic capabilities. Restore only the qualified growth sectors,
 // then apply the namespace transaction to the exact original disposable image.
+pub(super) const LIFE_USER_STEPS:[u8;10]=[8,9,10,11,9,11,12,8,9,10];
 const LIFE_WRITE_ORDER:[u64;11]=[2032,2040,24,32,35,1040,8,1032,2,1024,40];
 pub(crate) fn fixture_life_write_allowed(lba:u64)->bool{
     lba.checked_sub(NVME_EXT2_FIRST).is_some_and(|n|LIFE_WRITE_ORDER.contains(&n))
@@ -779,7 +780,10 @@ fn lifecycle_stage(stage:&mut Scratch)->Result<(),Error>{
     lifecycle_stage_payload(stage,b"ZeroOS lifecycle payload")
 }
 fn lifecycle_stage_payload(stage:&mut Scratch,payload:&[u8])->Result<(),Error>{
-    stage.life_transaction_payload(payload)?;
+    lifecycle_stage_plan(stage,payload,&LIFE_USER_STEPS)
+}
+fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8])->Result<(),Error>{
+    stage.life_transaction_plan(payload,steps)?;
     let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
     let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
     if stage.pages[..stage.len].iter().filter(|p|changed(p)).count()!=LIFE_WRITE_ORDER.len()
@@ -793,11 +797,15 @@ pub(crate) fn commit_fixture_lifecycle<Bk:crate::block::WriteBackend>(disk:&mut 
 }
 #[inline(never)]
 pub(crate) fn commit_fixture_lifecycle_payload<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
+    commit_fixture_lifecycle_plan(disk,payload,&LIFE_USER_STEPS)
+}
+#[inline(never)]
+pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],steps:&[u8])->Result<(),Error>{
     if payload!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
-    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_payload(&mut stage,payload)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps)?;
     // Reject writes outside the specific lifecycle allowlist before any DMA.
     let guard=[0u8;512];
     for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190]{

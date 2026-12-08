@@ -50,6 +50,18 @@ jobs:
       - name: Install filesystem checker
         run: |
           command -v e2fsck || (sudo apt-get update && sudo apt-get install -y e2fsprogs)
+      - name: Verify mutation, persistence and SMART evidence models
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          if ! command -v clang || ! command -v ld.lld; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+          python3 tests/check_ext2_user_mutation.py | tee evidence/user-mutation-model.txt
+          python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
+          python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
+          python3 tests/check_test_modes.py | tee evidence/test-modes.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
           set -euo pipefail

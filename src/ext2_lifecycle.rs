@@ -132,12 +132,17 @@ impl Scratch{
         self.life_transaction_payload(b"ZeroOS lifecycle payload")
     }
     pub(super) fn life_transaction_payload(&mut self,data:&[u8])->Result<(),Error>{
-        if self.len!=0 || data!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
-        let r=self.life_sequence(data);if r.is_err(){self.len=0;}r
+        self.life_transaction_plan(data,&LIFE_USER_STEPS)
     }
-    fn life_sequence(&mut self,data:&[u8])->Result<(),Error>{
-        let original=self.life_check()?;let dir=self.life_create(2,"work",true,&[])?;if dir!=14{return Err(Error::Format);}
-        let file=self.life_create(dir,"draft.bin",false,data)?;if file!=15{return Err(Error::Format);}
+    pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
+        if self.len!=0 || data!=b"ZeroOS lifecycle payload" || steps!=LIFE_USER_STEPS {return Err(Error::Unsupported);}
+        let r=self.life_sequence(data,steps);if r.is_err(){self.len=0;}r
+    }
+    fn life_sequence(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
+        let mut commands=steps.iter().copied();
+        let mut take=|op|if commands.next()==Some(op){Ok(())}else{Err(Error::Format)};
+        let original=self.life_check()?;take(8)?;let dir=self.life_create(2,"work",true,&[])?;if dir!=14{return Err(Error::Format);}
+        take(9)?;let file=self.life_create(dir,"draft.bin",false,data)?;if file!=15{return Err(Error::Format);}
         self.life_payload("work/draft.bin",data)?;
         let full=self.life_check()?;if full.blocks.iter().any(|&b|b){return Err(Error::Format);}
         // Fail before mutation (no free block; directory nonempty; bad names; collision).
@@ -145,14 +150,14 @@ impl Scratch{
         if self.life_create(dir,"extra.bin",false,b"x")!=Err(Error::Full) || self.life_unlink(2,"work",true)!=Err(Error::Unsupported)
             || self.life_rename(dir,"draft.bin","..").is_ok() || self.life_rename(dir,"draft.bin","draft.bin").is_ok()
             || self.len!=len || self.life_check()?!=full{return Err(Error::Format);}
-        self.life_rename(dir,"draft.bin","renamed-long.bin")?;self.life_missing("work/draft.bin")?;self.life_payload("work/renamed-long.bin",data)?;
-        self.life_unlink(dir,"renamed-long.bin",false)?;self.life_missing("work/renamed-long.bin")?;
-        let again=self.life_create(dir,"saved.bin",false,data)?;if again!=file{return Err(Error::Format);}self.life_payload("work/saved.bin",data)?;
-        self.life_unlink(dir,"saved.bin",false)?;self.life_unlink(2,"work",true)?;self.life_missing("work/saved.bin")?;
+        take(10)?;self.life_rename(dir,"draft.bin","renamed-long.bin")?;self.life_missing("work/draft.bin")?;self.life_payload("work/renamed-long.bin",data)?;
+        take(11)?;self.life_unlink(dir,"renamed-long.bin",false)?;self.life_missing("work/renamed-long.bin")?;
+        take(9)?;let again=self.life_create(dir,"saved.bin",false,data)?;if again!=file{return Err(Error::Format);}self.life_payload("work/saved.bin",data)?;
+        take(11)?;self.life_unlink(dir,"saved.bin",false)?;take(12)?;self.life_unlink(2,"work",true)?;self.life_missing("work/saved.bin")?;
         if self.life_check()?!=original{return Err(Error::Format);}
         // Retain a new directory and renamed file for independent verification.
-        let dir=self.life_create(2,"work",true,&[])?;let file=self.life_create(dir,"draft.bin",false,data)?;
-        if dir!=14 || file!=15{return Err(Error::Format);}self.life_rename(dir,"draft.bin","saved.bin")?;
+        take(8)?;let dir=self.life_create(2,"work",true,&[])?;take(9)?;let file=self.life_create(dir,"draft.bin",false,data)?;
+        if dir!=14 || file!=15{return Err(Error::Format);}take(10)?;self.life_rename(dir,"draft.bin","saved.bin")?;
         self.life_missing("work/draft.bin")?;self.life_payload("work/saved.bin",data)?;Ok(())
     }
 }

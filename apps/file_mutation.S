@@ -1,6 +1,22 @@
 .intel_syntax noprefix
 .text
 .globl _start
+.macro stage op, name, arg, size, result, namelen
+    mov qword ptr [rbx],\op
+    mov qword ptr [rbx+8],\arg
+    mov qword ptr [rbx+16],0
+    .if \size
+    mov [rbx+16],r12
+    .endif
+    mov qword ptr [rbx+24],\size
+    mov qword ptr [rbx+32],\namelen
+    lea rdi,[rbx+40]
+    lea rsi,[rip+\name]
+    mov ecx,\namelen
+    rep movsb
+    mov r13,\result
+    call request
+.endm
 # Single-use, explicitly authorized fixture transaction. All valid syscall
 # arguments are copied into the private RW stack, not read from RX memory.
 _start:
@@ -44,10 +60,28 @@ _start:
     mov r13,-22
     call request
     xor byte ptr [r12],1
-    # 5. Real data passed through syscall, returns actual length only after flush/readback.
-    mov r13,24
+    # 5. Commit before the command plan is complete.
+    mov r13,-22
     call request
-    # 6. Capability consumed; no second disk write.
+    # 6. Out-of-order rename, then queue mkdir and abort; create must fail again.
+    stage 10, draft, 1, 0, -22, 14
+    stage 8, work, 0, 0, 0, 4
+    stage 13, empty, 0, 0, 0, 0
+    stage 9, draft, 0, 24, -22, 14
+    # 10-19. Separate user requests queue the namespace operations.
+    stage 8, work, 0, 0, 0, 4
+    stage 9, draft, 0, 24, 0, 14
+    stage 10, draft, 1, 0, 0, 14
+    stage 11, renamed, 0, 0, 0, 21
+    stage 9, saved, 0, 24, 0, 14
+    stage 11, saved, 0, 0, 0, 14
+    stage 12, work, 0, 0, 0, 4
+    stage 8, work, 0, 0, 0, 4
+    stage 9, draft, 0, 24, 0, 14
+    stage 10, draft, 2, 0, 0, 14
+    # 20. Commit uses the original exact fixture path and payload.
+    stage 7, path, 0, 24, 24, 20
+    # 21. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77
@@ -67,4 +101,15 @@ invoke:
     jne fail
     ret
 path: .ascii "/ext2/work/saved.bin"
+path_end:
+work: .ascii "work"
+work_end:
+draft: .ascii "work/draft.bin"
+draft_end:
+renamed: .ascii "work/renamed-long.bin"
+renamed_end:
+saved: .ascii "work/saved.bin"
+saved_end:
+empty:
+empty_end:
 payload: .ascii "ZeroOS lifecycle payload"
