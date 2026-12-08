@@ -96,3 +96,44 @@ assert set(map(int,re.findall(r"return preempt_failure\((\d+),",src)))==set(rang
 assert set(map(int,re.findall(r"detail\|=(\d+);",preempt)))=={1,2,4,8,16,32,64,128}
 assert "SMP_PREEMPT_LANE_ERROR LANE=" in src
 print("AP phase/IRQ and SMP preempt failure reporting contracts; no VM claim")
+
+# Weighted migration has a fresh hardware one-shot for each selected worker.
+# Preserve the separate periodic IRQ regression and its original invariants.
+irq=preempt.split('unsafe extern "efiapi" fn irq() {',1)[1].split("\n}\n",1)[0]
+interval=preempt.split("unsafe fn interval(",1)[1].split("/// Prime all pairs",1)[0]
+periodic=preempt.split("pub unsafe fn run(index: usize, id: u8)",1)[1].split("pub(crate) fn preempt_error",1)[0]
+assert "timer::start_smp_preempt(index, irq)" in periodic
+assert "timer::start_user_slice(irq)" in interval and "timer::start_ap_user_slice(index,irq)" in interval
+assert "start_smp_preempt" not in interval
+rearm='"mov dword ptr [r10 + 0x380], eax"'
+assert irq.count(rearm)==1
+assert irq.index('"fxrstor64 [rax + rcx]"') < irq.index('"mov rsp, [rax + rbx*8]"') < irq.index(rearm) < irq.index('"pop r15"')
+assert '"cmp qword ptr [r15 + {mode}], 0", "je 9f", "test rbx, rbx", "jz 9f"' in irq
+assert '"mov dword ptr [rax + 0x380], 0"' in irq
+assert "reload = sym timer::CAL_RELOAD" in irq
+assert '"lock or qword ptr [r15 + {failed}], 1"' in irq
+assert '"lock or qword ptr [rax + {failed}], 2"' in preempt
+assert "lane.failed.load(Ordering::Acquire)==0" in periodic and "lane.failed.load(Ordering::Acquire)==0" in interval
+assert "lane.count.load(Ordering::Acquire)==9" in periodic
+assert "let (irqs,slices)=if mode==1 {(3,[0,1,1])} else {(7,[0,4,2])};" in interval
+# Independent schedule model: initial dispatcher tick plus one IRQ per worker
+# slice, no rearm after final return, no rearm by unified code in mode zero.
+def schedule(mode):
+    current=0
+    switches=[]
+    rearms=0
+    for count in range(1, {0:9,1:3,2:7}[mode]+1):
+        if count=={0:9,1:3,2:7}[mode]:
+            current=0
+        elif mode==2:
+            current=2 if count in (3,6) else 1
+        else:
+            current=2 if current==1 else 1
+        switches.append(current)
+        if mode and current:
+            rearms+=1
+    return switches,rearms
+assert schedule(0)==([1,2,1,2,1,2,1,2,0],0)
+assert schedule(1)==([1,2,0],2)
+assert schedule(2)==([1,1,2,1,1,2,0],6)
+print("Unified one-shot quantum contract and three schedule models; periodic test retained; no VM claim")

@@ -17,7 +17,8 @@ const DIVIDE: u32 = 0x3e0;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 // Zero means x2APIC. Otherwise this is the validated xAPIC virtual base.
 pub(crate) static mut MMIO_BASE: u64 = 0;
-static mut CAL_RELOAD: u32 = 0;
+// Written once by BSP calibration, before AP startup; read by local IRQ code.
+pub(crate) static mut CAL_RELOAD: u32 = 0;
 static mut CAL_TSC_RATE: u64 = 0;
 
 // Interrupt gate: no Rust call, no SIMD, preserve every modified GPR.

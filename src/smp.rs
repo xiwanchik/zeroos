@@ -1023,10 +1023,11 @@ fn unified_failure(code:u64,index:usize,cpus:usize)->bool {
     serial::write("SMP_UNIFIED_ERROR CODE=");serial::number(code);
     line(" LANE=",index as u64);
     for lane in 0..cpus {
-        let detail=smp_preempt::unified_error(lane);
-        if detail!=0 {
+        let (detail,failed)=smp_preempt::unified_error(lane);
+        if detail!=0 || failed!=0 {
             serial::write("SMP_UNIFIED_LANE_ERROR LANE=");serial::number(lane as u64);
-            line(" DETAIL=",detail);
+            serial::write(" DETAIL=");serial::number(detail);
+            line(" FAILED=",failed);
         }
     }
     false

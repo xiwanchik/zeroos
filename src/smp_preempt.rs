@@ -58,7 +58,7 @@ unsafe extern "efiapi" fn irq() {
         "test rbx, rbx", "jz 5f",
         "mov rdx, [r15 + {work_a}]", "cmp rbx, 1", "je 4f", "mov rdx, [r15 + {work_b}]",
         "4:", "lea rax, [r15 + {last}]", "cmp rdx, [rax + rbx*8]", "ja 6f",
-        "mov qword ptr [r15 + {failed}], 1",
+        "lock or qword ptr [r15 + {failed}], 1",
         "6:", "mov [rax + rbx*8], rdx", "lea rax, [r15 + {slices}]", "inc qword ptr [rax + rbx*8]",
         "5:", "mov rdx, [r15 + {mode}]", "test rdx, rdx", "jz 10f",
         // Mode 1: suspend both fresh workers after one slice each. Mode 2:
@@ -76,9 +76,15 @@ unsafe extern "efiapi" fn irq() {
         "8:", "mov [r15 + {current}], rbx",
         "lea rax, [r15 + {fx}]", "mov rcx, rbx", "shl rcx, 9", "fxrstor64 [rax + rcx]",
         "lea rax, [r15 + {saved}]", "mov rsp, [rax + rbx*8]",
+        // Weighted migration is one-shot. Rearm only after selecting and
+        // restoring the next worker, never for the final dispatcher return.
+        // Mode zero remains the independent periodic IRQ regression.
+        "cmp qword ptr [r15 + {mode}], 0", "je 9f", "test rbx, rbx", "jz 9f",
+        "mov eax, dword ptr [rip + {reload}]", "mov r10, qword ptr [rip + {base}]",
+        "mov dword ptr [r10 + 0x380], eax",
         "9:", "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
-        base = sym timer::MMIO_BASE, map = sym BY_ID,
+        base = sym timer::MMIO_BASE, map = sym BY_ID, reload = sym timer::CAL_RELOAD,
         done = const offset_of!(Lane, done), count = const offset_of!(Lane, count), current = const offset_of!(Lane, current),
         saved = const offset_of!(Lane, saved), fx = const offset_of!(Lane, fx), work_a = const offset_of!(Lane, work_a), work_b = const offset_of!(Lane, work_b),
         mode = const offset_of!(Lane, mode), last = const offset_of!(Lane, last), failed = const offset_of!(Lane, failed), slices = const offset_of!(Lane, slices),
@@ -102,7 +108,7 @@ macro_rules! worker {
                 "stmxcsr [rsp + 4]", "cmp dword ptr [rsp + 4], {mxcsr}", "jne 3f",
                 "cmp qword ptr [rsp + 8], {tag}", "jne 3f",
                 "mov rax, [rsp + 16]", "lock inc qword ptr [rax + {work}]", "mov eax, {tag}", "jmp 2b",
-                "3:", "mov rax, [rsp + 16]", "mov qword ptr [rax + {failed}], 1", "4:", "pause", "jmp 4b",
+                "3:", "mov rax, [rsp + 16]", "lock or qword ptr [rax + {failed}], 2", "4:", "pause", "jmp 4b",
                 tag = const $tag, mxcsr = const $mxcsr, work = const offset_of!(Lane, $work), failed = const offset_of!(Lane, failed),
             );
         }
@@ -215,7 +221,11 @@ unsafe fn interval(lane: &Lane, index: usize, id: u8, mode: u64) -> bool {
     BY_ID[id as usize].store(lane as *const Lane as u64,Ordering::Release);
     let before: u64;
     asm!("mov {}, rsp", out(reg) before, options(nomem, nostack, preserves_flags));
-    if !timer::start_smp_preempt(index,irq) {
+    // Use the same calibrated quantum as the independent periodic test, but
+    // arm exactly once per selected worker. A periodic tick queued during
+    // the switch can otherwise preempt that worker before any progress.
+    let armed=if index==0 {timer::start_user_slice(irq)} else {timer::start_ap_user_slice(index,irq)};
+    if !armed {
         BY_ID[id as usize].store(0,Ordering::Release);
         lane.error.store(101,Ordering::Release); return false;
     }
@@ -282,8 +292,10 @@ pub unsafe fn run_unified(index: usize,id: u8) -> bool {
     if !interval(lane,index,id,2){return false;}
     lane.verified.store(2,Ordering::Release); true
 }
-pub(crate) fn unified_error(index:usize)->u64 {
-    UNIFIED.get(index).map_or(0,|lane|lane.error.load(Ordering::Acquire))
+pub(crate) fn unified_error(index:usize)->(u64,u64) {
+    UNIFIED.get(index).map_or((0,0),|lane|(
+        lane.error.load(Ordering::Acquire),lane.failed.load(Ordering::Acquire)
+    ))
 }
 pub fn verify_unified(index: usize,id:u8)->bool {
     UNIFIED.get(index).is_some_and(|lane|lane.verified.load(Ordering::Acquire)==2
