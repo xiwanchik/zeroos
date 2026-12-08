@@ -1,15 +1,15 @@
 # ZeroOS — следующая задача
 
-<!-- zeroos-next-task:v1 sha=50e59d4b8fa77d25a4f13590de72a6079f0f4d0c run=48153019029 attempt=1 verdict=FAIL sig=ac041bd6df5ac696 -->
+<!-- zeroos-next-task:v1 sha=ee8ac65bb9a0f5766a95af629b544e0ad9d1e8d1 run=48155454145 attempt=1 verdict=FAIL sig=1eff5222c81932fd -->
 
 **Статус:** FAIL
 
 **Обязательное действие:** Исправить первую доказанную причину отказа, не расширять функциональность.
 
-Источник: [CI #48153019029](https://github.com/xiwanchik/zeroos/actions/runs/48153019029), SHA `50e59d4b8fa77d25a4f13590de72a6079f0f4d0c`, попытка 1.
+Источник: [CI #48155454145](https://github.com/xiwanchik/zeroos/actions/runs/48155454145), SHA `ee8ac65bb9a0f5766a95af629b544e0ad9d1e8d1`, попытка 1.
 
 - Rust / UEFI build: success
-- Independent ext2 checks: success
+- Independent ext2 checks: failure
 - Strict Windows FULL (opt-in): failure
 
 Генератор: Событийный планировщик (правила и фактические результаты).
@@ -21,6 +21,7 @@
 ### Основание и действия
 
 - Неуспешный шаг: Strict Windows FULL (opt-in) / Run existing FULL qualification without changing environment pins.
+- Неуспешный шаг: Independent ext2 checks / Verify mutation, persistence and SMART evidence models.
 - Открыть журнал первого отказавшего шага и установить первопричину до правок.
 - Исправить только затронутую подсистему и добавить тест, воспроизводящий отказ.
 - Повторить целевой тест, затем обязательную матрицу для точного SHA.
