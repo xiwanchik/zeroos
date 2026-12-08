@@ -17,7 +17,6 @@ on:
 permissions:
   actions: read
   contents: write
-  models: read
 
 concurrency:
   group: zeroos-next-task
@@ -30,7 +29,8 @@ jobs:
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
-      MODEL_ID: openai/gpt-4.1-mini
+      OPENAI_API_KEY: ${{ secrets.ZEROOS_OPENAI_API_KEY }}
+      MODEL_ID: ${{ vars.ZEROOS_AI_MODEL || 'gpt-4.1-mini' }}
       MANUAL_RUN: ${{ inputs.run_id || '' }}
     steps:
       - name: Review completed CI and publish one next task
@@ -154,31 +154,59 @@ jobs:
                     "Маршрут P3 → P4 → P6-alpha → P5 → остальные ворота P6 → P7–P12. "
                     "Сохраняй регрессии, поддержку ноутбуков; оптимизируй тесты только с измерением и без потери покрытия. "
                     "Выведи только Markdown задачи, без HTML и ссылок из недоверенных данных.")
-          source = "GitHub Models"
-          try:
-              payload = {"model":os.environ["MODEL_ID"],"messages":[{"role":"system","content":system},
-                          {"role":"user","content":context}],"max_tokens":1500}
-              req = urllib.request.Request("https://models.github.ai/inference/chat/completions",
-                    data=json.dumps(payload).encode(),
-                    headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","User-Agent":"ZeroOS-Next-Task"})
-              with urllib.request.urlopen(req,timeout=60) as res:
-                  answer = json.load(res)["choices"][0]["message"]["content"].strip()
-              if not answer or len(answer)>14000 or "<!--" in answer:
-                  raise ValueError("Invalid generated task")
-              # Never execute model output; strip HTML, and keep the verified gate above it.
-              answer = re.sub(r"<[^>]*>","",answer)
-          except (urllib.error.URLError, KeyError, ValueError, TypeError, IndexError, TimeoutError) as e:
-              source = "Deterministic fallback (AI unavailable: " + type(e).__name__ + ")"
-              answer = ("### Задача\n\n" + gate + "\n\n"
-                        "- Открыть журнал CI и проверить первый неуспешный шаг, если он есть.\n"
-                        "- Сопоставить результаты с AGENTS.md, STATUS.md и воротами текущей фазы.\n"
-                        "- Сохранить регрессии, проверить SHA и не продвигать main без квалификации.\n"
-                        "- При отсутствии полных доказательств остановиться на их получении.")
+          def rule_task():
+              lines = ["### Задача", "", gate, "", "### Основание и действия", ""]
+              if verdict == "FAIL":
+                  for step in badsteps:
+                      lines.append("- Неуспешный шаг: " + step["job"] + " / " + step["step"] + ".")
+                  lines += ["- Открыть журнал первого отказавшего шага и установить первопричину до правок.",
+                            "- Исправить только затронутую подсистему и добавить тест, воспроизводящий отказ.",
+                            "- Повторить целевой тест, затем обязательную матрицу для точного SHA."]
+              elif verdict == "BLOCKED_CI":
+                  lines += ["- Восстановить недостающие сборку Rust/UEFI и независимые проверки ext2.",
+                            "- Проверить конфигурацию runner и причины пропусков, не отключать проверки."]
+              elif verdict == "BLOCKED_RUNTIME":
+                  lines += ["- Взять точный SHA develop; выполнить Windows FULL 6/6 с исходными QEMU/UEFI.",
+                            "- Проверить применимые persistence, контрольные суммы образов и независимый e2fsck после записи.",
+                            "- Не добавлять функциональность до получения полного результата."]
+              else:
+                  lines += ["- Скачать артефакты FULL, подтвердить SHA, шесть профилей, фактические маркеры, persistence и необходимые e2fsck.",
+                            "- При отказе исправить первопричину. При подтверждённом PASS выбрать первый незакрытый критерий текущей фазы из MASTER_ROADMAP.",
+                            "- Не объявлять следующий этап готовым по одному статусу job."]
+              if diagnostics:
+                  lines += ["", "### Диагностические строки (не подтверждённая первопричина)", ""]
+                  lines += ["    " + x.replace("<","&lt;").replace(">","&gt;") for x in diagnostics[:8]]
+              lines += ["", "### Критерии приёмки", "",
+                        "- Доказательства относятся к текущему SHA; исходные регрессии и границы записи сохранены.",
+                        "- Нет ошибок сборки, скрытых пропусков или неподтверждённых PASS.",
+                        "- Изменение скорости измерено на сопоставимом тесте, если оптимизация применялась.",
+                        "- Не изменять main/develop автоматически; только виртуальные носители.",
+                        "", "Маршрут: P3 → P4 → P6-alpha → P5 → оставшиеся ворота P6 → P7–P12."]
+              return "\n".join(lines)
+
+          source = "Событийный планировщик (правила и фактические результаты)"
+          answer = rule_task()
+          key = os.environ.get("OPENAI_API_KEY", "").strip()
+          if key:
+              try:
+                  payload = {"model":os.environ["MODEL_ID"],"messages":[{"role":"system","content":system},
+                              {"role":"user","content":context}],"max_completion_tokens":1500}
+                  req = urllib.request.Request("https://api.openai.com/v1/chat/completions",
+                        data=json.dumps(payload).encode(),
+                        headers={"Authorization":"Bearer "+key,"Accept":"application/json","Content-Type":"application/json","User-Agent":"ZeroOS-Next-Task"})
+                  with urllib.request.urlopen(req,timeout=60) as res:
+                      candidate = json.load(res)["choices"][0]["message"]["content"].strip()
+                  if not candidate or len(candidate)>14000 or "<!--" in candidate:
+                      raise ValueError("Invalid generated task")
+                  answer = re.sub(r"<[^>]*>","",candidate)
+                  source = "OpenAI API (" + os.environ["MODEL_ID"] + ")"
+              except (urllib.error.URLError, KeyError, ValueError, TypeError, IndexError, TimeoutError) as e:
+                  print("Optional AI unavailable; rule-based task retained:", type(e).__name__)
           print("Generator:", source)
           if preview and duplicate:
-              print("Bootstrap preview: existing task preserved")
-              if source != "GitHub Models":
-                  raise SystemExit("AI preview unavailable; scheduled fallback remains")
+              print("Bootstrap preview: existing task preserved; verdict:", verdict)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+                  summary.write("### Generator verified\n\n" + source + "\n\n" + verdict + "\n\nExisting task preserved.\n")
               raise SystemExit(0)
           if head() != sha or getfile(FILE, BRANCH)[1] != blob_sha:
               print("Source or task changed; refusing stale write"); raise SystemExit(0)
@@ -186,7 +214,7 @@ jobs:
           rows = "\n".join(f"- {k}: {v}" for k,v in outcomes.items())
           text = (f"# ZeroOS — следующая задача\n\n<!-- zeroos-next-task:v1 sha={sha} run={run_id} attempt={attempt} verdict={verdict} sig={sig} -->\n\n"
                   f"**Статус:** {verdict}\n\n**Обязательное действие:** {gate}\n\n"
-                  f"Источник: [CI #{run_id}]({url}), SHA \`{sha}\`, попытка {attempt}.\n\n{rows}\n\n"
+                  f"Источник: [CI #{run_id}]({url}), SHA `{sha}`, попытка {attempt}.\n\n{rows}\n\n"
                   f"Генератор: {source}.\n\n{answer}\n")
           api("/contents/"+FILE,{"message":f"automation: next task after CI {run_id}/{attempt}",
               "content":base64.b64encode(text.encode()).decode(),"sha":blob_sha,"branch":BRANCH})
