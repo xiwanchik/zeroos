@@ -13,6 +13,8 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/next-task.yml']
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
   actions: read
@@ -146,7 +148,7 @@ jobs:
                   logs = subprocess.run(["gh","api",f"repos/{REPO}/actions/jobs/{int(j['id'])}/logs"],
                       capture_output=True, timeout=25, check=True).stdout.decode("utf-8","replace")
                   for line in logs.splitlines():
-                      if not re.search(r"error(?:\[[A-Z0-9]+\])?:|##\[error\]|panicked at|Traceback|AssertionError|FAILED|FAIL:",line,re.I):
+                      if not re.search(r"error(?:\[[A-Z0-9]+\])?:|##\[error\]|panicked at|Traceback|AssertionError|FAILED|FAIL:|\\bFAIL\\s*\\(|Failure:|marker timeout|You cannot call a method|InvokeMethodOnNull",line,re.I):
                           continue
                       if re.search(r"token|secret|password|credential|authorization|https?://|bearer|private.key",line,re.I):
                           continue
