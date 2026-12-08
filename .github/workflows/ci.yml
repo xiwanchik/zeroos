@@ -102,6 +102,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force logs | Out-Null
           git rev-parse HEAD | Set-Content logs/CI_SOURCE_COMMIT.txt
+          @("logical_processors=$([Environment]::ProcessorCount)", "runner_image_os=$env:ImageOS", "runner_image_version=$env:ImageVersion", "runner_arch=$env:RUNNER_ARCH", "role=candidate") | Set-Content logs/CI_HOST_ENV.txt
           & .\start.ps1 -TestMode FULL
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "FULL exit code $LASTEXITCODE" }
           $rows = @(Get-Content logs/results.txt)
@@ -114,5 +115,41 @@ jobs:
         with:
           name: zeroos-full-${{ github.sha }}
           path: logs/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # One-shot A/B control on the same runner, after preserving candidate
+      # evidence. Trigger only by explicit commit-message marker; never
+      # substitutes baseline evidence for candidate qualification.
+      - name: Checkout previously qualified reference for one-shot control
+        id: baseline_checkout
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') }}
+        uses: actions/checkout@v4
+        with:
+          ref: b6dc7f8ef8acc6fc37d78c5c6c3ec488ef953967
+          path: _baseline_control
+          persist-credentials: false
+      - name: Run reference FULL independently on the same runner
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
+        working-directory: _baseline_control
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne 'b6dc7f8ef8acc6fc37d78c5c6c3ec488ef953967') { throw "Reference checkout SHA mismatch: $actual" }
+          $actual | Set-Content logs/CI_SOURCE_COMMIT.txt
+          @("logical_processors=$([Environment]::ProcessorCount)", "runner_image_os=$env:ImageOS", "runner_image_version=$env:ImageVersion", "runner_arch=$env:RUNNER_ARCH", "role=reference-control") | Set-Content logs/CI_HOST_ENV.txt
+          & .\start.ps1 -TestMode FULL
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Reference FULL exit code $LASTEXITCODE" }
+          $rows = @(Get-Content logs/results.txt)
+          if ($rows.Count -ne 6 -or @($rows | Where-Object { $_ -notmatch ' PASS ' }).Count -ne 0) { throw 'Reference FULL matrix not 6/6 PASS' }
+          if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Reference persistence not PASS' }
+      - name: Preserve reference-only evidence
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroos-reference-b6dc7f8ef8acc6fc37d78c5c6c3ec488ef953967-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: _baseline_control/logs/
           if-no-files-found: warn
           retention-days: 30
