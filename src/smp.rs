@@ -569,21 +569,43 @@ impl RuntimeProbe {
         self.arm(ProbePhase::Prepare);
         true
     }
+    // Emit only on the existing failure path. Lane and job are one-based;
+    // zero means not applicable. Sequence is the last armed probe sequence.
+    fn failure(&self, code: u64, lane: usize, job: usize) -> bool {
+        let phase = match self.phase {
+            ProbePhase::Idle => 0, ProbePhase::Prepare => 1,
+            ProbePhase::Arrive => 2, ProbePhase::Drain => 3, ProbePhase::Failed => 4,
+        };
+        serial::line("");
+        serial::write("SMP_RUNTIME_PROBE_ERROR ROUND="); serial::number(self.round);
+        serial::write(" PHASE="); serial::number(phase);
+        serial::write(" SEQ="); serial::number(self.seq);
+        serial::write(" CODE="); serial::number(code);
+        serial::write(" LANE="); serial::number(lane as u64);
+        line(" JOB=", job as u64);
+        false
+    }
     fn publish(&mut self, frames: &mut crate::allocator::Frames, i: usize, j: usize) -> bool {
         let free=frames.remaining();
         let seed=self.seed(i,j);
-        if self.spaces[i][j].is_some() || self.published[i]!=j { return false; }
-        let Some(space)=(unsafe { crate::ap_ring3::prepare(frames,i,j,seed) }) else { return false; };
+        if self.spaces[i][j].is_some() || self.published[i]!=j { return self.failure(10,i+1,j+1); }
+        let Some(space)=(unsafe { crate::ap_ring3::prepare(frames,i,j,seed) }) else { return self.failure(11,i+1,j+1); };
         let pages=space.pages.len() as u64;
         self.spaces[i][j]=Some(space);
         self.published[i]+=1;
         // Other BSP work may allocate between polls, not during this operation.
-        free.checked_sub(pages)==Some(frames.remaining())
+        if free.checked_sub(pages)!=Some(frames.remaining()) { return self.failure(12,i+1,j+1); }
+        true
     }
     pub(crate) fn poll(&mut self, frames: &mut crate::allocator::Frames) -> bool {
         if self.phase==ProbePhase::Idle { return true; }
         if self.phase==ProbePhase::Failed { return false; }
-        if !self.owner_ok() || (unsafe { timer::tsc() }).wrapping_sub(self.since)>=self.rate.saturating_mul(2) {
+        if !self.owner_ok() {
+            self.failure(1,0,0);
+            self.phase=ProbePhase::Failed; return false;
+        }
+        if (unsafe { timer::tsc() }).wrapping_sub(self.since)>=self.rate.saturating_mul(2) {
+            self.failure(2,0,0);
             self.phase=ProbePhase::Failed; return false;
         }
         if !self.step(frames) { self.phase=ProbePhase::Failed; return false; }
@@ -597,11 +619,11 @@ impl RuntimeProbe {
             ProbePhase::Prepare => {
                 let previous=RUNTIME_SEQ.load(Ordering::Relaxed);
                 let expected_previous=runtime_completed_command(previous);
-                for slot in &SLOTS[..cpus-1] {
-                    if slot.completed.load(Ordering::Acquire)!=expected_previous { return false; }
+                for (i,slot) in SLOTS[..cpus-1].iter().enumerate() {
+                    if slot.completed.load(Ordering::Acquire)!=expected_previous { return self.failure(20,i+1,0); }
                     if slot.idle_entries.load(Ordering::Acquire)<=slot.idle_returns.load(Ordering::Acquire) { return true; }
                 }
-                let Some(seq)=previous.checked_add(1).filter(|&n|n!=STOP) else { return false; };
+                let Some(seq)=previous.checked_add(1).filter(|&n|n!=STOP) else { return self.failure(21,0,0); };
                 self.seq=seq;
                 self.polls=0;
                 self.live_enqueues=0;
@@ -610,9 +632,9 @@ impl RuntimeProbe {
                 for i in 0..cpus-1 {
                     for j in 0..initial { if !self.publish(frames,i,j) { return false; } }
                     let after_prepare=frames.remaining();
-                    if crate::ap_ring3::drained(i).is_some()
-                        || unsafe { crate::ap_ring3::prepare(frames,i,DEPTH,0) }.is_some()
-                        || frames.remaining()!=after_prepare { return false; }
+                    if crate::ap_ring3::drained(i).is_some() { return self.failure(22,i+1,0); }
+                    if unsafe { crate::ap_ring3::prepare(frames,i,DEPTH,0) }.is_some() { return self.failure(23,i+1,DEPTH+1); }
+                    if frames.remaining()!=after_prepare { return self.failure(24,i+1,0); }
                 }
                 let base=unsafe { timer::MMIO_BASE };
                 for (i,slot) in SLOTS[..cpus-1].iter().enumerate() {
@@ -620,7 +642,7 @@ impl RuntimeProbe {
                     let (start,count)=job(self.round*cpus as u64+i as u64+1);
                     slot.input.store(start,Ordering::Relaxed);
                     slot.count.store(count,Ordering::Relaxed);
-                    if !unsafe { post(slot,rate,base,seq) } { return false; }
+                    if !unsafe { post(slot,rate,base,seq) } { return self.failure(25,i+1,0); }
                 }
                 self.arm(ProbePhase::Arrive);
             }
@@ -628,9 +650,9 @@ impl RuntimeProbe {
                 if RUNTIME_ARRIVED.load(Ordering::Acquire)!=(cpus-1) as u64 { return true; }
                 RUNTIME_RELEASE.store(self.seq,Ordering::Release);
                 let (start,count)=job(self.round*cpus as u64);
-                if !unsafe { crate::runtime_context::run(0,BSP_ID.load(Ordering::Relaxed) as u8,self.seq) } { return false; }
+                if !unsafe { crate::runtime_context::run(0,BSP_ID.load(Ordering::Relaxed) as u8,self.seq) } { return self.failure(30,0,0); }
                 self.checksum=calculate(start,count);
-                if self.checksum!=expected(start,count) { return false; }
+                if self.checksum!=expected(start,count) { return self.failure(31,0,0); }
                 // Return to the ordinary event loop before polling completions.
                 self.arm(ProbePhase::Drain);
             }
@@ -647,13 +669,14 @@ impl RuntimeProbe {
                 }
                 let seq=self.seq;
                 if !SLOTS[..cpus-1].iter().all(|slot| slot.completed.load(Ordering::Acquire)==seq) { return true; }
-                if self.live_enqueues!=(cpus-1)*(DEPTH-initial) || self.polls==0 { return false; }
+                if self.live_enqueues!=(cpus-1)*(DEPTH-initial) { return self.failure(40,0,0); }
+                if self.polls==0 { return self.failure(41,0,0); }
                 let mut checksum=self.checksum;
                 for (i,slot) in SLOTS[..cpus-1].iter().enumerate() {
-                    if slot.idle_returns.load(Ordering::Acquire)<=self.before[i] { return false; }
+                    if slot.idle_returns.load(Ordering::Acquire)<=self.before[i] { return self.failure(42,i+1,0); }
                     let (start,count)=job(self.round*cpus as u64+i as u64+1);
                     let result=slot.result.load(Ordering::Relaxed);
-                    if result!=expected(start,count) { return false; }
+                    if result!=expected(start,count) { return self.failure(43,i+1,0); }
                     checksum=checksum.wrapping_add(result);
                 }
                 // All APs acknowledged their kernel root before any reclaim.
@@ -661,25 +684,26 @@ impl RuntimeProbe {
                 let mut exits=0usize;
                 let mut preemptions=0usize;
                 for i in 0..cpus-1 {
-                    let Some(drained)=crate::ap_ring3::drained(i) else { return false; };
-                    let Some(slices)=crate::ap_ring3::preemptions(i) else { return false; };
+                    let Some(drained)=crate::ap_ring3::drained(i) else { return self.failure(44,i+1,0); };
+                    let Some(slices)=crate::ap_ring3::preemptions(i) else { return self.failure(45,i+1,0); };
                     preemptions+=slices;
-                    let Some(trace)=crate::ap_ring3::dispatch_trace(i) else { return false; };
+                    let Some(trace)=crate::ap_ring3::dispatch_trace(i) else { return self.failure(46,i+1,0); };
                     serial::write("SMP RUNTIME AP RR LANE: "); serial::number((i+1) as u64);
                     line(" TRACE: ",trace as u64);
                     for j in 0..DEPTH {
                         let seed=self.seed(i,j);
-                        let Some(space)=self.spaces[i][j].take() else { return false; };
+                        let Some(space)=self.spaces[i][j].take() else { return self.failure(47,i+1,j+1); };
                         let free=frames.remaining();
                         let pages=space.pages.len() as u64;
-                        if !unsafe { crate::ap_ring3::reclaim(frames,i,j,space,seed) }
-                            || free.checked_add(pages)!=Some(frames.remaining()) { return false; }
+                        if !unsafe { crate::ap_ring3::reclaim(frames,i,j,space,seed) } { return self.failure(48,i+1,j+1); }
+                        if free.checked_add(pages)!=Some(frames.remaining()) { return self.failure(49,i+1,j+1); }
                     }
                     exits+=drained;
                     serial::write("SMP RUNTIME AP QUEUE LANE: "); serial::number((i+1) as u64);
                     line(" JOBS: ",drained as u64);
                 }
-                if exits!=(cpus-1)*DEPTH || preemptions!=4*(cpus-1) { return false; }
+                if exits!=(cpus-1)*DEPTH { return self.failure(50,0,0); }
+                if preemptions!=4*(cpus-1) { return self.failure(51,0,0); }
                 RUNTIME_SEQ.store(seq,Ordering::Release);
                 line("SMP RUNTIME AP RING3 EXITS: ",exits as u64);
                 line("SMP RUNTIME AP LIVE ENQUEUES: ",self.live_enqueues as u64);
@@ -688,9 +712,9 @@ impl RuntimeProbe {
                 line("SMP RUNTIME ROUND CPUS: ",cpus as u64);
                 line("SMP RUNTIME CHECKSUM: ",checksum);
                 let mode=crate::runtime_context::xstate_mode(0);
-                if mode!=1 && mode!=2 { return false; }
+                if mode!=1 && mode!=2 { return self.failure(52,0,0); }
                 for index in 0..cpus {
-                    if crate::runtime_context::xstate_mode(index)!=mode { return false; }
+                    if crate::runtime_context::xstate_mode(index)!=mode { return self.failure(53,index,0); }
                     serial::write("ZEROOS_P2_XSTATE CPU="); serial::number(index as u64);
                     line(" MODE=",mode as u64);
                     if mode==2 {
@@ -715,7 +739,7 @@ impl RuntimeProbe {
                     self.phase=ProbePhase::Idle;
                 }
             }
-            _ => return false,
+            _ => return self.failure(99,0,0),
         }
         true
     }

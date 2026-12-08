@@ -996,7 +996,15 @@ foreach ($case in $cases) {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
             $proc.WaitForExit()
             if (Test-Path -LiteralPath "logs/$name.xstate.log") {
-                Write-Host ("$name XSAVE BSP TRACE: " + ([string](Get-Content -LiteralPath "logs/$name.xstate.log" -Raw)).Trim())
+                try {
+                    $trace = Get-Content -LiteralPath "logs/$name.xstate.log" -Raw -ErrorAction Stop
+                    if ([string]::IsNullOrEmpty($trace)) { $trace = '<empty>' }
+                    Write-Host ("$name XSAVE BSP TRACE: " + $trace.Trim())
+                } catch {
+                    if ($pass) { $reason = 'XSAVE trace read failed: ' + $_.Exception.Message }
+                    $pass = $false
+                    Write-Host ("$name XSAVE trace read failed: " + $_.Exception.Message)
+                }
             }
             $proc.Dispose()
         }

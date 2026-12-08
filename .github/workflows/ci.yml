@@ -62,6 +62,7 @@ jobs:
           python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
           python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
           python3 tests/check_test_modes.py | tee evidence/test-modes.txt
+          python3 tests/check_smp_runtime_failure.py | tee evidence/smp-runtime-failure.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
           set -euo pipefail
@@ -88,7 +89,7 @@ jobs:
           retention-days: 30
   windows-full:
     name: Strict Windows FULL (opt-in)
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_full
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
