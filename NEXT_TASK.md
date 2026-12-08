@@ -1,12 +1,12 @@
 # ZeroOS — следующая задача
 
-<!-- zeroos-next-task:v1 sha=54433bd96b3098950561a72a887f6718a1e9365e run=48142020287 attempt=1 verdict=FAIL sig=ac041bd6df5ac696 -->
+<!-- zeroos-next-task:v1 sha=50e59d4b8fa77d25a4f13590de72a6079f0f4d0c run=48153019029 attempt=1 verdict=FAIL sig=ac041bd6df5ac696 -->
 
 **Статус:** FAIL
 
 **Обязательное действие:** Исправить первую доказанную причину отказа, не расширять функциональность.
 
-Источник: [CI #48142020287](https://github.com/xiwanchik/zeroos/actions/runs/48142020287), SHA `54433bd96b3098950561a72a887f6718a1e9365e`, попытка 1.
+Источник: [CI #48153019029](https://github.com/xiwanchik/zeroos/actions/runs/48153019029), SHA `50e59d4b8fa77d25a4f13590de72a6079f0f4d0c`, попытка 1.
 
 - Rust / UEFI build: success
 - Independent ext2 checks: success
