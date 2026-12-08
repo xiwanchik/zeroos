@@ -90,7 +90,9 @@ jobs:
   windows-full:
     name: Strict Windows FULL (opt-in)
     if: (github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)
-    runs-on: windows-latest
+    # Explicit, one-shot standard runner image comparison. No larger runner
+    # or change to the pinned QEMU/UEFI qualification environment.
+    runs-on: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[windows-2022-control]') && 'windows-2022' || 'windows-latest' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
