@@ -22,16 +22,19 @@ function Assert-ZeroPersistenceLog([string]$Data,[string]$Phase,$Spec) {
 function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
     $prefix='ZEROOS_P3_USER_MUTATION_'
     $all=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+    $copy=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_COPY_OK BYTES=24 REJECTS=7 INDEPENDENT=1\r?$'))
     if ($Phase -eq 'read') {
-        if ($all.Count -ne 0) { throw 'Persistence read unexpectedly ran CPL3 mutation' }
+        if ($all.Count -ne 0 -or $copy.Count -ne 0 -or $Data -match '(?m)^ZEROOS_P3_EXT2_COPY_OK') { throw 'Persistence read unexpectedly ran CPL3 mutation' }
         return
     }
-    if ($all.Count -ne 24) { throw 'CPL3 mutation marker count' }
+    if ($all.Count -ne 32) { throw 'CPL3 mutation marker count' }
     $begin=[regex]::Match($all[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
     if (-not $begin.Success) { throw 'CPL3 mutation begin malformed' }
     $pidText=$begin.Groups[1].Value; $freeText=$begin.Groups[2].Value
-    $want=@('18446744073709551602','18446744073709551594','18446744073709551602','18446744073709551594','18446744073709551594','18446744073709551594','0','0','18446744073709551594','0','0','0','0','0','0','0','0','0','0','24','18446744073709551615')
+    $want=@('18446744073709551602','18446744073709551594','18446744073709551602','18446744073709551594','18446744073709551594','18446744073709551594','0','0','18446744073709551594','0','0','0','0','0','0','0','18446744073709551594','0','18446744073709551594','18446744073709551594','18446744073709551594','0','0','0','0','0','0','24','18446744073709551615')
     $base=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048\r?$')
+    $flush=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11\r?$')
+    if (-not $base.Success -or -not $flush.Success -or $copy.Count -ne 1 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_COPY_OK').Count -ne 1 -or $copy[0].Index -le $base.Index -or $copy[0].Index -ge $flush.Index) {throw 'CPL3 copy evidence'}
     $stop=[regex]::Match($Data,'(?m)^ZEROOS_P3_QUIESCE_STOP_OK\r?$')
     $ready=[regex]::Match($Data,'(?m)^ZEROOS_KERNEL_READY\r?$')
     $done=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
@@ -39,9 +42,9 @@ function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
     # task lifetime is relevant. Retain absolute indices for ordering checks.
     $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$')) | Where-Object { $_.Index -gt $all[0].Index })
     $exits=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: ([0-9]+)\r?$')) | Where-Object { $_.Index -gt $all[0].Index })
-    if (-not ($base.Success -and $stop.Success -and $ready.Success -and $done.Success) -or $blocks.Count -ne 21 -or $exits.Count -ne 1 -or $exits[0].Groups[1].Value -cne '77' -or $all[0].Index -le $ready.Index) { throw 'CPL3 mutation task evidence' }
+    if (-not ($base.Success -and $stop.Success -and $ready.Success -and $done.Success) -or $blocks.Count -ne 29 -or $exits.Count -ne 1 -or $exits[0].Groups[1].Value -cne '77' -or $all[0].Index -le $ready.Index) { throw 'CPL3 mutation task evidence' }
     [UInt64]$lastToken=0
-    for ($i=0;$i -lt 21;$i++) {
+    for ($i=0;$i -lt 29;$i++) {
         $row=$all[$i+1]
         $match=[regex]::Match($row.Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$want[$i]+'$'))
         if (-not $match.Success) { throw "CPL3 mutation return $i malformed" }
@@ -49,10 +52,10 @@ function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
         if (-not [UInt64]::TryParse($match.Groups[1].Value,[ref]$token) -or $token -le $lastToken) { throw 'CPL3 mutation token order' }
         $lastToken=$token
         if ($blocks[$i].Index -le $all[$i].Index -or $blocks[$i].Index -ge $row.Index) { throw 'CPL3 mutation block order' }
-        if ($i -lt 19 -and $row.Index -ge $base.Index) { throw 'CPL3 rejected request reached disk write' }
-        if ($i -eq 19 -and ($blocks[$i].Index -ge $base.Index -or $row.Index -le $stop.Index)) { throw 'CPL3 success before durable readback' }
+        if ($i -lt 27 -and $row.Index -ge $base.Index) { throw 'CPL3 rejected request reached disk write' }
+        if ($i -eq 27 -and ($blocks[$i].Index -ge $base.Index -or $row.Index -le $stop.Index)) { throw 'CPL3 success before durable readback' }
     }
-    if ($all[22].Value -cne "${prefix}REAP PID=$pidText HANDLES=0" -or $all[23].Value -cne "${prefix}CLEAN PID=$pidText FREE=$freeText" -or $exits[0].Index -le $all[21].Index -or $exits[0].Index -ge $all[22].Index -or $all[23].Index -ge $done.Index) { throw 'CPL3 mutation cleanup/exit mismatch' }
+    if ($all[30].Value -cne "${prefix}REAP PID=$pidText HANDLES=0" -or $all[31].Value -cne "${prefix}CLEAN PID=$pidText FREE=$freeText" -or $exits[0].Index -le $all[29].Index -or $exits[0].Index -ge $all[30].Index -or $all[31].Index -ge $done.Index) { throw 'CPL3 mutation cleanup/exit mismatch' }
 }
 function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json

@@ -6,13 +6,14 @@ from check_ext2_lifecycle import BASE, SPEC
 import json
 ROOT=Path(__file__).resolve().parents[1]
 PREFIX='ZEROOS_P3_USER_MUTATION_'
-RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22]+[0]*10+[24,-1]
+COPY='ZEROOS_P3_EXT2_COPY_OK BYTES=24 REJECTS=7 INDEPENDENT=1'
+RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22,0,0,0,0,0,0,0,-22,0,-22,-22,-22,0,0,0,0,0,0,24,-1]
 
 def valid(text,phase,results=RESULTS):
     commit=len(results)-2
     if not disk_valid(text,phase):return False
     rows=list(re.finditer(r'(?m)^'+PREFIX+r'[^\r\n]*',text))
-    if phase=='read':return not rows
+    if phase=='read':return not rows and not re.search(r'(?m)^ZEROOS_P3_EXT2_COPY_OK',text)
     if len(rows)!=len(results)+3:return False
     begin=re.fullmatch(PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)',rows[0][0])
     if not begin:return False
@@ -22,6 +23,9 @@ def valid(text,phase,results=RESULTS):
         return matches[0] if len(matches)==1 else None
     ready=one('ZEROOS_KERNEL_READY');base=one(WRITE[0]);stop=one(END[-1]);done=one('ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
     if not (ready and base and stop and done):return False
+    if results==RESULTS:
+        copy=one(COPY);flush=one(WRITE[1])
+        if not (copy and flush and base.start()<copy.start()<flush.start()) or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_COPY_OK',text))!=1:return False
     # PID reuse during boot is legal; retain absolute indices in this lifetime.
     blocks=[m for m in re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text) if m.start()>rows[0].start()]
     exits=[m for m in re.finditer(r'(?m)^TASK ELF EXIT: '+pid+r' STATUS: ([0-9]+)\r?$',text) if m.start()>rows[0].start()]
@@ -61,14 +65,20 @@ def static():
     assert 'commit_fixture_lifecycle_plan(disk,payload,steps)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps)' in ext
     assert 'stage.life_transaction_plan(payload,steps)' in ext and 'self.life_sequence(data,steps)' in life
     assert 'self.life_create(dir,"draft.bin",false,data)' in life
-    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 24' in ps and '$blocks.Count -ne 21' in ps
+    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 32' in ps and '$blocks.Count -ne 29' in ps
+    assert 'op==14' in h and '(14,b"copy-source.bin",3)' in h and 'steps:[u8;14]' in user
+    assert 'LIFE_COPY_STEPS:[u8;14]=[8,9,10,11,9,11,12,9,14,11,11,8,9,10]' in ext
+    copy=life.split('fn life_copy(',1)[1].split('fn life_rename(',1)[0]
+    assert copy.index('fs.stat_file(source)?')<copy.index('fs.read_range(source,0,&mut bytes[..count])?')<copy.index('self.life_create(parent,destination,false,&bytes[..count])')
+    assert 'if source!=14 || target!=15' in life and 'self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?' in life
+    assert 'if steps==LIFE_COPY_STEPS {serial::line("'+COPY+'");}' in ext and COPY in ps
     print('PASS: capability, private stack copying, one-shot admission, actual payload propagation, host task evidence (static)')
 
 def model():
     pid='1099';free='12345';rows=START+[PREFIX+f'BEGIN PID={pid} FREE={free}']
     for i,r in enumerate(RESULTS):
         rows.append(('zero> ' if i==0 else '')+f'TASK BLOCK: {pid}')
-        if i==19:rows+=WRITE+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
+        if i==len(RESULTS)-2:rows+=WRITE[:1]+[COPY]+WRITE[1:]+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
         rows.append(PREFIX+f'RET PID={pid} TOKEN={100+i*2} RESULT={r%(1<<64)}')
     rows += [f'TASK ELF EXIT: {pid} STATUS: 77',PREFIX+f'REAP PID={pid} HANDLES=0',PREFIX+f'CLEAN PID={pid} FREE={free}','ZEROOS_P3_EXT2_PERSIST_WRITE_OK']
     assert valid('\n'.join(rows),'write') and valid('\r\n'.join(rows),'write')
@@ -84,6 +94,7 @@ def model():
         assert not valid(log.replace(old,new),'write');n+=1
     read=START+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]+['ZEROOS_P3_EXT2_PERSIST_READ_OK']
     assert valid('\n'.join(read),'read');assert not valid('\n'.join(read+[rows[2]]),'read');n+=1
+    assert not valid('\n'.join(read+[COPY]),'read');n+=1
     # Same PID before admission must not be attributed to this task.
     boot=START[:1]+[f'TASK BLOCK: {pid}',f'TASK ELF EXIT: {pid} STATUS: 1']+rows[1:]
     assert valid('\n'.join(boot),'write') and valid('\r\n'.join(boot),'write')

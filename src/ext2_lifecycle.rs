@@ -99,6 +99,24 @@ impl Scratch{
         if directory{self.life_links(l,parent,p.links.checked_add(1).ok_or(Error::Format)?)?;self.life_count(l,((ino-1)/l.ipg) as usize,16,1,None)?;}
         self.life_block(p.blocks[0],&buf)?;if self.life_check()?!=plan{return Err(Error::Format);}Ok(ino)
     }
+    // Copy bytes from the staged filesystem, not the original syscall payload.
+    // The destination is newly allocated, never a hardlink or an overwrite.
+    // The caller owns the scratch transaction and discards it on failure.
+    #[inline(never)]
+    fn life_copy(&mut self,source:&str,parent:u32,destination:&str)->Result<u32,Error>{
+        if !name_ok(destination){return Err(Error::Path);}
+        let mut bytes=[0u8;4096];
+        let count={
+            let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;
+            let mut fs=Ext2::mount(&mut d)?;
+            let size=fs.stat_file(source)?;
+            if size>bytes.len() as u64{return Err(Error::Unsupported);}
+            let count=size as usize;
+            if fs.read_range(source,0,&mut bytes[..count])?!=count{return Err(Error::Format);}
+            count
+        };
+        self.life_create(parent,destination,false,&bytes[..count])
+    }
     fn life_rename(&mut self,parent:u32,old:&str,new:&str)->Result<(),Error>{
         if !name_ok(old)||!name_ok(new){return Err(Error::Path);}
         let (_,p,plan)=self.life_layout(parent)?;let mut buf=[0u8;4096];self.life_read(u64::from(p.blocks[0])*B,&mut buf)?;
@@ -135,7 +153,7 @@ impl Scratch{
         self.life_transaction_plan(data,&LIFE_USER_STEPS)
     }
     pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
-        if self.len!=0 || data!=b"ZeroOS lifecycle payload" || steps!=LIFE_USER_STEPS {return Err(Error::Unsupported);}
+        if self.len!=0 || data!=b"ZeroOS lifecycle payload" || (steps!=LIFE_USER_STEPS && steps!=LIFE_COPY_STEPS) {return Err(Error::Unsupported);}
         let r=self.life_sequence(data,steps);if r.is_err(){self.len=0;}r
     }
     fn life_sequence(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
@@ -155,10 +173,38 @@ impl Scratch{
         take(9)?;let again=self.life_create(dir,"saved.bin",false,data)?;if again!=file{return Err(Error::Format);}self.life_payload("work/saved.bin",data)?;
         take(11)?;self.life_unlink(dir,"saved.bin",false)?;take(12)?;self.life_unlink(2,"work",true)?;self.life_missing("work/saved.bin")?;
         if self.life_check()?!=original{return Err(Error::Format);}
+        // Only the extended CPL3 plan exercises copy. Both free blocks are
+        // available here; the old namespace sequence and final image stay intact.
+        if steps==LIFE_COPY_STEPS {
+            take(9)?;let source=self.life_create(2,"copy-source.bin",false,data)?;
+            self.life_payload("copy-source.bin",data)?;
+            let before=self.life_check()?;let len=self.len;
+            if self.life_copy("copy-missing.bin",2,"copy-target.bin")!=Err(Error::Missing)
+                || self.life_copy("games",2,"copy-target.bin")!=Err(Error::Unsupported)
+                || self.life_copy("hello.bin",2,"copy-target.bin")!=Err(Error::Unsupported)
+                || self.life_copy("../copy-source.bin",2,"copy-target.bin")!=Err(Error::Path)
+                || self.life_copy("copy-source.bin",2,"..")!=Err(Error::Path)
+                || self.life_copy("copy-source.bin",2,"copy-source.bin")!=Err(Error::Unsupported)
+                || self.len!=len || self.life_check()?!=before{return Err(Error::Format);}
+            self.life_payload("copy-source.bin",data)?;
+            take(14)?;let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
+            if source!=14 || target!=15{return Err(Error::Format);}
+            self.life_payload("copy-source.bin",data)?;self.life_payload("copy-target.bin",data)?;
+            let full=self.life_check()?;let len=self.len;
+            if full.blocks.iter().any(|&b|b)
+                || self.life_copy("copy-source.bin",2,"copy-extra.bin")!=Err(Error::Full)
+                || self.len!=len || self.life_check()?!=full{return Err(Error::Format);}
+            take(11)?;self.life_unlink(2,"copy-source.bin",false)?;
+            self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?;
+            take(11)?;self.life_unlink(2,"copy-target.bin",false)?;
+            self.life_missing("copy-target.bin")?;self.life_missing("copy-extra.bin")?;
+            if self.life_check()?!=original{return Err(Error::Format);}
+        }
         // Retain a new directory and renamed file for independent verification.
         take(8)?;let dir=self.life_create(2,"work",true,&[])?;take(9)?;let file=self.life_create(dir,"draft.bin",false,data)?;
         if dir!=14 || file!=15{return Err(Error::Format);}take(10)?;self.life_rename(dir,"draft.bin","saved.bin")?;
-        self.life_missing("work/draft.bin")?;self.life_payload("work/saved.bin",data)?;Ok(())
+        self.life_missing("work/draft.bin")?;self.life_payload("work/saved.bin",data)?;
+        if commands.next().is_some(){return Err(Error::Format);}Ok(())
     }
 }
 #[inline(never)]

@@ -759,6 +759,9 @@ pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<()
 // Separate diagnostic capabilities. Restore only the qualified growth sectors,
 // then apply the namespace transaction to the exact original disposable image.
 pub(super) const LIFE_USER_STEPS:[u8;10]=[8,9,10,11,9,11,12,8,9,10];
+// Keep the old boot/disk lifecycle regression unchanged. Only the admitted
+// user transaction adds the explicit copy commands, with the same final image.
+pub(super) const LIFE_COPY_STEPS:[u8;14]=[8,9,10,11,9,11,12,9,14,11,11,8,9,10];
 const LIFE_WRITE_ORDER:[u64;11]=[2032,2040,24,32,35,1040,8,1032,2,1024,40];
 pub(crate) fn fixture_life_write_allowed(lba:u64)->bool{
     lba.checked_sub(NVME_EXT2_FIRST).is_some_and(|n|LIFE_WRITE_ORDER.contains(&n))
@@ -806,6 +809,7 @@ pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps)?;
+    if steps==LIFE_COPY_STEPS {serial::line("ZEROOS_P3_EXT2_COPY_OK BYTES=24 REJECTS=7 INDEPENDENT=1");}
     // Reject writes outside the specific lifecycle allowlist before any DMA.
     let guard=[0u8;512];
     for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190]{

@@ -68,7 +68,7 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 13, empty, 0, 0, 0, 0
     stage 9, draft, 0, 24, -22, 14
-    # 10-19. Separate user requests queue the namespace operations.
+    # 10-27. Separate user requests queue the namespace operations.
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 1, 0, 0, 14
@@ -76,12 +76,21 @@ _start:
     stage 9, saved, 0, 24, 0, 14
     stage 11, saved, 0, 0, 0, 14
     stage 12, work, 0, 0, 0, 4
+    # Copy is a distinct command; source bytes come from the staged file.
+    stage 14, copy_source, 3, 0, -22, 15
+    stage 9, copy_source, 0, 24, 0, 15
+    stage 14, copy_source, 2, 0, -22, 15
+    stage 14, copy_source, 3, 24, -22, 15
+    stage 14, copy_target, 3, 0, -22, 15
+    stage 14, copy_source, 3, 0, 0, 15
+    stage 11, copy_source, 0, 0, 0, 15
+    stage 11, copy_target, 0, 0, 0, 15
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 2, 0, 0, 14
-    # 20. Commit uses the original exact fixture path and payload.
+    # 28. Commit uses the original exact fixture path and payload.
     stage 7, path, 0, 24, 24, 20
-    # 21. Capability consumed; no second disk write.
+    # 29. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77
@@ -110,6 +119,10 @@ renamed: .ascii "work/renamed-long.bin"
 renamed_end:
 saved: .ascii "work/saved.bin"
 saved_end:
+copy_source: .ascii "copy-source.bin"
+copy_source_end:
+copy_target: .ascii "copy-target.bin"
+copy_target_end:
 empty:
 empty_end:
 payload: .ascii "ZeroOS lifecycle payload"
