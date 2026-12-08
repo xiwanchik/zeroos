@@ -31,3 +31,19 @@ assert "Test-RuntimeSmp $data $case.Cpu $expectedXstateMode" in smoke
 assert "SMP_RUNTIME_.*FAILED" in smoke
 assert "PERSISTENCE $persistenceStatus" in smoke
 print("SMP diagnostic contract: 28 unique failure codes; existing gates retained; no VM claim")
+
+# AP scheduler and worker failure reporting is static, not VM execution.
+user = (root / "src/user.rs").read_text()
+runtime = user.split("fn ap_runtime_failure(",1)[1].split("\n}\n",1)[0]
+bsp_codes = [int(x) for x in re.findall(r"Self::ap_runtime_failure\((\d+),", runtime)]
+assert len(bsp_codes) == 22 and set(bsp_codes) == {10,11,12,*range(20,35),40,41,42,43}
+assert "AP_RUNTIME_ERROR CODE=" in runtime and " AP_CODE=" in runtime
+assert "wrapping_sub(f.since)>=f.rate.saturating_mul(2)" in runtime
+assert "consume_elf_ack(key)" in runtime and "self.ap_flight[index]=None" in runtime
+assert runtime.index("consume_elf_ack(key)") < runtime.index("self.ap_flight[index]=None")
+ap = (root / "src/ap_ring3.rs").read_text()
+assert "compare_exchange(0,code,Ordering::Release,Ordering::Relaxed)" in ap
+assert "ELF_ERROR[index].load(Ordering::Acquire)" in ap
+assert "record_elf_error(index,120)" in src
+assert set(map(int,re.findall(r"(?:record_elf_error|runtime_job_failure)\(index,(\d+)\)", ap))) == {100,101,*range(110,118)}
+print("AP runtime diagnostic contract: 22 BSP codes, 11 AP codes; no VM claim")

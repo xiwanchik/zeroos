@@ -2334,10 +2334,21 @@ impl TaskTable {
     // Only steal from a lane with at least two live tasks into an empty,
     // acknowledged lane. Never read or move an AP-owned context. The source
     // has already restored its kernel root and consumed the exact ACK.
+    // BSP-only reporting; never inspect an AP-owned context.
+    fn ap_runtime_failure(code:u64,index:usize,pid:u64,generation:u64) {
+        let (state,ap_code)=crate::ap_ring3::elf_diagnostics(index);
+        serial::line("");
+        serial::write("AP_RUNTIME_ERROR CODE=");serial::number(code);
+        serial::write(" LANE=");serial::number(index as u64);
+        serial::write(" PID=");serial::number(pid);
+        serial::write(" GEN=");serial::number(generation);
+        serial::write(" STATE=");serial::number(state as u64);
+        serial::write(" AP_CODE=");serial::number(ap_code as u64);serial::line("");
+    }
     fn rebalance_ap_runtime(&mut self)->Result<bool,()> {
         let mut loads=[0usize;crate::smp::MAX_CPUS];
         for t in self.slots.iter().flatten().filter(|t|t.ap_runtime && !finished(t.process.state)) {
-            let i=crate::smp::runtime_ap_index(t.affinity_apic).ok_or(())?;
+            let i=crate::smp::runtime_ap_index(t.affinity_apic).ok_or_else(|| Self::ap_runtime_failure(10,0,t.process.pid,0))?;
             loads[i]+=1;
         }
         let mut worked=false;
@@ -2357,8 +2368,8 @@ impl TaskTable {
                 Some((slot,src,old))
             }).min_by_key(|(_,src,old)|(core::cmp::Reverse(loads[*src]),old.pid));
             let Some((slot,src,old))=candidate else {continue;};
-            let t=self.slots[slot].as_mut().ok_or(())?;
-            if !t.pin_to(target) {return Err(());}
+            let t=self.slots[slot].as_mut().ok_or_else(|| Self::ap_runtime_failure(11,dst,old.pid,old.generation))?;
+            if !t.pin_to(target) {return Err(Self::ap_runtime_failure(12,dst,old.pid,old.generation));}
             t.ap_move=Some(old);
             loads[src]-=1;
             loads[dst]+=1;
@@ -2371,30 +2382,30 @@ impl TaskTable {
         let mut worked=false;
         for index in 1..crate::smp::MAX_CPUS {
             let Some(f)=self.ap_flight[index] else {continue;};
-            if unsafe {crate::timer::tsc()}.wrapping_sub(f.since)>=f.rate.saturating_mul(2) {return Err(());}
-            let Some(ack)=crate::ap_ring3::elf_ack_for(index)? else {continue;};
+            if unsafe {crate::timer::tsc()}.wrapping_sub(f.since)>=f.rate.saturating_mul(2) {return Err(Self::ap_runtime_failure(20,index,f.lease.pid,f.lease.generation));}
+            let Some(ack)=crate::ap_ring3::elf_ack_for(index).map_err(|()| Self::ap_runtime_failure(21,index,f.lease.pid,f.lease.generation))? else {continue;};
             let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
-            let reply=ack.runtime.ok_or(())?;
+            let reply=ack.runtime.ok_or_else(|| Self::ap_runtime_failure(22,index,key.pid,key.generation))?;
             let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]=core::array::from_fn(|i|self.slots[i].as_ref().map(|t|
                 (t.process.pid,if t.owner.is_some() {ProcessState::Running} else {t.process.state})));
-            let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or(())?;
+            let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==key.pid).ok_or_else(|| Self::ap_runtime_failure(23,index,key.pid,key.generation))?;
             // Validate the entire task and lease before borrowing its context.
             if !t.ap_runtime || t.owner!=Some(f.lease) || t.process.state!=ProcessState::Running
                 || t.process.space.root!=key.root || !t.permits_cpu(key.apic) || ack.key!=key || ack.index!=index
-                || reply.len>reply.bytes.len() {return Err(());}
-            let c=t.context.as_mut().ok_or(())?;
-            if ack.extended!=c.use_xsave || (reply.reason!=4 && reply.fault_rip.is_some()) {return Err(());}
+                || reply.len>reply.bytes.len() {return Err(Self::ap_runtime_failure(24,index,key.pid,key.generation));}
+            let c=t.context.as_mut().ok_or_else(|| Self::ap_runtime_failure(25,index,key.pid,key.generation))?;
+            if ack.extended!=c.use_xsave || (reply.reason!=4 && reply.fault_rip.is_some()) {return Err(Self::ap_runtime_failure(26,index,key.pid,key.generation));}
             match reply.reason {
                 1|2|5|6|7=>{
-                    reply.frame.ok_or(())?.copy_to(&mut c.frame,&mut c.fx);
-                    if c.use_xsave {c.extended.0=reply.extended.ok_or(())?.0;}
-                    else if reply.extended.is_some() {return Err(());}
-                    if !c.valid(&t.process) {return Err(());}
+                    reply.frame.ok_or_else(|| Self::ap_runtime_failure(27,index,key.pid,key.generation))?.copy_to(&mut c.frame,&mut c.fx);
+                    if c.use_xsave {c.extended.0=reply.extended.ok_or_else(|| Self::ap_runtime_failure(28,index,key.pid,key.generation))?.0;}
+                    else if reply.extended.is_some() {return Err(Self::ap_runtime_failure(29,index,key.pid,key.generation));}
+                    if !c.valid(&t.process) {return Err(Self::ap_runtime_failure(30,index,key.pid,key.generation));}
                 },
                 3|4 if reply.frame.is_none() && reply.extended.is_none()=>{},
-                _=>return Err(()),
+                _=>return Err(Self::ap_runtime_failure(31,index,key.pid,key.generation)),
             }
-            if !crate::ap_ring3::consume_elf_ack(key) {return Err(());}
+            if !crate::ap_ring3::consume_elf_ack(key) {return Err(Self::ap_runtime_failure(32,index,key.pid,key.generation));}
             self.ap_flight[index]=None;
             t.owner=None;
             t.last_ap_ack=Some(f.lease);
@@ -2432,7 +2443,7 @@ impl TaskTable {
                 },
                 3=>{t.exit_status=Some(ack.status);ProcessState::Exited},
                 4=>ProcessState::Faulted,
-                _=>return Err(()),
+                _=>return Err(Self::ap_runtime_failure(33,index,key.pid,key.generation)),
             };
             if t.process.state==ProcessState::Ready {t.ready_since=unsafe {crate::timer::tsc()};}
             let pid=key.pid;
@@ -2440,7 +2451,7 @@ impl TaskTable {
             if t.process.state==ProcessState::Ready && reply.reason==1 && unsafe {t.process.data()}>f.before {
                 if let Some(old)=t.ap_move.take() {
                     if old.pid!=pid || old.root!=key.root || old.apic_id==key.apic
-                        || old.generation>=key.generation {return Err(());}
+                        || old.generation>=key.generation {return Err(Self::ap_runtime_failure(34,index,key.pid,key.generation));}
                     serial::line("");serial::write("ZEROOS_P2_AP_REBALANCE PID=");serial::number(pid);
                     serial::write(" FROM=");serial::number(old.apic_id as u64);
                     serial::write(" TO=");serial::number(key.apic as u64);
@@ -2500,13 +2511,13 @@ impl TaskTable {
         let Some(t)=self.slots.iter_mut().flatten().filter(|t|t.ap_runtime && t.owner.is_none()
             && t.process.state==ProcessState::Ready && t.permits_cpu(apic))
             .min_by_key(|t|(t.process.pid<=last,t.process.pid)) else {continue;};
-        let c=t.context.as_ref().ok_or(())?;
-        if !c.timed || !c.valid(&t.process) || t.process.space.extra.iter().any(|&p|p!=0) {return Err(());}
+        let c=t.context.as_ref().ok_or_else(|| Self::ap_runtime_failure(40,index,t.process.pid,0))?;
+        if !c.timed || !c.valid(&t.process) || t.process.space.extra.iter().any(|&p|p!=0) {return Err(Self::ap_runtime_failure(41,index,t.process.pid,0));}
         let generation=self.next_execution;
-        let next=generation.checked_add(1).ok_or(())?;
+        let next=generation.checked_add(1).ok_or_else(|| Self::ap_runtime_failure(42,index,t.process.pid,generation))?;
         let lease=ExecutionLease{apic_id:apic,generation,pid:t.process.pid,root:t.process.space.root};
         let rate=unsafe {crate::timer::calibrated_tsc_rate()};
-        if generation==0 || rate==0 {return Err(());}
+        if generation==0 || rate==0 {return Err(Self::ap_runtime_failure(43,index,t.process.pid,generation));}
         let job=crate::ap_ring3::ElfJob{key:crate::ap_ring3::ElfKey{apic,pid:lease.pid,generation,root:lease.root},
             entry:t.process.entry,stack:t.process.space.stack_top,code_phys:t.process.space.code_phys,
             stack_phys:t.process.space.stack_phys,pair:false,runtime:true,

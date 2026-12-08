@@ -481,7 +481,10 @@ fn runtime_worker(slot: &Slot, id: u8, mut wake_seen: u64, rate: u64) -> ! {
         if crate::ap_ring3::elf_pending(id) {
             let completed=runtime_completed_command(seq);
             if wakes!=wake_seen+1 || RUNTIME_SEQ.load(Ordering::Acquire)!=seq
-                || cmd!=completed || slot.completed.load(Ordering::Acquire)!=completed { park(); }
+                || cmd!=completed || slot.completed.load(Ordering::Acquire)!=completed {
+                crate::ap_ring3::record_elf_error(index,120);
+                park();
+            }
             let index=unsafe { (slot as *const Slot).offset_from(SLOTS.as_ptr()) as usize }+1;
             unsafe { asm!("cli",options(nostack)); }
             if !unsafe { crate::ap_ring3::run_elf_job(index,id) } { park(); }

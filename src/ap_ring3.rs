@@ -411,6 +411,22 @@ static mut ELF_JOB:[Option<ElfJob>;MAX_CPUS]=[None;MAX_CPUS];
 static mut ELF_OUTPUT:[ElfOutput;MAX_CPUS]=[ElfOutput::new();MAX_CPUS];
 static mut ELF_ACK:[Option<ElfAck>;MAX_CPUS]=[None;MAX_CPUS];
 static RUNTIME_ACTIVE:AtomicUsize=AtomicUsize::new(0);
+// A failed lane parks permanently; retain its first reason without COM1
+// contention. Zero means no AP-side reason was recorded.
+static ELF_ERROR:[AtomicUsize;MAX_CPUS]=[const {AtomicUsize::new(0)};MAX_CPUS];
+pub(crate) fn record_elf_error(index:usize,code:usize) {
+    if let Some(slot)=ELF_ERROR.get(index) {
+        let _=slot.compare_exchange(0,code,Ordering::Release,Ordering::Relaxed);
+    }
+}
+pub(crate) fn elf_diagnostics(index:usize)->(usize,usize) {
+    if index==0 || index>=MAX_CPUS {return (0,0);}
+    (ELF_STATE[index].load(Ordering::Acquire),ELF_ERROR[index].load(Ordering::Acquire))
+}
+fn runtime_job_failure(index:usize,code:usize)->Option<ElfAck> {
+    record_elf_error(index,code);
+    None
+}
 
 pub(crate) fn elf_lane_busy(index:usize)->bool {
     index==0 || index>=MAX_CPUS || !matches!(ELF_STATE[index].load(Ordering::Acquire),ELF_IDLE|ELF_CONSUMED)
@@ -565,7 +581,7 @@ unsafe fn extended_migration_slices(index:usize, job:&ElfJob, record:*mut Exit,
 // progress and frame evidence AFTER restoring this AP's kernel state.
 pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
     if crate::smp::runtime_ap_index(id)!=Some(index) || !elf_pending(id)
-        || ELF_STATE[index].compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() {return false;}
+        || ELF_STATE[index].compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() {record_elf_error(index,100);return false;}
     let ack=(|| -> Option<ElfAck> {
         let job=core::ptr::addr_of!(ELF_JOB).cast::<Option<ElfJob>>().add(index).read()?;
         if job.runtime {return run_runtime_job(index,id,job);}
@@ -638,6 +654,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
         Some(ElfAck { key:ElfKey { apic:actual_id, root:actual_root, ..job.key }, status, progress, index, output:bytes, pair:job.pair, resumed:migration, extended, extended_slices, runtime:None })
     })();
     let ok=ack.is_some();
+    if !ok {record_elf_error(index,101);}
     addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(ack);
     ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release);
     ok
@@ -816,13 +833,13 @@ const RUNTIME_FAULTS:[(u8,unsafe extern "efiapi" fn());15]=[
 
 unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     let old=paging::current_cr3();
-    let saved=job.resume.as_ref()?;
+    let Some(saved)=job.resume.as_ref() else {return runtime_job_failure(index,110);};
     let extended=job.extended.is_some();
     if index==0 || job.key.apic!=id || (__cpuid(1).ebx>>24) as u8!=id
         || old==job.key.root || !cpu::runtime_entry_state(index) || cpu::read_active_context_slot(id)!=Some(0)
         || job.pair || job.stack!=crate::elf::BASE+12288 || job.code_phys==0 || job.stack_phys==0
         || !saved.valid_runtime(&job)
-        || job.extended.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {return None;}
+        || job.extended.as_ref().is_some_and(|x|!crate::runtime_context::valid_xsave_image(&x.0)) {return runtime_job_failure(index,111);}
     addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index).write(ElfOutput::new());
     let record=addr_of_mut!(EXITS).cast::<Exit>().add(id as usize);
     record.write(Exit([0;8]));
@@ -835,9 +852,9 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     let bit=1usize<<index;
     let mut overlap=false;
     let mut execute=|| {
-        if !crate::timer::start_ap_user_slice(index,if extended {extended_slice_irq} else {slice_irq}) {return false;}
+        if !crate::timer::start_ap_user_slice(index,if extended {extended_slice_irq} else {slice_irq}) {record_elf_error(index,112);return false;}
         let active=RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel);
-        if active&bit!=0 {crate::halt();}
+        if active&bit!=0 {record_elf_error(index,113);crate::halt();}
         overlap=active&!bit!=0;
         if let Some(xs)=job.extended.as_ref() {resume_extended(record,saved.0.0.as_ptr() as u64,xs);}
         else {resume(record,saved.0.0.as_ptr() as u64);}
@@ -856,7 +873,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     let Exit([sp,value,rip,cs,_rsp,ss,handler,flags])=record.read();
     record.write(Exit([0;8]));
     if !ran || sp==0 || before!=after || actual_root!=job.key.root || paging::current_cr3()!=old
-        || cpu::read_active_context_slot(id)!=Some(0) {return None;}
+        || cpu::read_active_context_slot(id)!=Some(0) {return runtime_job_failure(index,114);}
     let output=core::ptr::addr_of!(ELF_OUTPUT).cast::<ElfOutput>().add(index).read();
     let (reason,status,frame,xstate)=if cs==0 && handler==0 && (rip==0 || rip==1) && value==top-SLICE_FRAME_BYTES {
         let mut frame=MigrationFrame(SavedFrame([0; (SLICE_FRAME_BYTES/8) as usize]));
@@ -871,7 +888,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
             // Software gate saved the actual syscall number in RAX. Only
             // the scheduler may determine the eventual blocking return value.
             let reason=if rip==0 {1} else {
-                let reason=match frame.0.0[78] {24=>2,35=>5,61=>6,0x5b01=>7,_=>return None};
+                let reason=match frame.0.0[78] {24=>2,35=>5,61=>6,0x5b01=>7,_=>return runtime_job_failure(index,115)};
                 frame.0.0[78]=0;
                 reason
             };
@@ -881,10 +898,10 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
         (3,value,None,None)
     } else if cs==0x33 && ss==0x2b && handler==top-56 && RUNTIME_FAULTS.iter().any(|(v,_)|*v as u64==value) {
         (4,value,None,None)
-    } else {return None;};
+    } else {return runtime_job_failure(index,116);};
     // INT 0x54 uses this AP's RSP0 as IST3: it overwrites the top of
     // the old hardware frame. Validate the CPU only after copying it.
-    if !cpu::runtime_entry_state(index) {return None;}
+    if !cpu::runtime_entry_state(index) {return runtime_job_failure(index,117);}
     Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
         runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len,overlap,
             fault_rip:if reason==4 && cs==0x33 {Some(rip)} else {None}})})
