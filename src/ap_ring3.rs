@@ -141,7 +141,8 @@ unsafe extern "efiapi" fn slice_irq() {
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
         "sub rsp, 512", "fxsave64 [rsp]",
         "mov r11, [rip + {base}]", "mov dword ptr [r11 + 0xb0], 0",
-        "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
+        "mov edx, [r11 + 0x20]", "shr edx, 24",
+        "lea r10, [rip + {timer_hits}]", "lock inc qword ptr [r10 + rdx*8]", "shl rdx, 6",
         "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
         "mov [r11 + 8], rsp", "mov qword ptr [r11 + 16], 0",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
@@ -150,7 +151,7 @@ unsafe extern "efiapi" fn slice_irq() {
         // A pending timer IRQ outside CPL3 must not consume a saved user context.
         "9:", "push rax", "mov rax, [rip + {base}]", "mov dword ptr [rax + 0xb0], 0", "pop rax", "iretq",
         "8:", "cli", "7:", "hlt", "jmp 7b",
-        base = sym crate::timer::MMIO_BASE, records = sym EXITS,
+        base = sym crate::timer::MMIO_BASE, records = sym EXITS, timer_hits = sym AP_USER_TIMER_HITS,
     );
 }
 #[unsafe(naked)]
@@ -178,7 +179,8 @@ unsafe extern "efiapi" fn extended_slice_irq() {
         "mov qword ptr [r10 + 512], 0", "mov qword ptr [r10 + 520], 0", "mov qword ptr [r10 + 528], 0", "mov qword ptr [r10 + 536], 0", "mov qword ptr [r10 + 544], 0", "mov qword ptr [r10 + 552], 0", "mov qword ptr [r10 + 560], 0", "mov qword ptr [r10 + 568], 0",
         "mov eax, 7", "xor edx, edx", "xsave64 [rsp]",
         "mov r11, [rip + {base}]", "mov dword ptr [r11 + 0xb0], 0",
-        "mov edx, [r11 + 0x20]", "shr edx, 24", "shl rdx, 6",
+        "mov edx, [r11 + 0x20]", "shr edx, 24",
+        "lea r10, [rip + {timer_hits}]", "lock inc qword ptr [r10 + rdx*8]", "shl rdx, 6",
         "lea r11, [rip + {records}]", "add r11, rdx", "cmp qword ptr [r11], 0", "je 8f",
         "mov [r11 + 8], r8", "mov qword ptr [r11 + 16], 0",
         "mov dx, 0x10", "mov ds, dx", "mov es, dx", "mov ss, dx",
@@ -188,7 +190,7 @@ unsafe extern "efiapi" fn extended_slice_irq() {
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx", "popfq", "ret",
         "9:", "push rax", "mov rax, [rip + {base}]", "mov dword ptr [rax + 0xb0], 0", "pop rax", "iretq",
         "8:", "cli", "7:", "hlt", "jmp 7b",
-        base = sym crate::timer::MMIO_BASE, records = sym EXITS,
+        base = sym crate::timer::MMIO_BASE, records = sym EXITS, timer_hits = sym AP_USER_TIMER_HITS,
     );
 }
 
@@ -414,6 +416,21 @@ static RUNTIME_ACTIVE:AtomicUsize=AtomicUsize::new(0);
 // A failed lane parks permanently; retain its first reason without COM1
 // contention. Zero means no AP-side reason was recorded.
 static ELF_ERROR:[AtomicUsize;MAX_CPUS]=[const {AtomicUsize::new(0)};MAX_CPUS];
+// AP-owned progress snapshots only. No live context or AP stack is read
+// by BSP. Each counter is indexed by the hardware APIC ID, not lane.
+static ELF_PHASE:[AtomicUsize;MAX_CPUS]=[const {AtomicUsize::new(0)};MAX_CPUS];
+static ELF_TIMER_BASE:[AtomicU64;MAX_CPUS]=[const {AtomicU64::new(0)};MAX_CPUS];
+static AP_USER_TIMER_HITS:[AtomicU64;256]=[const {AtomicU64::new(0)};256];
+fn elf_phase(index:usize,phase:usize) {
+    ELF_PHASE[index].store(phase,Ordering::Release);
+}
+pub(crate) fn elf_progress(index:usize)->(usize,u64) {
+    let Some(id)=crate::smp::runtime_ap_id(index) else {return (0,0);};
+    let phase=ELF_PHASE[index].load(Ordering::Acquire);
+    let base=ELF_TIMER_BASE[index].load(Ordering::Acquire);
+    let hits=AP_USER_TIMER_HITS[id as usize].load(Ordering::Acquire);
+    (phase,hits.wrapping_sub(base))
+}
 // Timestamp completion after restoring the kernel root and storing the exact
 // ACK, immediately before publishing DONE. The qualified QEMU TCG target
 // uses a shared virtual TSC domain; reject backwards/invalid timestamps.
@@ -459,6 +476,8 @@ pub(crate) unsafe fn publish_elf_job(job:ElfJob)->bool {
     }
     addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(None);
     ELF_FINISHED_TSC[index].store(0,Ordering::Relaxed);
+    ELF_PHASE[index].store(0,Ordering::Relaxed);
+    ELF_TIMER_BASE[index].store(AP_USER_TIMER_HITS[job.key.apic as usize].load(Ordering::Acquire),Ordering::Relaxed);
     slot.write(Some(job));
     ELF_STATE[index].store(ELF_READY,Ordering::Release);
     true
@@ -592,6 +611,7 @@ unsafe fn extended_migration_slices(index:usize, job:&ElfJob, record:*mut Exit,
 pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
     if crate::smp::runtime_ap_index(id)!=Some(index) || !elf_pending(id)
         || ELF_STATE[index].compare_exchange(ELF_READY,ELF_RUNNING,Ordering::AcqRel,Ordering::Acquire).is_err() {record_elf_error(index,100);return false;}
+    elf_phase(index,1);
     let ack=(|| -> Option<ElfAck> {
         let job=core::ptr::addr_of!(ELF_JOB).cast::<Option<ElfJob>>().add(index).read()?;
         if job.runtime {return run_runtime_job(index,id,job);}
@@ -666,7 +686,10 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
     let ok=ack.is_some();
     if !ok {record_elf_error(index,101);}
     addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(ack);
-    if ok {ELF_FINISHED_TSC[index].store(crate::timer::tsc(),Ordering::Release);}
+    if ok {
+        elf_phase(index,9);
+        ELF_FINISHED_TSC[index].store(crate::timer::tsc(),Ordering::Release);
+    }
     ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release);
     ok
 }
@@ -859,7 +882,9 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     asm!("mov {},rsp",out(reg) before,options(nostack,preserves_flags));
     cpu::set_ap_user_gate(index-1,Some(runtime_gate));
     for (vector,handler) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,Some(handler));}
+    elf_phase(index,2);
     paging::switch_test_root(job.key.root);
+    elf_phase(index,3);
     let bit=1usize<<index;
     let mut overlap=false;
     let mut execute=|| {
@@ -867,11 +892,14 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
         let active=RUNTIME_ACTIVE.fetch_or(bit,Ordering::AcqRel);
         if active&bit!=0 {record_elf_error(index,113);crate::halt();}
         overlap=active&!bit!=0;
+        elf_phase(index,4);
         if let Some(xs)=job.extended.as_ref() {resume_extended(record,saved.0.0.as_ptr() as u64,xs);}
         else {resume(record,saved.0.0.as_ptr() as u64);}
+        elf_phase(index,5);
         let active=RUNTIME_ACTIVE.fetch_and(!bit,Ordering::AcqRel);
         overlap|=active&!bit!=0;
         crate::timer::stop_smp_preempt(index);
+        elf_phase(index,6);
         true
     };
     let ran=if extended {crate::runtime_context::with_ap_extended(index,execute)} else {execute()};
@@ -879,6 +907,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     paging::switch_test_root(old);
     cpu::set_ap_user_gate(index-1,None);
     for (vector,_) in RUNTIME_FAULTS {cpu::set_ap_fault_gate(index-1,vector,None);}
+    elf_phase(index,7);
     let after:u64;
     asm!("mov {},rsp",out(reg) after,options(nostack,preserves_flags));
     let Exit([sp,value,rip,cs,_rsp,ss,handler,flags])=record.read();
@@ -913,6 +942,7 @@ unsafe fn run_runtime_job(index:usize,id:u8,job:ElfJob)->Option<ElfAck> {
     // INT 0x54 uses this AP's RSP0 as IST3: it overwrites the top of
     // the old hardware frame. Validate the CPU only after copying it.
     if !cpu::runtime_entry_state(index) {return runtime_job_failure(index,117);}
+    elf_phase(index,8);
     Some(ElfAck{key:job.key,status,progress:0,index,output:[0;19],pair:false,resumed:true,extended,extended_slices:0,
         runtime:Some(RuntimeAck{reason,frame,extended:xstate,bytes:output.bytes,len:output.len,overlap,
             fault_rip:if reason==4 && cs==0x33 {Some(rip)} else {None}})})

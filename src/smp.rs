@@ -945,23 +945,41 @@ unsafe fn schedule_test(ap_count: usize, rate: u64, base: u64) -> bool {
     true
 }
 
+fn preempt_failure(code:u64,index:usize,cpus:usize)->bool {
+    serial::line("");
+    serial::write("SMP_PREEMPT_ERROR CODE=");serial::number(code);
+    line(" LANE=",index as u64);
+    for lane in 0..cpus {
+        let [detail,count,current,done,failed,a,b]=smp_preempt::preempt_error(lane);
+        serial::write("SMP_PREEMPT_LANE_ERROR LANE=");serial::number(lane as u64);
+        serial::write(" DETAIL=");serial::number(detail);
+        serial::write(" IRQ=");serial::number(count);
+        serial::write(" CURRENT=");serial::number(current);
+        serial::write(" DONE=");serial::number(done);
+        serial::write(" FAILED=");serial::number(failed);
+        serial::write(" A=");serial::number(a);
+        line(" B=",b);
+    }
+    false
+}
 unsafe fn preempt_test(ap_count: usize, rate: u64, base: u64) -> bool {
-    if !smp_preempt::configure(ap_count+1) { return false; }
-    for slot in &SLOTS[..ap_count] {
-        if slot.completed.load(Ordering::Acquire)!=SCHEDULE || !post(slot,rate,base,PREEMPT) { return false; }
+    if !smp_preempt::configure(ap_count+1) { return preempt_failure(1,0,ap_count+1); }
+    for (i,slot) in SLOTS[..ap_count].iter().enumerate() {
+        if slot.completed.load(Ordering::Acquire)!=SCHEDULE {return preempt_failure(2,i+1,ap_count+1);}
+        if !post(slot,rate,base,PREEMPT) {return preempt_failure(3,i+1,ap_count+1);}
     }
     let bsp = BSP_ID.load(Ordering::Relaxed) as u8;
-    if !smp_preempt::run(0,bsp) { return false; }
+    if !smp_preempt::run(0,bsp) { return preempt_failure(4,0,ap_count+1); }
     let mut total=0;
     for i in 0..=ap_count {
         let id = if i==0 { bsp } else {
             let slot=&SLOTS[i-1];
-            if !wait(rate,4_000_000,|| slot.completed.load(Ordering::Acquire)==PREEMPT)
-                || slot.result.load(Ordering::Relaxed)!=1 { return false; }
+            if !wait(rate,4_000_000,|| slot.completed.load(Ordering::Acquire)==PREEMPT) {return preempt_failure(5,i,ap_count+1);}
+            if slot.result.load(Ordering::Relaxed)!=1 {return preempt_failure(6,i,ap_count+1);}
             slot.id.load(Ordering::Relaxed) as u8
         };
-        let Some((count,a,b))=smp_preempt::verify(i,id) else { return false; };
-        if count!=9 || a==0 || b==0 { return false; }
+        let Some((count,a,b))=smp_preempt::verify(i,id) else { return preempt_failure(7,i,ap_count+1); };
+        if count!=9 || a==0 || b==0 { return preempt_failure(8,i,ap_count+1); }
         total+=count;
         line("SMP PREEMPT CPU ID: ",id as u64);
         line("SMP PREEMPT WORK A: ",a);

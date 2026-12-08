@@ -78,3 +78,21 @@ assert set(map(int,re.findall(r"mask\|=(\d+);",preempt)))=={1,2,4,8,16,32,64,128
 assert "SMP_UNIFIED_ERROR CODE=" in src and "SMP_UNIFIED_LANE_ERROR LANE=" in src
 assert set(map(int,re.findall(r"return unified_failure\((\d+),",src)))==set(range(1,10))
 print("AP completion deadline policy: 10 model cases, publication order and unified failure diagnostics; no VM claim")
+
+# AP phase and timer snapshots are diagnostic only. Both interrupt handlers
+# save r10/rdx before the counter and restore the old context as before.
+assert "static AP_USER_TIMER_HITS:[AtomicU64;256]" in ap
+for name in ("slice_irq","extended_slice_irq"):
+    irq=ap.split('unsafe extern "efiapi" fn '+name+'() {',1)[1].split("\n}\n",1)[0]
+    assert irq.index('"push r10"') < irq.index('"lock inc qword ptr [r10 + rdx*8]"')
+    assert irq.index('"shr edx, 24"') < irq.index('"lock inc qword ptr [r10 + rdx*8]"') < irq.index('"shl rdx, 6"')
+    assert "timer_hits = sym AP_USER_TIMER_HITS" in irq
+assert set(map(int,re.findall(r"elf_phase\(index,(\d+)\)",ap)))==set(range(1,10))
+assert ap.index("ELF_PHASE[index].store(0,Ordering::Relaxed)") < ap.index("ELF_STATE[index].store(ELF_READY,Ordering::Release)")
+assert ap.index("elf_phase(index,9)") < ap.index("ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release)")
+assert "AP_RUNTIME_PROGRESS PHASE=" in runtime and " TIMER_HITS=" in runtime
+assert "AP_RUNTIME_PENDING START=" in runtime
+assert set(map(int,re.findall(r"return preempt_failure\((\d+),",src)))==set(range(1,9))
+assert set(map(int,re.findall(r"detail\|=(\d+);",preempt)))=={1,2,4,8,16,32,64,128}
+assert "SMP_PREEMPT_LANE_ERROR LANE=" in src
+print("AP phase/IRQ and SMP preempt failure reporting contracts; no VM claim")

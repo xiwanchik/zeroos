@@ -2344,6 +2344,9 @@ impl TaskTable {
         serial::write(" GEN=");serial::number(generation);
         serial::write(" STATE=");serial::number(state as u64);
         serial::write(" AP_CODE=");serial::number(ap_code as u64);serial::line("");
+        let (phase,timer_hits)=crate::ap_ring3::elf_progress(index);
+        serial::write("AP_RUNTIME_PROGRESS PHASE=");serial::number(phase as u64);
+        serial::write(" TIMER_HITS=");serial::number(timer_hits);serial::line("");
     }
     fn rebalance_ap_runtime(&mut self)->Result<bool,()> {
         let mut loads=[0usize;crate::smp::MAX_CPUS];
@@ -2388,7 +2391,12 @@ impl TaskTable {
             let observed=unsafe {crate::timer::tsc()};
             let limit=f.rate.saturating_mul(2);
             let Some(ack)=crate::ap_ring3::elf_ack_for(index).map_err(|()| Self::ap_runtime_failure(21,index,f.lease.pid,f.lease.generation))? else {
-                if observed.wrapping_sub(f.since)>=limit {return Err(Self::ap_runtime_failure(20,index,f.lease.pid,f.lease.generation));}
+                if observed.wrapping_sub(f.since)>=limit {
+                    serial::line("");serial::write("AP_RUNTIME_PENDING START=");serial::number(f.since);
+                    serial::write(" OBSERVED=");serial::number(observed);
+                    serial::write(" LIMIT=");serial::number(limit);serial::line("");
+                    return Err(Self::ap_runtime_failure(20,index,f.lease.pid,f.lease.generation));
+                }
                 continue;
             };
             let completed=crate::ap_ring3::elf_completion_tsc(index);

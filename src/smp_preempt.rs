@@ -130,17 +130,17 @@ pub unsafe fn run(index: usize, id: u8) -> bool {
     let rate = timer::calibrated_tsc_rate();
     if flags & 0x200 != 0 || rate == 0 || mask & (1<<index) == 0 || timer::MMIO_BASE == 0
         || (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8 != id
-        || BY_ID[id as usize].compare_exchange(0,lane as *const Lane as u64,Ordering::AcqRel,Ordering::Acquire).is_err() { return false; }
+        || BY_ID[id as usize].compare_exchange(0,lane as *const Lane as u64,Ordering::AcqRel,Ordering::Acquire).is_err() { lane.error.store(1,Ordering::Release); return false; }
     prepare(lane,1,worker_a); prepare(lane,2,worker_b);
-    if ARRIVED.fetch_or(1<<index,Ordering::AcqRel) & (1<<index) != 0 { return false; }
+    if ARRIVED.fetch_or(1<<index,Ordering::AcqRel) & (1<<index) != 0 { lane.error.store(2,Ordering::Release); return false; }
     let start = timer::tsc();
     while ARRIVED.load(Ordering::Acquire) != mask {
-        if timer::tsc().wrapping_sub(start) > rate.saturating_mul(3) { return false; }
+        if timer::tsc().wrapping_sub(start) > rate.saturating_mul(3) { lane.error.store(3,Ordering::Release); return false; }
         core::hint::spin_loop();
     }
     let before: u64;
     asm!("mov {}, rsp", out(reg) before, options(nomem, nostack, preserves_flags));
-    if !timer::start_smp_preempt(index, irq) { return false; }
+    if !timer::start_smp_preempt(index, irq) { lane.error.store(4,Ordering::Release); return false; }
     let start = timer::tsc();
     asm!("sti", options(nostack));
     while lane.done.load(Ordering::Acquire) == 0 {
@@ -156,7 +156,32 @@ pub unsafe fn run(index: usize, id: u8) -> bool {
         && core::ptr::read_volatile(lane.slices.get())==[0,4,4]
         && lane.work_a.load(Ordering::Acquire)>0 && lane.work_b.load(Ordering::Acquire)>0;
     if ok { lane.verified.store(1,Ordering::Release); }
+    else {
+        // Read private saved state only on its owner after stopping timer.
+        let mut detail=0x2000u64;
+        if before!=after {detail|=1;}
+        if lane.done.load(Ordering::Acquire)!=1 {detail|=2;}
+        if lane.count.load(Ordering::Acquire)!=9 {detail|=4;}
+        if lane.current.load(Ordering::Acquire)!=0 {detail|=8;}
+        if lane.failed.load(Ordering::Acquire)!=0 {detail|=16;}
+        if core::ptr::read_volatile(lane.slices.get())!=[0,4,4] {detail|=32;}
+        if lane.work_a.load(Ordering::Acquire)==0 {detail|=64;}
+        if lane.work_b.load(Ordering::Acquire)==0 {detail|=128;}
+        lane.error.store(detail,Ordering::Release);
+    }
     ok
+}
+// Failure-only observations of atomic fields; no cross-CPU saved-state read.
+pub(crate) fn preempt_error(index:usize)->[u64;7] {
+    LANES.get(index).map_or([0;7],|lane|[
+        lane.error.load(Ordering::Acquire),
+        lane.count.load(Ordering::Acquire),
+        lane.current.load(Ordering::Acquire),
+        lane.done.load(Ordering::Acquire),
+        lane.failed.load(Ordering::Acquire),
+        lane.work_a.load(Ordering::Acquire),
+        lane.work_b.load(Ordering::Acquire),
+    ])
 }
 pub fn verify(index: usize, id: u8) -> Option<(u64,u64,u64)> {
     let lane = LANES.get(index)?;
