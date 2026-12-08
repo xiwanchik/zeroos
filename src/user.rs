@@ -2382,8 +2382,25 @@ impl TaskTable {
         let mut worked=false;
         for index in 1..crate::smp::MAX_CPUS {
             let Some(f)=self.ap_flight[index] else {continue;};
-            if unsafe {crate::timer::tsc()}.wrapping_sub(f.since)>=f.rate.saturating_mul(2) {return Err(Self::ap_runtime_failure(20,index,f.lease.pid,f.lease.generation));}
-            let Some(ack)=crate::ap_ring3::elf_ack_for(index).map_err(|()| Self::ap_runtime_failure(21,index,f.lease.pid,f.lease.generation))? else {continue;};
+            // An AP may complete on time while the BSP is servicing another
+            // task or input. Preserve the operation deadline, not a deadline
+            // on when the BSP happens to observe the already-completed ACK.
+            let observed=unsafe {crate::timer::tsc()};
+            let limit=f.rate.saturating_mul(2);
+            let Some(ack)=crate::ap_ring3::elf_ack_for(index).map_err(|()| Self::ap_runtime_failure(21,index,f.lease.pid,f.lease.generation))? else {
+                if observed.wrapping_sub(f.since)>=limit {return Err(Self::ap_runtime_failure(20,index,f.lease.pid,f.lease.generation));}
+                continue;
+            };
+            let completed=crate::ap_ring3::elf_completion_tsc(index);
+            let now=unsafe {crate::timer::tsc()};
+            if completed==0 || completed.checked_sub(f.since).is_none_or(|elapsed|elapsed>=limit)
+                || now.checked_sub(completed).is_none() {
+                serial::line("");serial::write("AP_RUNTIME_DEADLINE START=");serial::number(f.since);
+                serial::write(" COMPLETE=");serial::number(completed);
+                serial::write(" NOW=");serial::number(now);
+                serial::write(" LIMIT=");serial::number(limit);serial::line("");
+                return Err(Self::ap_runtime_failure(35,index,f.lease.pid,f.lease.generation));
+            }
             let key=crate::ap_ring3::ElfKey{apic:f.lease.apic_id,pid:f.lease.pid,generation:f.lease.generation,root:f.lease.root};
             let reply=ack.runtime.ok_or_else(|| Self::ap_runtime_failure(22,index,key.pid,key.generation))?;
             let states:[Option<(u64,ProcessState)>;TASK_CAPACITY]=core::array::from_fn(|i|self.slots[i].as_ref().map(|t|
@@ -2407,6 +2424,10 @@ impl TaskTable {
             }
             if !crate::ap_ring3::consume_elf_ack(key) {return Err(Self::ap_runtime_failure(32,index,key.pid,key.generation));}
             self.ap_flight[index]=None;
+            if now.wrapping_sub(f.since)>=limit {
+                serial::line("");serial::write("AP_RUNTIME_ON_TIME_LATE_POLL PID=");serial::number(key.pid);
+                serial::write(" GEN=");serial::number(key.generation);serial::line("");
+            }
             t.owner=None;
             t.last_ap_ack=Some(f.lease);
             // AP has restored its kernel root and released this exact lease.
@@ -2534,7 +2555,7 @@ impl TaskTable {
         self.perf[index].add(t.ready_since,dispatch_tsc);
         self.next_execution=next;
         self.ap_last_pid[index]=lease.pid;
-        self.ap_flight[index]=Some(RuntimeFlight{lease,since:unsafe {crate::timer::tsc()},rate,before,cancel:false});
+        self.ap_flight[index]=Some(RuntimeFlight{lease,since:dispatch_tsc,rate,before,cancel:false});
         worked=true;
         }
         Ok(worked)

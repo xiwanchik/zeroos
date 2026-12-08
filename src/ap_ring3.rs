@@ -414,6 +414,15 @@ static RUNTIME_ACTIVE:AtomicUsize=AtomicUsize::new(0);
 // A failed lane parks permanently; retain its first reason without COM1
 // contention. Zero means no AP-side reason was recorded.
 static ELF_ERROR:[AtomicUsize;MAX_CPUS]=[const {AtomicUsize::new(0)};MAX_CPUS];
+// Timestamp completion after restoring the kernel root and storing the exact
+// ACK, immediately before publishing DONE. The qualified QEMU TCG target
+// uses a shared virtual TSC domain; reject backwards/invalid timestamps.
+// Physical multicore clock synchronization is a separate qualification gate.
+static ELF_FINISHED_TSC:[AtomicU64;MAX_CPUS]=[const {AtomicU64::new(0)};MAX_CPUS];
+pub(crate) fn elf_completion_tsc(index:usize)->u64 {
+    if index==0 || index>=MAX_CPUS || ELF_STATE[index].load(Ordering::Acquire)!=ELF_DONE {return 0;}
+    ELF_FINISHED_TSC[index].load(Ordering::Acquire)
+}
 pub(crate) fn record_elf_error(index:usize,code:usize) {
     if let Some(slot)=ELF_ERROR.get(index) {
         let _=slot.compare_exchange(0,code,Ordering::Release,Ordering::Relaxed);
@@ -449,6 +458,7 @@ pub(crate) unsafe fn publish_elf_job(job:ElfJob)->bool {
         if job.key.generation<=previous.key.generation {return false;}
     }
     addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(None);
+    ELF_FINISHED_TSC[index].store(0,Ordering::Relaxed);
     slot.write(Some(job));
     ELF_STATE[index].store(ELF_READY,Ordering::Release);
     true
@@ -656,6 +666,7 @@ pub(crate) unsafe fn run_elf_job(index:usize,id:u8) -> bool {
     let ok=ack.is_some();
     if !ok {record_elf_error(index,101);}
     addr_of_mut!(ELF_ACK).cast::<Option<ElfAck>>().add(index).write(ack);
+    if ok {ELF_FINISHED_TSC[index].store(crate::timer::tsc(),Ordering::Release);}
     ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release);
     ok
 }

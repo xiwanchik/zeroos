@@ -14,7 +14,7 @@ struct Lane {
     saved: UnsafeCell<[u64; 3]>, last: UnsafeCell<[u64; 3]>, slices: UnsafeCell<[u64; 3]>,
     mode: AtomicU64,
     fx: UnsafeCell<[Fx; 3]>, stacks: UnsafeCell<[Stack; 2]>,
-    verified: AtomicU64, owner: AtomicU64,
+    verified: AtomicU64, owner: AtomicU64, error: AtomicU64,
 }
 // All non-atomic fields are touched only on the owning CPU, with IF=0 or in its IRQ.
 unsafe impl Sync for Lane {}
@@ -23,7 +23,7 @@ impl Lane {
         current: AtomicU64::new(0), count: AtomicU64::new(0), done: AtomicU64::new(0), failed: AtomicU64::new(0),
         work_a: AtomicU64::new(0), work_b: AtomicU64::new(0), saved: UnsafeCell::new([0;3]),
         last: UnsafeCell::new([0;3]), slices: UnsafeCell::new([0;3]), mode: AtomicU64::new(0), fx: UnsafeCell::new([const { Fx([0;512]) };3]),
-        stacks: UnsafeCell::new([const { Stack([0;STACK_BYTES]) };2]), verified: AtomicU64::new(0), owner: AtomicU64::new(0),
+        stacks: UnsafeCell::new([const { Stack([0;STACK_BYTES]) };2]), verified: AtomicU64::new(0), owner: AtomicU64::new(0), error: AtomicU64::new(0),
     } }
 }
 const _: () = {
@@ -173,7 +173,9 @@ unsafe fn interval(lane: &Lane, index: usize, id: u8, mode: u64) -> bool {
     asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
     let rate = timer::calibrated_tsc_rate();
     if flags & 0x200 != 0 || rate == 0 || timer::MMIO_BASE == 0
-        || (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8 != id { return false; }
+        || (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8 != id {
+        lane.error.store(100,Ordering::Release); return false;
+    }
     // Drain any pending interrupt from the previous, stopped timer using its
     // previous handler and mapping. No new lane is visible at this point.
     asm!("sti", "nop", "cli", options(nostack));
@@ -189,7 +191,8 @@ unsafe fn interval(lane: &Lane, index: usize, id: u8, mode: u64) -> bool {
     let before: u64;
     asm!("mov {}, rsp", out(reg) before, options(nomem, nostack, preserves_flags));
     if !timer::start_smp_preempt(index,irq) {
-        BY_ID[id as usize].store(0,Ordering::Release); return false;
+        BY_ID[id as usize].store(0,Ordering::Release);
+        lane.error.store(101,Ordering::Release); return false;
     }
     let start=timer::tsc();
     asm!("sti", options(nostack));
@@ -205,10 +208,24 @@ unsafe fn interval(lane: &Lane, index: usize, id: u8, mode: u64) -> bool {
     let after: u64;
     asm!("mov {}, rsp", out(reg) after, options(nomem, nostack, preserves_flags));
     let (irqs,slices)=if mode==1 {(3,[0,1,1])} else {(7,[0,4,2])};
-    before==after && lane.done.load(Ordering::Acquire)==1 && lane.count.load(Ordering::Acquire)==irqs
+    let ok=before==after && lane.done.load(Ordering::Acquire)==1 && lane.count.load(Ordering::Acquire)==irqs
         && lane.current.load(Ordering::Acquire)==0 && lane.failed.load(Ordering::Acquire)==0
         && core::ptr::read_volatile(lane.slices.get())==slices
-        && lane.work_a.load(Ordering::Acquire)>a0 && lane.work_b.load(Ordering::Acquire)>b0
+        && lane.work_a.load(Ordering::Acquire)>a0 && lane.work_b.load(Ordering::Acquire)>b0;
+    if !ok {
+        // Only owner CPU with IF=0 and stopped timer reads its saved state.
+        let mut mask=0x1000u64;
+        if before!=after {mask|=1;}
+        if lane.done.load(Ordering::Acquire)!=1 {mask|=2;}
+        if lane.count.load(Ordering::Acquire)!=irqs {mask|=4;}
+        if lane.current.load(Ordering::Acquire)!=0 {mask|=8;}
+        if lane.failed.load(Ordering::Acquire)!=0 {mask|=16;}
+        if core::ptr::read_volatile(lane.slices.get())!=slices {mask|=32;}
+        if lane.work_a.load(Ordering::Acquire)<=a0 {mask|=64;}
+        if lane.work_b.load(Ordering::Acquire)<=b0 {mask|=128;}
+        lane.error.store(mask,Ordering::Release);
+    }
+    ok
 }
 
 /// Prime all pairs on BSP: both workers are stopped by an actual IRQ, not yield.
@@ -228,17 +245,20 @@ pub unsafe fn run_unified(index: usize,id: u8) -> bool {
     let count=UNIFIED_COUNT.load(Ordering::Acquire) as usize;
     if index>=count || count>MAX_CPUS {return false;}
     let lane=&UNIFIED[index];
-    if lane.verified.compare_exchange(1,3,Ordering::AcqRel,Ordering::Acquire).is_err(){return false;}
+    if lane.verified.compare_exchange(1,3,Ordering::AcqRel,Ordering::Acquire).is_err(){lane.error.store(201,Ordering::Release);return false;}
     let mask=(1u64<<count)-1;
-    if UNIFIED_ARRIVED.fetch_or(1<<index,Ordering::AcqRel)&(1<<index)!=0{return false;}
+    if UNIFIED_ARRIVED.fetch_or(1<<index,Ordering::AcqRel)&(1<<index)!=0{lane.error.store(202,Ordering::Release);return false;}
     let rate=timer::calibrated_tsc_rate(); let start=timer::tsc();
-    if rate==0{return false;}
+    if rate==0{lane.error.store(203,Ordering::Release);return false;}
     while UNIFIED_ARRIVED.load(Ordering::Acquire)!=mask {
-        if timer::tsc().wrapping_sub(start)>rate.saturating_mul(3){return false;}
+        if timer::tsc().wrapping_sub(start)>rate.saturating_mul(3){lane.error.store(204,Ordering::Release);return false;}
         core::hint::spin_loop();
     }
     if !interval(lane,index,id,2){return false;}
     lane.verified.store(2,Ordering::Release); true
+}
+pub(crate) fn unified_error(index:usize)->u64 {
+    UNIFIED.get(index).map_or(0,|lane|lane.error.load(Ordering::Acquire))
 }
 pub fn verify_unified(index: usize,id:u8)->bool {
     UNIFIED.get(index).is_some_and(|lane|lane.verified.load(Ordering::Acquire)==2

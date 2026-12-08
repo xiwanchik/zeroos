@@ -36,9 +36,13 @@ print("SMP diagnostic contract: 28 unique failure codes; existing gates retained
 user = (root / "src/user.rs").read_text()
 runtime = user.split("fn ap_runtime_failure(",1)[1].split("\n}\n",1)[0]
 bsp_codes = [int(x) for x in re.findall(r"Self::ap_runtime_failure\((\d+),", runtime)]
-assert len(bsp_codes) == 22 and set(bsp_codes) == {10,11,12,*range(20,35),40,41,42,43}
+assert len(bsp_codes) == 23 and set(bsp_codes) == {10,11,12,*range(20,36),40,41,42,43}
 assert "AP_RUNTIME_ERROR CODE=" in runtime and " AP_CODE=" in runtime
-assert "wrapping_sub(f.since)>=f.rate.saturating_mul(2)" in runtime
+assert "let limit=f.rate.saturating_mul(2);" in runtime
+assert "observed.wrapping_sub(f.since)>=limit" in runtime
+assert "completed.checked_sub(f.since).is_none_or(|elapsed|elapsed>=limit)" in runtime
+assert "now.checked_sub(completed).is_none()" in runtime
+assert "since:dispatch_tsc,rate,before,cancel:false" in runtime
 assert "consume_elf_ack(key)" in runtime and "self.ap_flight[index]=None" in runtime
 assert runtime.index("consume_elf_ack(key)") < runtime.index("self.ap_flight[index]=None")
 ap = (root / "src/ap_ring3.rs").read_text()
@@ -46,4 +50,31 @@ assert "compare_exchange(0,code,Ordering::Release,Ordering::Relaxed)" in ap
 assert "ELF_ERROR[index].load(Ordering::Acquire)" in ap
 assert "record_elf_error(index,120)" in src
 assert set(map(int,re.findall(r"(?:record_elf_error|runtime_job_failure)\(index,(\d+)\)", ap))) == {100,101,*range(110,118)}
-print("AP runtime diagnostic contract: 22 BSP codes, 11 AP codes; no VM claim")
+print("AP runtime diagnostic contract: 23 BSP codes, 11 AP codes; no VM claim")
+
+# Completion is timed, not the subsequent observation; invalid clock order
+# and late/pending operations still fail. This is a policy model, not TCG.
+def outcome(start,rate,observed,done,now):
+    if done is None:
+        return "pending" if start <= observed < start+rate*2 else "fail"
+    return "accept" if done != 0 and start <= done < start+rate*2 and done <= now else "fail"
+assert outcome(100,10,110,None,110) == "pending"
+assert outcome(100,10,120,None,120) == "fail"
+assert outcome(100,10,150,119,150) == "accept"
+assert outcome(100,10,150,120,150) == "fail"
+assert outcome(100,10,150,121,150) == "fail"
+assert outcome(100,10,150,99,150) == "fail"
+assert outcome(100,10,150,0,150) == "fail"
+assert outcome(100,10,110,115,114) == "fail"
+assert outcome(100,10,110,110,111) == "accept"
+assert outcome(100,10,99,None,99) == "fail"
+assert ap.index("ELF_FINISHED_TSC[index].store(0,Ordering::Relaxed)") < ap.index("ELF_STATE[index].store(ELF_READY,Ordering::Release)")
+assert ap.index("ELF_FINISHED_TSC[index].store(crate::timer::tsc(),Ordering::Release)") < ap.index("ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release)")
+assert runtime.index("let completed=crate::ap_ring3::elf_completion_tsc(index)") < runtime.index("consume_elf_ack(key)")
+assert runtime.index("consume_elf_ack(key)") < runtime.index("AP_RUNTIME_ON_TIME_LATE_POLL PID=")
+preempt=(root/"src/smp_preempt.rs").read_text()
+assert "let mut mask=0x1000u64" in preempt
+assert set(map(int,re.findall(r"mask\|=(\d+);",preempt)))=={1,2,4,8,16,32,64,128}
+assert "SMP_UNIFIED_ERROR CODE=" in src and "SMP_UNIFIED_LANE_ERROR LANE=" in src
+assert set(map(int,re.findall(r"return unified_failure\((\d+),",src)))==set(range(1,10))
+print("AP completion deadline policy: 10 model cases, publication order and unified failure diagnostics; no VM claim")

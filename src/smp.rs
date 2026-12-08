@@ -1000,19 +1000,36 @@ unsafe fn migration_test(ap_count: usize, rate: u64, base: u64) -> bool {
     true
 }
 
+fn unified_failure(code:u64,index:usize,cpus:usize)->bool {
+    serial::line("");
+    serial::write("SMP_UNIFIED_ERROR CODE=");serial::number(code);
+    line(" LANE=",index as u64);
+    for lane in 0..cpus {
+        let detail=smp_preempt::unified_error(lane);
+        if detail!=0 {
+            serial::write("SMP_UNIFIED_LANE_ERROR LANE=");serial::number(lane as u64);
+            line(" DETAIL=",detail);
+        }
+    }
+    false
+}
 unsafe fn unified_test(ap_count: usize,rate:u64,base:u64)->bool {
     let bsp=BSP_ID.load(Ordering::Relaxed) as u8;
     let cpus=ap_count+1;
-    if !smp_preempt::prime_unified(cpus,bsp){return false;}
-    for slot in &SLOTS[..ap_count] {
-        if slot.completed.load(Ordering::Acquire)!=MIGRATE || !post(slot,rate,base,UNIFIED){return false;}
+    if !smp_preempt::prime_unified(cpus,bsp){return unified_failure(1,0,cpus);}
+    for (i,slot) in SLOTS[..ap_count].iter().enumerate() {
+        if slot.completed.load(Ordering::Acquire)!=MIGRATE {return unified_failure(2,i+1,cpus);}
+        if !post(slot,rate,base,UNIFIED){return unified_failure(3,i+1,cpus);}
     }
-    if !smp_preempt::run_unified(0,bsp) || !smp_preempt::verify_unified(0,bsp){return false;}
+    if !smp_preempt::run_unified(0,bsp) {return unified_failure(4,0,cpus);}
+    if !smp_preempt::verify_unified(0,bsp){return unified_failure(5,0,cpus);}
     line("SMP UNIFIED CPU ID: ",bsp as u64);
     for (i,slot) in SLOTS[..ap_count].iter().enumerate(){
         let id=slot.id.load(Ordering::Relaxed) as u8;
-        if id==bsp || !wait(rate,4_000_000,||slot.completed.load(Ordering::Acquire)==UNIFIED)
-            || slot.result.load(Ordering::Relaxed)!=1 || !smp_preempt::verify_unified(i+1,id){return false;}
+        if id==bsp {return unified_failure(6,i+1,cpus);}
+        if !wait(rate,4_000_000,||slot.completed.load(Ordering::Acquire)==UNIFIED) {return unified_failure(7,i+1,cpus);}
+        if slot.result.load(Ordering::Relaxed)!=1 {return unified_failure(8,i+1,cpus);}
+        if !smp_preempt::verify_unified(i+1,id){return unified_failure(9,i+1,cpus);}
         line("SMP UNIFIED CPU ID: ",id as u64);
     }
     line("SMP UNIFIED THREADS: ",(2*cpus) as u64);
