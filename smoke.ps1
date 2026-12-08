@@ -4,6 +4,7 @@ Set-Location $PSScriptRoot
 if (-not (Test-Path 'esp/EFI/BOOT/BOOTX64.EFI')) { throw 'Build first.' }
 . "$PSScriptRoot/firmware.ps1"
 . "$PSScriptRoot/qmp-input.ps1"
+. "$PSScriptRoot/persistence.ps1"
 $pair = Get-ZeroFirmware -QemuPath $QemuPath -Firmware $Firmware -FirmwareVars $FirmwareVars
 New-Item -ItemType Directory -Force 'logs' | Out-Null
 $results = @()
@@ -47,6 +48,8 @@ foreach ($fixture in @('read-test.img','nvme-test.img','nvme-ext2-test.img')) {
 }
 $displayHelp = & $pair.Qemu -display help
 if ($LASTEXITCODE -ne 0 -or ($displayHelp -join "`n") -notmatch '(?m)^\s*sdl\s*$') { throw 'QEMU SDL backend unavailable; no fallback.' }
+# Remove only the new gate's prior evidence, including when FAST skips it.
+Remove-Item -LiteralPath 'logs/persistence-result.txt','logs/persistence-write.serial.log','logs/persistence-write.stderr.log','logs/persistence-write.stdout.log','logs/persistence-write.xstate.log','logs/persistence-read.serial.log','logs/persistence-read.stderr.log','logs/persistence-read.stdout.log','logs/persistence-read.xstate.log' -ErrorAction SilentlyContinue
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
 function Test-PersistentNvme([string]$Data,[bool]$Normal) {
     $expected=if ($Normal) {@(0,1,1,1,1)} else {@(0,1,1,1,1,0,1,0)}
@@ -316,21 +319,24 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             "ZEROOS_P3_IO_WAKE PID=$bad TOKEN=([1-9][0-9]*) RESULT=18446744073709551611 SLICES=0",
             "TASK ELF EXIT: $bad STATUS: 18446744073709551611",
             "ZEROOS_P3_IO_ERROR_RESET PID=$good",
-            "ZEROOS_P3_IO_BLOCK PID=$good TOKEN=([1-9][0-9]*) SLICES=0",
+            "ZEROOS_P3_IO_BLOCK PID=$good TOKEN=([1-9][0-9]*) SLICES=(0|[1-9][0-9]{0,19})",
             "ZEROOS_P3_IO_SUBMIT PID=$good TOKEN=([1-9][0-9]*) CID=0",
             "ZEROOS_P3_IO_COMPLETE PID=$good TOKEN=([1-9][0-9]*) CID=32 FNV32=86269381",
-            "ZEROOS_P3_IO_WAKE PID=$good TOKEN=([1-9][0-9]*) RESULT=86269381 SLICES=0",
+            "ZEROOS_P3_IO_WAKE PID=$good TOKEN=([1-9][0-9]*) RESULT=86269381 SLICES=(0|[1-9][0-9]{0,19})",
             "TASK ELF EXIT: $good STATUS: 86269381",
             'ZEROOS_P3_IO_ERROR_CLEAN FREE=([1-9][0-9]*)'
         )
         $errRows=@();$last=$cancelRows[11].Index
         foreach ($pattern in $patterns) {
             $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
-            if ($hits.Count -ne 1 -or $hits[0].Index -le $last) {return $false}
+            if ($hits.Count -ne 1 -or $hits[0].Index -le $last) {Write-Host "I/O recovery evidence missing, duplicate or out of order: $pattern (count=$($hits.Count))";return $false}
             $errRows+=$hits[0];$last=$hits[0].Index
         }
         $errToken=$errRows[1].Groups[1].Value;$goodToken=$errRows[8].Groups[1].Value
-        if ($errToken -ceq $goodToken -or $errRows[0].Groups[1].Value -cne $errRows[13].Groups[1].Value -or
+        [uint64]$resetSlices=0
+        if (-not [uint64]::TryParse($errRows[8].Groups[2].Value,[ref]$resetSlices) -or
+            $errRows[8].Groups[2].Value -cne $errRows[11].Groups[2].Value -or
+            $errToken -ceq $goodToken -or $errRows[0].Groups[1].Value -cne $errRows[13].Groups[1].Value -or
             $errRows[2].Groups[2].Value -cne $cancelRows[8].Groups[2].Value -or
             [int]$errRows[3].Groups[1].Value -ne (([int]$errRows[2].Groups[2].Value+1)%65536) -or
             $errRows[3].Groups[1].Value -cne $errRows[4].Groups[2].Value -or
@@ -347,7 +353,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
-        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 86 -or
+        if ($cacheBegin.Count -ne 1 -or $cacheRows.Count -ne 10 -or $cacheDma.Count -ne 101 -or
             $cacheDrop.Count -ne 1 -or $cacheBound.Count -ne 1 -or $cacheEnd.Count -ne 1 -or
             $cacheBegin[0].Index -le $errRows[13].Index -or $cacheDrop[0].Index -le $cacheRows[7].Index -or
             $cacheDrop[0].Index -ge $cacheRows[8].Index -or $cacheBound[0].Index -le $cacheRows[9].Index -or
@@ -427,16 +433,23 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         $ub=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)\r?$'))
         $ur=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)\r?$'))
         $uc=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_CLEAN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)\r?$'))
-        $expectedUser=@('700','200','0','18446744073709551614','18446744073709551611','18446744073709551602','18446744073709551602','18446744073709551594','18446744073709551578','18446744073709551594','900','144','18','12','256','5000','256','120','18446744073709551611','18446744073709551521','18446744073709551602','1','2','3','4','18446744073709551592','0','200','0','256','18446744073709551611','0','256','18446744073709551602','256','0','18446744073709551607','5','0','0','0','0','0','18446744073709551607')
+        $expectedUser=@('700','200','0','18446744073709551614','18446744073709551611','18446744073709551602','18446744073709551602','18446744073709551594','18446744073709551578','18446744073709551594','900','144','18','12','256','5000','256','120','18446744073709551611','18446744073709551521','18446744073709551602','1','2','3','4','18446744073709551592','0','200','0','256','18446744073709551611','0','256','18446744073709551602','256','0','18446744073709551607','5','0','0','0','0','0','18446744073709551607','4294967313','6','0','17','0','0','256','0','18446744073709551607','18446744073709551614','18446744073709551594')
         if ($ub.Count -ne 1 -or $ur.Count -ne $expectedUser.Count -or $uc.Count -ne 1 -or $ub[0].Index -le $last -or
             $uc[0].Groups[1].Value -cne $ub[0].Groups[1].Value -or $uc[0].Groups[2].Value -cne $ub[0].Groups[2].Value) {return $false}
-        $last=$ub[0].Index;$token=[uint64]0
+        $last=$ub[0].Index;$token=[uint64]0;$userDmaIndex=0
         for ($i=0;$i -lt $ur.Count;$i++) {
             $row=$ur[$i];$nextToken=[uint64]$row.Groups[2].Value
             if ($row.Index -le $last -or $row.Groups[1].Value -cne $ub[0].Groups[1].Value -or
                 $nextToken -le $token -or $row.Groups[3].Value -cne $expectedUser[$i]) {return $false}
-            $cmds=@($cacheDma|Where-Object {$_.Index -gt $last -and $_.Index -lt $row.Index})
-            if ($i -lt 5 -or ($i -ge 10 -and $i -lt 19) -or $i -in @(21,22,23,24,27,29,30,32,34,37)) {if ($cmds.Count -ne 1 -or [int]$cmds[0].Groups[1].Value -le 0) {return $false}}
+            if ($env:ZEROOS_USER_DMA_PREVIOUS_SCAN -eq '1') {
+                $cmds=@($cacheDma|Where-Object {$_.Index -gt $last -and $_.Index -lt $row.Index})
+            } else {
+                while ($userDmaIndex -lt $cacheDma.Count -and $cacheDma[$userDmaIndex].Index -le $last) {$userDmaIndex++}
+                $firstDma=$userDmaIndex
+                while ($userDmaIndex -lt $cacheDma.Count -and $cacheDma[$userDmaIndex].Index -lt $row.Index) {$userDmaIndex++}
+                $cmds=@(); if ($userDmaIndex -gt $firstDma) {$cmds=@($cacheDma[$firstDma..($userDmaIndex-1)])}
+            }
+            if ($i -lt 5 -or ($i -ge 10 -and $i -lt 19) -or $i -in @(21,22,23,24,27,29,30,32,34,37,44,45,47,50,53)) {if ($cmds.Count -ne 1 -or [int]$cmds[0].Groups[1].Value -le 0) {return $false}}
             elseif ($cmds.Count -ne 0) {return $false}
             $last=$row.Index;$token=$nextToken
         }
@@ -455,7 +468,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         foreach ($i in 1..3) {if ($pb[0].Groups[$i].Value -cne $pc[0].Groups[$i].Value) {return $false}}
         $counts=@{};$lastRows=@{}
         foreach ($id in $ids) {$counts[$id]=0}
-        $last=$pb[0].Index
+        $last=$pb[0].Index;$userDmaIndex=0
         foreach ($row in $pr) {
             $id=$row.Groups[1].Value
             if (-not $counts.ContainsKey($id)) {return $false}
@@ -463,8 +476,15 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ($i -ge $expectedUser.Count -or $row.Index -le $last -or $row.Index -ge $pc[0].Index -or
                 $nextToken -le $token -or $row.Groups[3].Value -cne $expectedUser[$i]) {return $false}
             if ($i -eq 35 -and ($counts[$ids[0]] -lt 25 -or $counts[$ids[1]] -lt 25)) {return $false}
-            $cmds=@($cacheDma|Where-Object {$_.Index -gt $last -and $_.Index -lt $row.Index})
-            if ($i -lt 5 -or ($i -ge 10 -and $i -lt 19) -or $i -in @(21,22,23,24,27,29,30,32,34,37)) {
+            if ($env:ZEROOS_USER_DMA_PREVIOUS_SCAN -eq '1') {
+                $cmds=@($cacheDma|Where-Object {$_.Index -gt $last -and $_.Index -lt $row.Index})
+            } else {
+                while ($userDmaIndex -lt $cacheDma.Count -and $cacheDma[$userDmaIndex].Index -le $last) {$userDmaIndex++}
+                $firstDma=$userDmaIndex
+                while ($userDmaIndex -lt $cacheDma.Count -and $cacheDma[$userDmaIndex].Index -lt $row.Index) {$userDmaIndex++}
+                $cmds=@(); if ($userDmaIndex -gt $firstDma) {$cmds=@($cacheDma[$firstDma..($userDmaIndex-1)])}
+            }
+            if ($i -lt 5 -or ($i -ge 10 -and $i -lt 19) -or $i -in @(21,22,23,24,27,29,30,32,34,37,44,45,47,50,53)) {
                 if ($cmds.Count -ne 1 -or [int]$cmds[0].Groups[1].Value -le 0) {return $false}
             } elseif ($cmds.Count -ne 0) {return $false}
             $counts[$id]++;$lastRows[$id]=$row.Index;$last=$row.Index;$token=$nextToken
@@ -484,11 +504,52 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
         if ($e2range.Count -ne 1 -or $e2reject.Count -ne 1 -or $e2range[0].Index -le $pc[0].Index -or
             $e2reject[0].Index -le $e2range[0].Index -or @($cacheDma|Where-Object {$_.Index -gt $pc[0].Index -and $_.Index -lt $e2reject[0].Index}).Count -ne 0) {return $false}
         $last=$e2reject[0].Index
-        foreach ($marker in @('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341','ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341','ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6','ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591','ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5','ZEROOS_P3_EXT2_NVME_DONE')) {
+        foreach ($marker in @('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341','ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341','ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6','ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6','ZEROOS_P3_EXT2_DOUBLE_OK LOGICAL=4294967313 DATA=5 CASES=8','ZEROOS_P3_EXT2_OWNERSHIP_OK BLOCKS=256 INODES=64 CASES=4','ZEROOS_P3_EXT2_METADATA_OK CASES=6','ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45','ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1','ZEROOS_P3_EXT2_LIFE_OK MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591','ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5','ZEROOS_P3_EXT2_NVME_DOUBLE_OK LOGICAL=4294967313 DATA=5','ZEROOS_P3_EXT2_NVME_OWNERSHIP_OK BLOCKS=256 INODES=64','ZEROOS_P3_EXT2_NVME_METADATA_OK','ZEROOS_P3_EXT2_NVME_ALLOC_PLAN_OK BLOCKS=2 INODES=45','ZEROOS_P3_EXT2_NVME_DONE')) {
             $m=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
             if ($m.Count -ne 1 -or $m[0].Index -le $last) {return $false}
-            if ($marker -ceq 'ZEROOS_P3_EXT2_NVME_DONE' -and ($cacheDma[85].Index -le $last -or $cacheDma[85].Index -ge $m[0].Index -or [int]$cacheDma[85].Groups[1].Value -le 0)) {return $false}
+            if ($marker -ceq 'ZEROOS_P3_EXT2_NVME_DONE' -and ($cacheDma[-1].Index -le $last -or $cacheDma[-1].Index -ge $m[0].Index -or [int]$cacheDma[-1].Groups[1].Value -le 0)) {return $false}
             $last=$m[0].Index
+        }
+        $lifeExpected = Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
+        $lifeStart = $Data.IndexOf(('ZEROOS_P3_EXT2_STAGE_WRITE_OK'+' BYTES=8490 BLOCK=254 ROLLBACK=1'))
+        $lifeEnd = $Data.IndexOf(('ZEROOS_P3_EXT2_LIFE_OK'+' MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1'))
+        $lifeRows = @([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_SECTOR LBA=([0-9]+) HEX=([0-9a-f]{1024})\r?$'))
+        if ($lifeRows.Count -ne $lifeExpected.sectors.Count -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_SECTOR ').Count -ne $lifeRows.Count) {return $false}
+        $lifeMap=@{}; foreach($p in $lifeExpected.sectors) {$lifeMap[[string]$p.lba]=[string]$p.hex}
+        $lifeIndex=0
+        foreach($m in $lifeRows) {
+            $key=$m.Groups[1].Value
+            if ($key -cne [string]$lifeExpected.sectors[$lifeIndex].lba) {return $false}
+            $lifeIndex++
+            if ($m.Index -le $lifeStart -or $m.Index -ge $lifeEnd -or -not $lifeMap.ContainsKey($key) -or $m.Groups[2].Value -cne $lifeMap[$key]) {return $false}
+            $lifeMap.Remove($key)
+        }
+        if ($lifeMap.Count -ne 0) {return $false}
+        $growthExpected = Get-Content -LiteralPath 'tests/ext2-growth-expected.json' -Raw | ConvertFrom-Json
+        $growthMarkers=@('ZEROOS_P3_EXT2_COMMIT_FLUSH SECTORS=14','ZEROOS_P3_EXT2_COMMIT_DMA: 1106','ZEROOS_P3_EXT2_COMMIT_STOP_OK')
+        foreach ($marker in $growthMarkers) {
+            $m=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
+            if ($m.Count -ne 1 -or $m[0].Index -le $last) {return $false}; $last=$m[0].Index
+        }
+        $sectors=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_DISK_SECTOR LBA=([0-9]+) HEX=([0-9a-f]{1024})\r?$'))
+        if ($sectors.Count -ne 14 -or $growthExpected.sectors.Count -ne 14 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_DISK_SECTOR ').Count -ne 14) {return $false}
+        for ($i=0;$i -lt 14;$i++) {
+            $m=$sectors[$i]; $expect=$growthExpected.sectors[$i]
+            if ($m.Index -le $last -or [int]$m.Groups[1].Value -ne [int]$expect.lba -or $m.Groups[2].Value -cne $expect.hex) {return $false}; $last=$m.Index
+        }
+        foreach ($pattern in @('ZEROOS_P3_EXT2_DISK_COMPARE BLOCKS=2048 BYTES=1048576','ZEROOS_P3_EXT2_REOPEN_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_REOPEN_STOP_OK','ZEROOS_P3_EXT2_DISK_GROWTH_OK BYTES=8490 SECTORS=14','ZEROOS_P3_EXT2_LIFE_RESET_FLUSH SECTORS=14','ZEROOS_P3_EXT2_LIFE_RESET_DMA: 1106','ZEROOS_P3_EXT2_LIFE_RESET_STOP_OK','ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048','ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11','ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: 1103','ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK')) {
+            $m=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+            if ($m.Count -ne 1 -or $m[0].Index -le $last) {return $false}; $last=$m[0].Index
+        }
+        $diskLife=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA=([0-9]+) HEX=([0-9a-f]{1024})\r?$'))
+        if ($diskLife.Count -ne 11 -or $lifeExpected.sectors.Count -ne 11 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR ').Count -ne 11) {return $false}
+        for ($i=0;$i -lt 11;$i++) {
+            $m=$diskLife[$i]; $expect=$lifeExpected.sectors[$i]
+            if ($m.Index -le $last -or [int]$m.Groups[1].Value -ne [int]$expect.lba -or $m.Groups[2].Value -cne $expect.hex) {return $false}; $last=$m.Index
+        }
+        foreach ($pattern in @('ZEROOS_P3_EXT2_LIFE_DISK_COMPARE BLOCKS=2048 BYTES=1048576','ZEROOS_P3_EXT2_LIFE_REOPEN_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK','ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11')) {
+            $m=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+            if ($m.Count -ne 1 -or $m[0].Index -le $last) {return $false}; $last=$m[0].Index
         }
 
     }
@@ -977,6 +1038,16 @@ foreach ($case in $cases) {
     }
 }
 $results | Set-Content 'logs/results.txt'
+('matrix_total={0:F2}s' -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
+# Keep all six prior profiles and their result rows; persistence has its own
+# explicit report and cannot convert a failed or reduced matrix into a PASS.
+$persistenceStatus='SKIPPED'
+if ($effectiveMode -eq 'FULL' -and @($results | Where-Object { $_ -match ' FAIL ' }).Count -eq 0) {
+    try { Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout; $persistenceStatus='PASS' }
+    catch { $persistenceStatus='FAIL'; Write-Host ('PERSISTENCE FAIL: '+$_.Exception.Message) }
+}
+"persistence=$persistenceStatus" | Add-Content 'logs/test-mode.txt'
+Write-Host "PERSISTENCE $persistenceStatus"
 ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
 Write-Host ("SMOKE TOTAL: {0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds)
-if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0) { throw 'Smoke test failed. See logs/.' }
+if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }

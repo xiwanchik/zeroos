@@ -5,20 +5,14 @@
 # [op, offset, destination, length, path length, up to 40 path bytes].
 .macro path label
     lea rsi,[rip+\label]
-    lea rdi,[rbx+40]
     lea rax,[rip+\label\()_end]
     sub rax,rsi
     mov ecx,eax
-    mov [rbx+32],rcx
-    cld
-    rep movsb
+    call copy_path
 .endm
 .macro sysret result
-    mov rdx,rbx
-    mov eax,0x5b02
-    int 0x80
-    cmp rax,\result
-    jne fail
+    mov r13,\result
+    call expect_result
 .endm
 .macro fill
     mov rdi,r12
@@ -84,13 +78,9 @@
     sysret \result
 .endm
 .macro fd_read id,result
-    fill
-    mov qword ptr [rbx],4
-    mov qword ptr [rbx+8],\id
-    mov [rbx+16],r12
-    mov qword ptr [rbx+24],256
-    mov qword ptr [rbx+32],0
-    sysret \result
+    mov r14,\id
+    mov r13,\result
+    call read_descriptor
 .endm
 _start:
     sub rsp,512
@@ -258,6 +248,38 @@ check_data:
     fd_request 6,4,0,0,0
     fd_request 6,5,0,0,0
     fd_request 6,1,0,0,-9
+    # User-mode access to the actual ext2 partition, including the 64-bit tail.
+    mov qword ptr [rbx],0
+    mov qword ptr [rbx+8],0
+    mov qword ptr [rbx+16],0
+    mov qword ptr [rbx+24],0
+    path ext2_double
+    mov rdx,rbx
+    mov eax,0x5b02
+    int 0x80
+    movabs rcx,4294967313
+    cmp rax,rcx
+    jne fail
+    open_fd ext2_double,6
+    mov qword ptr [rbx],5
+    mov qword ptr [rbx+8],6
+    movabs rax,4294967296
+    mov [rbx+16],rax
+    mov qword ptr [rbx+24],0
+    mov qword ptr [rbx+32],0
+    sysret 0
+    fd_read 6,17
+    patterned 0,37,19,17
+    fd_read 6,0
+    patterned 0,0,0,0
+    fd_request 5,6,0,0,0
+    fd_read 6,256
+    patterned 0,0,0,256
+    fd_request 6,6,0,0,0
+    fd_read 6,-9
+    patterned 0,0,0,0
+    stat_path ext2_missing,-2
+    stat_path ext2_invalid,-22
     # Descriptor 2 is deliberately left open for automatic task cleanup.
     mov edx,77
     jmp done
@@ -267,6 +289,26 @@ done:
     mov eax,60
     int 0x80
     ud2
+read_descriptor:
+    fill
+    mov qword ptr [rbx],4
+    mov [rbx+8],r14
+    mov [rbx+16],r12
+    mov qword ptr [rbx+24],256
+    mov qword ptr [rbx+32],0
+expect_result:
+    mov rdx,rbx
+    mov eax,0x5b02
+    int 0x80
+    cmp rax,r13
+    jne fail
+    ret
+copy_path:
+    lea rdi,[rbx+40]
+    mov [rbx+32],rcx
+    cld
+    rep movsb
+    ret
 good: .ascii "/nvme/hello.txt"
 good_end:
 missing: .ascii "/nvme/missing.txt"
@@ -291,3 +333,10 @@ exfat_bad: .ascii "/exfat/broken.bin"
 exfat_bad_end:
 unknown: .ascii "/unknown/hello.txt"
 unknown_end:
+
+ext2_double: .ascii "/ext2/games/data/double.bin"
+ext2_double_end:
+ext2_missing: .ascii "/ext2/games/data/absent.bin"
+ext2_missing_end:
+ext2_invalid: .ascii "/ext2/games/../double.bin"
+ext2_invalid_end:

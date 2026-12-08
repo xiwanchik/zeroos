@@ -28,7 +28,7 @@ for v in read(293)[:64]:h=((h^v)*16777619)&0xffffffff
 assert h==1510907785
 s=(r/'src/nvme.rs').read_text();f=(r/'src/fat16.rs').read_text();t=(r/'src/terminal.rs').read_text()
 assert 'write_target:u64::MAX' in s and 'self.with_device_mode(u64::MAX,operation)' in s
-assert 'if self.cache.is_some() || lba!=self.write_target || count!=1' in s and 'self.with_device_mode(NOTE_LBA' in s
+assert 'if self.cache.is_some() || !permitted || count!=1' in s and 'self.with_device_mode(NOTE_LBA' in s
 w=s[s.index('fn save_note_inner'):]
 assert w.index('note_target(disk)')<w.index('disk.write_blocks(NOTE_LBA,1,expected)')<w.index('disk.flush()')<w.index('self.with_device(|disk|')<w.index('v.read("/nvme/SAVE.TXT"')
 assert 'if a!=b' in f and 'next==100' in f and 'root[192..]' in f
@@ -39,3 +39,5 @@ for n in ('smoke.py','smoke.ps1'):
 for n in ('qmp-input.ps1','tests/qmp_input.py'):
     x=(r/n).read_text();assert x.index('FILE_SAVE_SELF_TEST_OK')<x.index('STORAGE LIVE READ: /nvme/save.txt')<x.index('STORAGE_LIVE_REFRESH_OK')
 print('PASS: independent preallocated FAT16 file, mirrored allocation, overwrite/invalid input model, scoped write and VFS reread contract')
+
+assert "else {lba==self.write_target}" in s and "crate::ext2::fixture_write_allowed(lba)" in s

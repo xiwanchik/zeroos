@@ -34,8 +34,11 @@ pub(crate) fn split(path: &str) -> Result<(&str, &str), Error> {
     if !valid_mount(mount) || !valid_component(name) { return Err(Error::Path); }
     Ok((mount, name))
 }
-// Keep the legacy/user-ABI split flat. Only explicitly opted-in mounts accept
-// nested paths via the bounded internal VFS API.
+// Keep legacy mounts flat; the user API explicitly opts ext2 into nested paths.
+pub(crate) fn split_user(path:&str)->Result<(&str,&str),Error>{
+    if path.starts_with("/ext2/"){split_internal(path)}else{split(path)}
+}
+// Only explicitly opted-in mounts accept nested paths via the internal VFS API.
 pub(crate) fn valid_relative(name:&str)->bool{
     name.len()<=255 && name.split('/').count()<=4 && name.split('/').all(valid_component)
 }

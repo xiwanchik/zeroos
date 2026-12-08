@@ -47,5 +47,5 @@ for b in data:h=((h^b)*16777619)&0xffffffff
 assert h==3103856341
 assert u32(38*B+4)&65535==4096 and u32(37*B+12)==12 and u32(inode(13)+44)==38 and u32(p+40)==40
 s=(r/'src/ext2.rs').read_text()
-for t in ('MAX_DIR_BLOCKS:usize=4','for &block in &root.blocks[..root.used]','dir_blocks[..seen_blocks].contains','nested_volume_probe(&mut fs)?','for fault in 1..=4','v.position(other)!=Ok(0)','v.position(h)!=Ok(49389)'):assert t in s
+for t in ('MAX_DIR_BLOCKS:usize=4','for &block in &root.blocks[..root.used]','inode.references(&dir_blocks[..seen_blocks])','nested_volume_probe(&mut fs)?','for fault in 1..=4','v.position(other)!=Ok(0)','v.position(h)!=Ok(49389)'):assert t in s
 print('PASS: exact multi-block nested NVMe partition, allocation/link counts, both old files, new file, and fault sites')

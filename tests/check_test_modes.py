@@ -51,7 +51,7 @@ def digest(path,blob):
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
-assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","src/ext2.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img","fixtures/ext2-indirect.img","fixtures/ext2-groups.img","fixtures/ext2-nested.img","fixtures/ext2-nvme-nested.img","fixtures/ext2-nvme-bulk.img","fixtures/ext2-nvme-sparse.img"}
+assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","apps/file_mutation.S","apps/file_mutation.elf","src/ext2.rs","src/ext2_lifecycle.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img","fixtures/ext2-indirect.img","fixtures/ext2-groups.img","fixtures/ext2-nested.img","fixtures/ext2-nvme-nested.img","fixtures/ext2-nvme-bulk.img","fixtures/ext2-nvme-sparse.img","fixtures/ext2-nvme-double.img"}
 assert not set(manifest)-set(actual)
 assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
@@ -336,7 +336,7 @@ for marker in ('ZEROOS_P3_CACHE_BEGIN CID=','ZEROOS_P3_CACHE_READ INDEX=','ZEROO
 assert "cache:Option<&'a mut [CacheEntry;CACHE_SLOTS]>" in nvme
 assert 'let cached=persistent && trace;' in nvme and 'if cached {backend.cache=Some(&mut self.cache);}' in nvme
 assert 'backend.logical_reads==backend.commands+backend.cache_hits' in nvme
-assert 'if self.cache.is_some() || lba!=self.write_target' in nvme
+assert 'if self.cache.is_some() || !permitted' in nvme
 assert 'ZEROOS_P3_VFS_CACHE REQUESTS=' in nvme and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in s and 'ZEROOS_P3_VFS_CACHE REQUESTS=' in linux
 # P3.6c actual scratch write/flush/stop, cold miss and warm hit.
 assert 'self.with_session(SCRATCH_LBA,false,false' in nvme
@@ -389,7 +389,7 @@ assert 'fn file_stack_alias(' in user and 'offset.checked_add(len)?>4096' in use
 assert 'storage.user_file_at(path,op==1,offset,&mut bounce[..len as usize])' in user
 assert 'fn user_file_at(' in nvme and 'tasks.service_file_probe(storage)' in terminal
 assert 'file_stack_alias(space,ptr,40+path_len)' in user and 'path_len>40' in user
-assert 'matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat")' in user
+assert 'matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat"|"ext2")' in user
 assert 'i<5 or 10<=i<19' in linux and '$i -ge 10 -and $i -lt 19' in s
 for marker in ('ZEROOS_P3_USER_FILE_BEGIN','ZEROOS_P3_USER_FILE_RET','ZEROOS_P3_USER_FILE_CLEAN'):
     assert marker in user+terminal and marker in s and marker in linux
@@ -398,7 +398,7 @@ assert 'ZEROOS_P3_USER_FILE_REAP PID=' in user and 'ZEROOS_P3_USER_FILE_REAP PID
 # P3.8d: two isolated live file tasks, both fully exercised and reaped.
 assert 'spawn_file_pair' in user and 'tasks.spawn_file_pair(frames)' in terminal
 assert 'first.process.space.root==second.process.space.root' in user
-assert '$cacheDma.Count -ne 86' in s and 'len(dma)==86' in linux
+assert '$cacheDma.Count -ne 101' in s and 'len(dma)==101' in linux
 for marker in ('ZEROOS_P3_FILE_PAIR_BEGIN','ZEROOS_P3_FILE_PAIR_RET','ZEROOS_P3_FILE_PAIR_REAP','ZEROOS_P3_FILE_PAIR_CLEAN'):
     assert marker in user+terminal and marker in s and marker in linux
 # Ordinary ELF jobs must remain admissible after the two live SMP probe rounds.
@@ -433,3 +433,5 @@ changed=dict(actual);changed.pop('src/smp.rs');assert choose('SMART',changed)=='
 assert "return 'FULL'" in p and 'Core file inventory changed' in p
 for m in ('FAST','SMART','FULL'):assert f'-TestMode {m}' in (r/(m+'.cmd')).read_text()
 print('PASS: mode policy model, 420 full / 320 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
+
+assert "else {lba==self.write_target}" in nvme and "crate::ext2::fixture_write_allowed(lba)" in nvme

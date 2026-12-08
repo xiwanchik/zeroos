@@ -1,0 +1,132 @@
+"""Static source/ELF and strict CPL3 persistence evidence model; not VM execution."""
+from pathlib import Path
+import hashlib, re, struct, subprocess, sys, tempfile, zipfile
+from check_ext2_persistence import START, WRITE, SECTORS, END, valid as disk_valid, expected
+from check_ext2_lifecycle import BASE, SPEC
+import json
+ROOT=Path(__file__).resolve().parents[1]
+PREFIX='ZEROOS_P3_USER_MUTATION_'
+RESULTS=[-14,-22,-14,-22,24,-1]
+
+def valid(text,phase):
+    if not disk_valid(text,phase):return False
+    rows=list(re.finditer(r'(?m)^'+PREFIX+r'[^\r\n]*',text))
+    if phase=='read':return not rows
+    if len(rows)!=9:return False
+    begin=re.fullmatch(PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)',rows[0][0])
+    if not begin:return False
+    pid,free=begin.groups()
+    def one(pattern):
+        matches=list(re.finditer(r'(?m)^'+pattern+r'\r?$',text))
+        return matches[0] if len(matches)==1 else None
+    ready=one('ZEROOS_KERNEL_READY');base=one(WRITE[0]);stop=one(END[-1]);done=one('ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
+    if not (ready and base and stop and done):return False
+    # PID reuse during boot is legal; retain absolute indices in this lifetime.
+    blocks=[m for m in re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text) if m.start()>rows[0].start()]
+    exits=[m for m in re.finditer(r'(?m)^TASK ELF EXIT: '+pid+r' STATUS: ([0-9]+)\r?$',text) if m.start()>rows[0].start()]
+    exit=exits[0] if len(exits)==1 else None
+    if len(blocks)!=6 or not exit or exit[1]!='77' or rows[0].start()<=ready.start():return False
+    last=0
+    for i,result in enumerate(RESULTS):
+        row=rows[i+1];m=re.fullmatch(PREFIX+r'RET PID='+pid+r' TOKEN=([1-9][0-9]*) RESULT='+str(result%(1<<64)),row[0])
+        if not m or not last<int(m[1])<1<<64:return False
+        last=int(m[1])
+        if not rows[i].start()<blocks[i].start()<row.start():return False
+        if i<4 and row.start()>=base.start():return False
+        if i==4 and not (blocks[i].start()<base.start() and row.start()>stop.start()):return False
+    return (rows[7][0]==PREFIX+'REAP PID='+pid+' HANDLES=0' and rows[8][0]==PREFIX+'CLEAN PID='+pid+' FREE='+free
+        and rows[6].start()<exit.start()<rows[7].start() and rows[8].start()<done.start())
+
+def static():
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'file_mutation.o';elf=Path(td)/'file_mutation.elf'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(ROOT/'apps/file_mutation.S'),'-o',str(obj)],check=True)
+        subprocess.run(['ld.lld','-m','elf_x86_64','-z','max-page-size=4096','-T',str(ROOT/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
+        raw=elf.read_bytes();assert raw==(ROOT/'apps/file_mutation.elf').read_bytes()
+        assert raw[:9]==b'\x7fELF\x02\x01\x01\x00\x00' and struct.unpack_from('<Q',raw,24)[0]==0x400000000000
+        typ,flags,off,va,pa,size,mem,align=struct.unpack_from('<IIQQQQQQ',raw,64)
+        assert (typ,flags,off,va,pa,align)==(1,5,4096,0x400000000000,0x400000000000,4096) and 0<size<=mem<=4096
+        print(f'PASS: independently rebuilt mutation ELF, RX payload {size} bytes')
+    user=(ROOT/'src/user.rs').read_text();terminal=(ROOT/'src/terminal.rs').read_text();nvme=(ROOT/'src/nvme.rs').read_text();ext=(ROOT/'src/ext2.rs').read_text();life=(ROOT/'src/ext2_lifecycle.rs').read_text();ps=(ROOT/'persistence.ps1').read_text()
+    assert user.count('file_mutation:None')==2 and user.count('file_mutation=Some(false)')==1
+    assert 'include_bytes!("../apps/file_mutation.elf")' in user
+    assert 'if !matches!(op,0|1|3|4|5|6) {return -38;}' in user
+    h=user.split('fn serve_mutation_request(',1)[1].split('fn finished(',1)[0]
+    order=['if *committed','file_stack_alias(space,ptr,64)','word(0)!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','*committed=true','storage.ext2_user_mutation(&payload)']
+    at=0
+    for token in order:at=h.index(token,at)+len(token)
+    assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user and 't.file_mutation!=Some(false)' in user
+    assert 'if !diagnostic || storage.async_active()' in terminal and 'tasks.spawn_file_mutation(frames)' in terminal
+    assert 'commit_fixture_lifecycle_payload(disk,payload)' in nvme and 'lifecycle_stage_payload(&mut stage,payload)' in ext
+    assert 'stage.life_transaction_payload(payload)' in ext and 'self.life_sequence(data)' in life
+    assert 'self.life_create(dir,"draft.bin",false,data)' in life
+    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 9' in ps and '$blocks.Count -ne 6' in ps
+    print('PASS: capability, private stack copying, one-shot admission, actual payload propagation, host task evidence (static)')
+
+def model():
+    pid='1099';free='12345';rows=START+[PREFIX+f'BEGIN PID={pid} FREE={free}']
+    for i,r in enumerate(RESULTS):
+        rows.append(('zero> ' if i==0 else '')+f'TASK BLOCK: {pid}')
+        if i==4:rows+=WRITE+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
+        rows.append(PREFIX+f'RET PID={pid} TOKEN={100+i*2} RESULT={r%(1<<64)}')
+    rows += [f'TASK ELF EXIT: {pid} STATUS: 77',PREFIX+f'REAP PID={pid} HANDLES=0',PREFIX+f'CLEAN PID={pid} FREE={free}','ZEROOS_P3_EXT2_PERSIST_WRITE_OK']
+    assert valid('\n'.join(rows),'write') and valid('\r\n'.join(rows),'write')
+    n=0
+    for i in range(len(rows)):
+        for bad in [rows[:i]+rows[i+1:],rows[:i]+[rows[i]]+rows[i:]]+([rows[:i]+[rows[i+1],rows[i]]+rows[i+2:]] if i+1<len(rows) else []):
+            # Some adjacent swaps remain legal if they do not cross checked evidence boundaries.
+            if valid('\n'.join(bad),'write'):
+                raise AssertionError(('accepted structural mutation',i,rows[i][:100]))
+            n+=1
+    log='\n'.join(rows)
+    for old,new in [('TOKEN=102','TOKEN=100'),('TOKEN=102','TOKEN=18446744073709551616'),('RESULT=24','RESULT=25'),('HANDLES=0','HANDLES=1'),('CLEAN PID=1099 FREE=12345','CLEAN PID=1099 FREE=12344'),('STATUS: 77','STATUS: 1'),('RET PID=1099 TOKEN=102','RET PID=1000 TOKEN=102')]:
+        assert not valid(log.replace(old,new),'write');n+=1
+    read=START+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]+['ZEROOS_P3_EXT2_PERSIST_READ_OK']
+    assert valid('\n'.join(read),'read');assert not valid('\n'.join(read+[rows[2]]),'read');n+=1
+    # Same PID before admission must not be attributed to this task.
+    boot=START[:1]+[f'TASK BLOCK: {pid}',f'TASK ELF EXIT: {pid} STATUS: 1']+rows[1:]
+    assert valid('\n'.join(boot),'write') and valid('\r\n'.join(boot),'write')
+    for extra in (f'TASK BLOCK: {pid}',f'TASK ELF EXIT: {pid} STATUS: 77'):
+        assert not valid('\n'.join(boot[:5]+[extra]+boot[5:]),'write');n+=1
+        assert not valid('\n'.join(boot+[extra]),'write');n+=1
+    print(f'PASS: synthetic mutation evidence rejects {n} malformed variants; pre-admission PID reuse accepted')
+
+def replay_prior(path):
+    spec=json.loads(SPEC.read_text());base=BASE.read_bytes()
+    with zipfile.ZipFile(path) as z:
+        for phase in ('write','read'):
+            name=next(n for n in z.namelist() if n.replace('\\','/').endswith('/persistence-'+phase+'.serial.log'))
+            text=z.read(name).decode();assert disk_valid(text,phase)
+            result=bytearray(base)
+            for row in re.finditer(r'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA=(\d+) HEX=([0-9a-f]{1024})\r?$',text):
+                off=int(row[1])*512;result[off:off+512]=bytes.fromhex(row[2])
+            assert hashlib.sha256(result).hexdigest()==spec['result_sha256']==expected['partition_sha256']
+            assert valid(text,phase)==(phase=='read') # prior write has no CPL3 evidence
+            print('PASS: prior actual cold-boot disk evidence',phase)
+
+def replay_current(path):
+    with zipfile.ZipFile(path) as z:
+        assert z.testzip() is None
+        def get(name):
+            return z.read(next(n for n in z.namelist() if n.replace('\\','/').endswith('/'+name))).decode()
+        report=get('persistence-result.txt');text=get('persistence-write.serial.log')
+        assert 'reason=CPL3 mutation task evidence' in report and 'final_status=FAIL' in report
+        assert 'write_exit_code=0' in report and 'write_qmp_quit_ack=1' in report
+        assert valid(text,'write')
+        begin=re.search(r'(?m)^'+PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=',text)
+        pid=begin[1]
+        blocks=list(re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text))
+        assert len(blocks)==7 and sum(m.start()<begin.start() for m in blocks)==1
+        spec=json.loads(SPEC.read_text());result=bytearray(BASE.read_bytes())
+        for row in re.finditer(r'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA=(\d+) HEX=([0-9a-f]{1024})\r?$',text):
+            off=int(row[1])*512;result[off:off+512]=bytes.fromhex(row[2])
+        assert hashlib.sha256(result).hexdigest()==spec['result_sha256']==expected['partition_sha256']
+        # Preserve strictness on actual evidence: insert a duplicate block after admission.
+        pos=blocks[1].start();assert not valid(text[:pos]+blocks[1][0]+'\n'+text[pos:],'write')
+        assert not valid(text.replace('STATUS: 77','STATUS: 76'),'write')
+        print('PASS: actual failed write log replay; one pre-admission block, six current blocks, exact sector hash; read phase not run')
+
+if __name__=='__main__':
+    static();model()
+    if len(sys.argv)==2:replay_prior(sys.argv[1])
+    if len(sys.argv)==3 and sys.argv[1]=='--current':replay_current(sys.argv[2])

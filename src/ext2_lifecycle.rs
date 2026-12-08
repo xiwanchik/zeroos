@@ -1,0 +1,171 @@
+//! Bounded diagnostic namespace transaction on the immutable ext2 fixture.
+//! No production writable mount, raw device capability or crash-atomicity claim.
+use super::*;
+
+fn put16(b:&mut [u8],o:usize,v:u16){b[o..o+2].copy_from_slice(&v.to_le_bytes());}
+fn put32(b:&mut [u8],o:usize,v:u32){b[o..o+4].copy_from_slice(&v.to_le_bytes());}
+fn name_ok(name:&str)->bool{name.len()<=64 && !name.contains('/') && crate::vfs::valid_relative(name)}
+fn need(name:usize)->usize{(8+name+3)&!3}
+fn entry(buf:&mut [u8],at:usize,len:usize,ino:u32,kind:u8,name:&str){
+    buf[at..at+len].fill(0);put32(buf,at,ino);put16(buf,at+4,len as u16);
+    buf[at+6]=name.len() as u8;buf[at+7]=kind;buf[at+8..at+8+name.len()].copy_from_slice(name.as_bytes());
+}
+fn find(buf:&[u8;4096],name:&str)->Result<Option<(usize,Option<usize>,u32,u8)>,Error>{
+    let mut at=0;let mut prev=None;let mut result=None;
+    while at<buf.len(){
+        if buf.len()-at<8{return Err(Error::Format);}
+        let len=u16at(buf,at+4) as usize;let n=buf[at+6] as usize;
+        if len<8 || len%4!=0 || len>buf.len()-at || n>len-8{return Err(Error::Format);}
+        let ino=u32at(buf,at);
+        if ino!=0 && &buf[at+8..at+8+n]==name.as_bytes(){
+            if result.is_some(){return Err(Error::Format);}result=Some((at,prev,ino,buf[at+7]));
+        }
+        prev=Some(at);at+=len;
+    }Ok(result)
+}
+fn insert(buf:&mut [u8;4096],name:&str,ino:u32,kind:u8)->Result<(),Error>{
+    if !name_ok(name){return Err(Error::Path);}if find(buf,name)?.is_some(){return Err(Error::Unsupported);}
+    let mut at=0;let required=need(name.len());
+    while at<buf.len(){
+        let len=u16at(buf,at+4) as usize;
+        if u32at(buf,at)==0 && len>=required{entry(buf,at,len,ino,kind,name);return Ok(());}
+        let used=need(buf[at+6] as usize);
+        if u32at(buf,at)!=0 && len>=used+required{
+            put16(buf,at+4,used as u16);entry(buf,at+used,len-used,ino,kind,name);return Ok(());
+        }at+=len;
+    }Err(Error::Full)
+}
+fn remove(buf:&mut [u8;4096],name:&str)->Result<(u32,u8),Error>{
+    if !name_ok(name){return Err(Error::Path);}
+    let (at,prev,ino,kind)=find(buf,name)?.ok_or(Error::Missing)?;let len=u16at(buf,at+4) as usize;
+    buf[at..at+len].fill(0);
+    if let Some(p)=prev{let old=u16at(buf,p+4) as usize;put16(buf,p+4,(old+len) as u16);}else{put16(buf,at+4,len as u16);}
+    Ok((ino,kind))
+}
+#[derive(Clone,Copy)]
+struct Layout{groups:[Group;MAX_GROUPS],count:usize,bpg:u32,ipg:u32}
+impl Layout{
+    fn inode(self,n:u32)->u64{let g=self.groups[((n-1)/self.ipg) as usize];u64::from(g.it)*B+u64::from((n-1)%self.ipg)*128}
+}
+impl Scratch{
+    fn life_read(&mut self,off:u64,buf:&mut [u8])->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;read(&mut d,off,buf)}
+    fn life_layout(&mut self,parent:u32)->Result<(Layout,Inode,FreePlan),Error>{
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        let p=fs.inode(parent)?;if p.mode!=0x4000 || p.used!=1{return Err(Error::Unsupported);}
+        Ok((Layout{groups:fs.groups,count:((fs.blocks-1)/fs.bpg+1) as usize,bpg:fs.bpg,ipg:fs.ipg},p,fs.free_plan()?))
+    }
+    fn life_check(&mut self)->Result<FreePlan,Error>{
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()
+    }
+    fn life_block(&mut self,block:u32,new:&[u8;4096])->Result<(),Error>{
+        let mut old=[0u8;512];for k in 0..8{let off=u64::from(block)*B+(k*512) as u64;
+            self.life_read(off,&mut old)?;if old[..]!=new[k*512..(k+1)*512]{self.patch(off,&new[k*512..(k+1)*512])?;}}
+        Ok(())
+    }
+    fn life_count(&mut self,l:Layout,group:usize,field:u64,delta:i32,super_field:Option<u64>)->Result<(),Error>{
+        let rel=group as u64*32+field;let mut raw=[0u8;2];self.life_read(B+rel,&mut raw)?;
+        let v=u16::try_from(i32::from(u16::from_le_bytes(raw))+delta).map_err(|_|Error::Format)?;
+        for g in &l.groups[..l.count]{self.patch(u64::from(g.start+1)*B+rel,&v.to_le_bytes())?;}
+        if let Some(field)=super_field{
+            let mut raw=[0u8;4];self.life_read(1024+field,&mut raw)?;
+            let v=u32::try_from(i64::from(u32::from_le_bytes(raw))+i64::from(delta)).map_err(|_|Error::Format)?;
+            for g in &l.groups[..l.count]{let sb=if g.start==0{1024}else{u64::from(g.start)*B};self.patch(sb+field,&v.to_le_bytes())?;}
+        }Ok(())
+    }
+    fn life_bit(&mut self,l:Layout,n:u32,inode:bool,allocate:bool)->Result<(),Error>{
+        let (gi,local)=if inode{(((n-1)/l.ipg) as usize,(n-1)%l.ipg)}else{((n/l.bpg) as usize,n%l.bpg)};
+        let g=l.groups[gi];let block=if inode{g.ib}else{g.bb};let off=u64::from(block)*B+u64::from(local/8);
+        let mut b=[0u8;1];self.life_read(off,&mut b)?;let mask=1u8<<(local%8);
+        if (b[0]&mask!=0)==allocate{return Err(Error::Format);}
+        if allocate{b[0]|=mask;}else{b[0]&=!mask;}self.patch(off,&b)?;
+        self.life_count(l,gi,if inode{14}else{12},if allocate{-1}else{1},Some(if inode{16}else{12}))
+    }
+    fn life_links(&mut self,l:Layout,n:u32,links:u16)->Result<(),Error>{self.patch(l.inode(n)+26,&links.to_le_bytes())}
+    // One existing directory block; regular files <=4KiB; no hardlinks or replacements.
+    fn life_create(&mut self,parent:u32,name:&str,directory:bool,data:&[u8])->Result<u32,Error>{
+        if !name_ok(name){return Err(Error::Path);}if data.len()>4096 || directory && !data.is_empty(){return Err(Error::Unsupported);}
+        let (l,p,mut plan)=self.life_layout(parent)?;
+        let mut buf=[0u8;4096];self.life_read(u64::from(p.blocks[0])*B,&mut buf)?;
+        let count=if directory || !data.is_empty(){1}else{0};let a=plan.reserve(count,true)?;let ino=a.inode.ok_or(Error::Format)?;
+        insert(&mut buf,name,ino,if directory{2}else{1})?;
+        // Stage data before publishing metadata, all still in RAM.
+        if count==1{let mut body=[0u8;4096];if directory{entry(&mut body,0,12,ino,2,".");entry(&mut body,12,4084,parent,2,"..");}else{body[..data.len()].copy_from_slice(data);}
+            self.life_block(a.blocks[0],&body)?;self.life_bit(l,a.blocks[0],false,true)?;}
+        let mut raw=[0u8;128];put16(&mut raw,0,if directory{0x41ed}else{0x81a4});put32(&mut raw,4,if directory{4096}else{data.len() as u32});
+        for off in [8,12,16]{put32(&mut raw,off,1700000000);}put16(&mut raw,26,if directory{2}else{1});put32(&mut raw,28,(count as u32)*8);put32(&mut raw,40,a.blocks[0]);
+        self.patch(l.inode(ino),&raw)?;self.life_bit(l,ino,true,true)?;
+        if directory{self.life_links(l,parent,p.links.checked_add(1).ok_or(Error::Format)?)?;self.life_count(l,((ino-1)/l.ipg) as usize,16,1,None)?;}
+        self.life_block(p.blocks[0],&buf)?;if self.life_check()?!=plan{return Err(Error::Format);}Ok(ino)
+    }
+    fn life_rename(&mut self,parent:u32,old:&str,new:&str)->Result<(),Error>{
+        if !name_ok(old)||!name_ok(new){return Err(Error::Path);}
+        let (_,p,plan)=self.life_layout(parent)?;let mut buf=[0u8;4096];self.life_read(u64::from(p.blocks[0])*B,&mut buf)?;
+        if find(&buf,new)?.is_some(){return Err(Error::Unsupported);}
+        let (ino,kind)=remove(&mut buf,old)?;insert(&mut buf,new,ino,kind)?;self.life_block(p.blocks[0],&buf)?;
+        if self.life_check()?!=plan{return Err(Error::Format);}Ok(())
+    }
+    fn life_unlink(&mut self,parent:u32,name:&str,directory:bool)->Result<(),Error>{
+        if !name_ok(name){return Err(Error::Path);}let (l,p,mut plan)=self.life_layout(parent)?;
+        let mut buf=[0u8;4096];self.life_read(u64::from(p.blocks[0])*B,&mut buf)?;
+        let (_,_,ino,kind)=find(&buf,name)?.ok_or(Error::Missing)?;
+        if (kind==2)!=directory{return Err(Error::Unsupported);}
+        let i={let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+            let i=fs.inode(ino)?;if i.used>1 || i.indirect!=0 || i.double_tables[0]!=0 || i.links!=(if directory{2}else{1}){return Err(Error::Unsupported);}
+            if directory{let mut nonempty=false;fs.scan_dir(ino,parent,&i,|_,_,_|{nonempty=true;false})?;if nonempty{return Err(Error::Unsupported);}}i};
+        remove(&mut buf,name)?;self.life_block(p.blocks[0],&buf)?;
+        if i.used==1 && i.blocks[0]!=0{let block=i.blocks[0];self.life_bit(l,block,false,false)?;plan.blocks[block as usize]=true;}
+        self.patch(l.inode(ino),&[0;128])?;self.life_bit(l,ino,true,false)?;plan.inodes[ino as usize]=true;
+        if directory{self.life_links(l,parent,p.links.checked_sub(1).ok_or(Error::Format)?)?;self.life_count(l,((ino-1)/l.ipg) as usize,16,-1,None)?;}
+        if self.life_check()?!=plan{return Err(Error::Format);}Ok(())
+    }
+    fn life_payload(&mut self,path:&str,data:&[u8])->Result<(),Error>{
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;let mut out=[0u8;64];
+        if data.len()>out.len() || fs.stat_file(path)!=Ok(data.len() as u64) || fs.read_range(path,0,&mut out)!=Ok(data.len()) || out[..data.len()]!=*data{return Err(Error::Format);}Ok(())
+    }
+    fn life_missing(&mut self,path:&str)->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        if fs.stat_file(path)!=Err(Error::Missing){return Err(Error::Format);}Ok(())}
+    // The entire diagnostic is one scratch transaction. On any failure discard all
+    // changes; individual operations are not exposed as independently atomic APIs.
+    pub(super) fn life_transaction(&mut self)->Result<(),Error>{
+        self.life_transaction_payload(b"ZeroOS lifecycle payload")
+    }
+    pub(super) fn life_transaction_payload(&mut self,data:&[u8])->Result<(),Error>{
+        if self.len!=0 || data!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
+        let r=self.life_sequence(data);if r.is_err(){self.len=0;}r
+    }
+    fn life_sequence(&mut self,data:&[u8])->Result<(),Error>{
+        let original=self.life_check()?;let dir=self.life_create(2,"work",true,&[])?;if dir!=14{return Err(Error::Format);}
+        let file=self.life_create(dir,"draft.bin",false,data)?;if file!=15{return Err(Error::Format);}
+        self.life_payload("work/draft.bin",data)?;
+        let full=self.life_check()?;if full.blocks.iter().any(|&b|b){return Err(Error::Format);}
+        // Fail before mutation (no free block; directory nonempty; bad names; collision).
+        let len=self.len;
+        if self.life_create(dir,"extra.bin",false,b"x")!=Err(Error::Full) || self.life_unlink(2,"work",true)!=Err(Error::Unsupported)
+            || self.life_rename(dir,"draft.bin","..").is_ok() || self.life_rename(dir,"draft.bin","draft.bin").is_ok()
+            || self.len!=len || self.life_check()?!=full{return Err(Error::Format);}
+        self.life_rename(dir,"draft.bin","renamed-long.bin")?;self.life_missing("work/draft.bin")?;self.life_payload("work/renamed-long.bin",data)?;
+        self.life_unlink(dir,"renamed-long.bin",false)?;self.life_missing("work/renamed-long.bin")?;
+        let again=self.life_create(dir,"saved.bin",false,data)?;if again!=file{return Err(Error::Format);}self.life_payload("work/saved.bin",data)?;
+        self.life_unlink(dir,"saved.bin",false)?;self.life_unlink(2,"work",true)?;self.life_missing("work/saved.bin")?;
+        if self.life_check()?!=original{return Err(Error::Format);}
+        // Retain a new directory and renamed file for independent verification.
+        let dir=self.life_create(2,"work",true,&[])?;let file=self.life_create(dir,"draft.bin",false,data)?;
+        if dir!=14 || file!=15{return Err(Error::Format);}self.life_rename(dir,"draft.bin","saved.bin")?;
+        self.life_missing("work/draft.bin")?;self.life_payload("work/saved.bin",data)?;Ok(())
+    }
+}
+#[inline(never)]
+pub(super) fn probe()->Result<(),Error>{
+    let mut s=Scratch::new(1);if s.life_transaction()!=Err(Error::Full) || s.len!=0{return Err(Error::Format);}
+    s.life_missing("work/saved.bin")?;s.limit=STAGE_SECTORS;s.life_transaction()?;
+    let plan=s.life_check()?;if plan.blocks.iter().any(|&b|b) || plan.inodes.iter().filter(|&&b|b).count()!=43{return Err(Error::Format);}
+    // Export actual RAM overlay sectors for offline reconstruction (not disk writes).
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let hex=b"0123456789abcdef";
+    for n in 0..2048u64{let Some(p)=s.pages[..s.len].iter().find(|p|p.lba==n) else{continue;};let off=p.lba as usize*512;if p.bytes[..]==raw[off..off+512]{continue;}
+        serial::write("ZEROOS_P3_EXT2_LIFE_SECTOR LBA=");serial::number(p.lba);serial::write(" HEX=");
+        for b in p.bytes{serial::write_byte(hex[(b>>4) as usize]);serial::write_byte(hex[(b&15) as usize]);}serial::line("");
+    }
+    serial::line("ZEROOS_P3_EXT2_LIFE_OK MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1");Ok(())
+}

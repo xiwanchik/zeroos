@@ -1,5 +1,5 @@
 # QEMU monitor is loopback-only, used solely for simulated guest input.
-# Use an auto-reset high-resolution waitable timer for key gaps only.
+# Use an auto-reset high-resolution waitable timer for key gaps and optional fast marker polling.
 # No global timer-period adjustment, busy-spin, guest or QMP changes.
 function New-ZeroQmpKeyTimer {
     if (-not ('ZeroOS.QmpKeyTimer' -as [type])) {
@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read")][string]$PersistencePhase) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -83,7 +83,12 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Write-Warning "QMP high-resolution key timer unavailable: $($_.Exception.Message)"
             }
         }
-        Write-Host "QMP KEY TIMER $keyTimerMode"
+        $fastPollTimer = $null -ne $keyWait -and $pollMs -eq 10 -and $env:ZEROOS_QMP_PREVIOUS_POLL_TIMER -ne '1'
+        if ($fastPollTimer -and $env:ZEROOS_QMP_PREVIOUS_POLL_10MS -ne '1') { $pollMs = 8 }
+        if ($pollMs -eq 8 -and $env:ZEROOS_QMP_PREVIOUS_POLL_8MS -ne '1') { $pollMs = 6 }
+        if ($pollMs -eq 6 -and $env:ZEROOS_QMP_PREVIOUS_POLL_6MS -ne '1') { $pollMs = 4 }
+        if ($pollMs -eq 4 -and $env:ZEROOS_QMP_PREVIOUS_POLL_4MS -ne '1') { $pollMs = 3 }
+        Write-Host "QMP KEY TIMER $keyTimerMode; high-resolution marker poll=$fastPollTimer"
         $client.NoDelay = $true
         $client.Connect('127.0.0.1', $Port)
         $stream = $client.GetStream()
@@ -121,7 +126,15 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                         $length = $info.Length; $stamp = $info.LastWriteTimeUtc.Ticks
                         if ($env:ZEROOS_QMP_PREVIOUS_LOG_READ -eq '1' -or $length -ne $waitCache.Length -or $stamp -ne $waitCache.Stamp) {
                             $waitStats.Reads++
-                            $waitCache.Data = Get-Content -LiteralPath $Log -Raw -ErrorAction Stop
+                            if ($env:ZEROOS_QMP_PREVIOUS_LOG_STREAM -eq '1' -or $env:ZEROOS_QMP_PREVIOUS_LOG_READ -eq '1') {
+                                $waitCache.Data = Get-Content -LiteralPath $Log -Raw -ErrorAction Stop
+                            } else {
+                                $stream = [IO.File]::Open($waitInfo.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                                try {
+                                    $logReader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$true)
+                                    try { $waitCache.Data = $logReader.ReadToEnd() } finally { $logReader.Dispose() }
+                                } finally { $stream.Dispose() }
+                            }
                             $waitCache.Length = $length; $waitCache.Stamp = $stamp
                         }
                     } catch { $waitCache.Data = ''; $waitCache.Length = -1; $waitCache.Stamp = -1 }
@@ -129,7 +142,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                     if ($data -and $data.Contains($Marker)) {
                         if ($Occurrences -eq 1 -or [regex]::Matches($data, '(?m)^' + [regex]::Escape($Marker) + '\r?$').Count -ge $Occurrences) { return }
                     }
-                    Start-Sleep -Milliseconds $pollMs
+                    if ($fastPollTimer) { $keyWait.Wait($pollMs) } else { Start-Sleep -Milliseconds $pollMs }
                 }
                 throw ('Guest marker timeout: ' + $Marker)
             } finally { $waitStats.Milliseconds += $timer.Elapsed.TotalMilliseconds }
@@ -307,7 +320,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Wait-Guest 'ZEROOS_P3_COHERENCE_RESTORED'
             Send-Keys @('i','o','q','u','i','e','s','c','e','ret'); Wait-Guest 'ZEROOS_P3_QUIESCE_REOPEN CID=1'
             Send-Keys @('i','o','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_FILE_API_DONE'; Wait-Guest 'ZEROOS_P3_FAT32_API_DONE'; Wait-Guest 'ZEROOS_P3_NTFS_API_DONE'; Wait-Guest 'ZEROOS_P3_EXFAT_API_DONE'
-            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'
+            Send-Keys @('i','o','u','s','e','r','f','i','l','e','ret'); Wait-Guest 'ZEROOS_P3_USER_FILE_CLEAN PID='; Wait-Guest 'ZEROOS_P3_FILE_PAIR_CLEAN A='; Wait-Guest 'ZEROOS_P3_EXT2_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_DOUBLE_OK LOGICAL=4294967313 DATA=5 CASES=8'; Wait-Guest 'ZEROOS_P3_EXT2_OWNERSHIP_OK BLOCKS=256 INODES=64 CASES=4'; Wait-Guest 'ZEROOS_P3_EXT2_METADATA_OK CASES=6'; Wait-Guest 'ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45'; Wait-Guest 'ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1'; Wait-Guest 'ZEROOS_P3_EXT2_LIFE_OK MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DOUBLE_OK LOGICAL=4294967313 DATA=5'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_OWNERSHIP_OK BLOCKS=256 INODES=64'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_METADATA_OK'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_ALLOC_PLAN_OK BLOCKS=2 INODES=45'; Wait-Guest 'ZEROOS_P3_EXT2_NVME_DONE'; Wait-Guest 'ZEROOS_P3_EXT2_DISK_GROWTH_OK BYTES=8490 SECTORS=14'; Wait-Guest 'ZEROOS_P3_EXT2_LIFE_RESET_STOP_OK'; Wait-Guest 'ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK'; Wait-Guest 'ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11'
         }
         # A snapshot reads only BSP-owned metadata and the latest acknowledged
         # private-stack counter; no concurrent AP stack reads.
@@ -590,6 +603,19 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             End-Stage 'software_3d_live' 
         }
         Send-Qmp @{execute='qmp_capabilities'}
+        if ($PersistencePhase) {
+            Wait-Guest 'IDLE_TIMER_WAKE_OK'
+            if ($PersistencePhase -eq 'write') {
+                Send-Keys @('p','e','r','s','i','s','t','w','r','i','t','e','ret')
+                Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
+            } else {
+                Send-Keys @('p','e','r','s','i','s','t','r','e','a','d','ret')
+                Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_READ_OK'
+            }
+            Send-Qmp @{execute='quit'}
+            End-Stage ('persistence_' + $PersistencePhase)
+            return
+        }
         if ($VerifyWhpx) {
             $accel = Send-Qmp @{execute='query-accelerators'}
             $accel | ConvertTo-Json -Depth 5 | Set-Content ($Log + '.accelerator.json')
@@ -815,7 +841,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         if ($null -ne $keyWait) { $keyWait.Dispose() }
         $client.Dispose()
         ('{0} key_calls={1} key_rpc_ms={2:F2} key_sleep_ms={3:F2} key_hold_ms={4} key_gap_ms={5} key_timer={6}' -f ([IO.Path]::GetFileName($Log)),$keyStats.Calls,$keyStats.RpcMs,$keyStats.SleepMs,$keyHold,$keyGap,$keyTimerMode) | Add-Content 'logs/test-timing.txt'
-        $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4} guest_log_reads={5}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs,$waitStats.Reads)
+        $line = ('{0} guest_wait_calls={1} guest_wait_polls={2} guest_wait_ms={3:F2} guest_poll_ms={4} guest_log_reads={5} guest_high_resolution_poll={6}' -f ([IO.Path]::GetFileName($Log)),$waitStats.Calls,$waitStats.Polls,$waitStats.Milliseconds,$pollMs,$waitStats.Reads,$fastPollTimer)
         $line | Add-Content 'logs/test-timing.txt'
     }
 }

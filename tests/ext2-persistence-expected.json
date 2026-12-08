@@ -1,0 +1,7 @@
+{
+  "base_disk_sha256": "3963e92764ada02a02ba4e1a0a29ee1d145253d652632f2e0e49e54bb014a31a",
+  "result_disk_sha256": "dc66bfdd4da6fc599e08d2f979267856b932b39f95c791cd5ff7af0583d940f8",
+  "partition_sha256": "afe93d3939dd608859ed162a7daa3d51ea831b4e487c469131d6842cc1ff1e23",
+  "disk_size": 74727936,
+  "partition_start_lba": 143872
+}

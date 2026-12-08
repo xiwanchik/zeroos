@@ -1,0 +1,102 @@
+
+=== check_ext2_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+ext2-external.img: 11/32 files (9.1% non-contiguous), 8/256 blocks
+PASS: offline e2fsck read-only, unchanged 418c14f2adc6a52aeae5bd37ed8f3231ece1199683a1a8cbee6eb292f0a9b630  ext2-external.img
+
+=== check_ext2_indirect_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+../fixtures/ext2-indirect.img: 11/32 files (9.1% non-contiguous), 21/256 blocks
+PASS: offline e2fsck read-only, unchanged 908ca4d2f52ca5bee485f471d2b1738b639c41bcc91e080189232b5c22c33e80  ../fixtures/ext2-indirect.img
+
+=== check_ext2_groups_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+../fixtures/ext2-groups.img: 11/64 files (9.1% non-contiguous), 26/256 blocks
+PASS: offline e2fsck read-only, unchanged 19a47f4c3b527d79c18207941b46db6f8b34ad92f28768bcce2d28514855a85d  ../fixtures/ext2-groups.img
+
+=== check_ext2_nested_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+../fixtures/ext2-nested.img: 13/64 files (7.7% non-contiguous), 28/256 blocks
+PASS: offline e2fsck read-only, unchanged 37225a0a55cbbf8f05113ebc9b66575ec85baefde8fd7ba3e565eb98f602a7f9  ../fixtures/ext2-nested.img
+
+=== check_ext2_nvme_indirect_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 12/32 files (16.7% non-contiguous), 23/256 blocks
+PASS: offline e2fsck read-only, unchanged dc6bcd2faae49408e1201800cb656dce5b485c37566d81d99b0ea97e09299bdc  partition.img
+
+=== check_ext2_nvme_groups_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 12/64 files (16.7% non-contiguous), 28/256 blocks
+PASS: offline e2fsck read-only, unchanged 8ff5cb1cf1ad82ae45359755a416eb123ce508cbab7bfe4b80ec8bc1db053af1  partition.img
+
+=== check_ext2_nvme_nested_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 15/64 files (20.0% non-contiguous), 46/256 blocks
+PASS: offline e2fsck read-only, unchanged 0f688c3a28d85ff20a02164e1e98c3750f3e985cce2d06b81747c079f8b2f452  partition.img
+
+=== check_ext2_nvme_bulk_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 16/64 files (18.8% non-contiguous), 239/256 blocks
+PASS: offline e2fsck read-only, unchanged 1f9bee2c204972cc8e8f2e488fc31e3edf87e3c8fcd40ce454183c3df3c61843  partition.img
+
+=== check_ext2_nvme_sparse_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 18/64 files (22.2% non-contiguous), 245/256 blocks
+PASS: offline e2fsck read-only, unchanged 2832c0a5828528a3353152a96a719c8c6d14341698e4fa30e3609b458b97617f  partition.img
+
+=== check_ext2_nvme_double_fsck.sh ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+partition.img: 19/64 files (26.3% non-contiguous), 254/256 blocks
+PASS: offline e2fsck read-only, unchanged 16c1e704b0443b34cd18225e2aa700185cf0eba960bccf03cf952f5136968941  partition.img
+
+EXT2_OFFLINE_GATES PASS=10 FAIL=0 TOTAL=10

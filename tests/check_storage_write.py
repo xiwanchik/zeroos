@@ -34,7 +34,7 @@ overlay={lba:a}; read=lambda n:overlay.get(n,sec(n))
 assert read(lba)==a and read(lba-1)==sec(lba-1) and read(lba+1)==sec(lba+1)
 assert read(1)==sec(1) and read(8192)==sec(8192)
 s=(r/'src/nvme.rs').read_text();g=(r/'src/gpt.rs').read_text();block=(r/'src/block.rs').read_text()
-assert 'if self.cache.is_some() || lba!=self.write_target || count!=1' in s and 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in s
+assert 'if self.cache.is_some() || !permitted || count!=1' in s and 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in s
 assert 'command(0,1,0,0,0,0)' in s and 'pub trait WriteBackend: Backend' in block
 assert 'impl WriteBackend' not in g and 't.len==EXPECTED.len()' in g and 'fixture_layout(&t)' in g[g.index('pub fn scratch_allowed'):]
 w=s[s.index('fn write_check_inner'):s.index('pub fn save_note')]
@@ -47,3 +47,5 @@ for n in ('qmp-input.ps1','tests/qmp_input.py'):
     if n=='qmp-input.ps1': t=t.split('if ($BenchmarkOnly)',1)[1]
     assert t.index('STORAGE_WRITE_SELF_TEST_OK')<t.index('STORAGE LIVE READ: /nvme/hello.txt')
 print('PASS: scratch gap, both GPT copies, guard sectors, Write/FUA/Flush layout, checksum, snapshot and regression contract (model/static only)')
+
+assert "else {lba==self.write_target}" in s and "crate::ext2::fixture_write_allowed(lba)" in s

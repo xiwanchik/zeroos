@@ -1,0 +1,136 @@
+# Additional Windows FULL gate. Two separate QEMU processes, a single private
+# raw NVMe copy. No host disk paths, no commit to an original backing image.
+function Assert-ZeroPersistenceLog([string]$Data,[string]$Phase,$Spec) {
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED') { throw "Persistence $Phase guest failure" }
+    $patterns = @('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
+    if ($Phase -eq 'write') {
+        $patterns += @('ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048','ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11','ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: 1103','ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK')
+    } elseif ($Data -match '(?m)^ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)') { throw 'Persistence read unexpectedly entered write path' }
+    foreach ($sector in $Spec.sectors) {
+        $patterns += ('ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA='+$sector.lba+' HEX='+$sector.hex)
+    }
+    if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR ').Count -ne 11) { throw 'Persistence invalid sector count' }
+    $patterns += @('ZEROOS_P3_EXT2_LIFE_DISK_COMPARE BLOCKS=2048 BYTES=1048576','ZEROOS_P3_EXT2_LIFE_REOPEN_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK','ZEROOS_P3_QUIESCE_ALREADY_STOPPED','ZEROOS_P3_QUIESCE_STOP_OK',('ZEROOS_P3_EXT2_PERSIST_'+$Phase.ToUpperInvariant()+'_OK'))
+    $last=-1
+    foreach ($pattern in $patterns) {
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+        if ($hits.Count -ne 1 -or $hits[0].Index -le $last) { throw "Persistence $Phase missing/duplicate/out-of-order evidence: $($pattern.Substring(0,[Math]::Min(80,$pattern.Length)))" }
+        $last=$hits[0].Index
+    }
+    if ($Data -match ('(?m)^ZEROOS_P3_EXT2_PERSIST_'+$(if ($Phase -eq 'write') {'READ'} else {'WRITE'})+'_OK\r?$')) { throw 'Unexpected persistence phase' }
+}
+function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
+    $prefix='ZEROOS_P3_USER_MUTATION_'
+    $all=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+    if ($Phase -eq 'read') {
+        if ($all.Count -ne 0) { throw 'Persistence read unexpectedly ran CPL3 mutation' }
+        return
+    }
+    if ($all.Count -ne 9) { throw 'CPL3 mutation marker count' }
+    $begin=[regex]::Match($all[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
+    if (-not $begin.Success) { throw 'CPL3 mutation begin malformed' }
+    $pidText=$begin.Groups[1].Value; $freeText=$begin.Groups[2].Value
+    $want=@('18446744073709551602','18446744073709551594','18446744073709551602','18446744073709551594','24','18446744073709551615')
+    $base=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048\r?$')
+    $stop=[regex]::Match($Data,'(?m)^ZEROOS_P3_QUIESCE_STOP_OK\r?$')
+    $ready=[regex]::Match($Data,'(?m)^ZEROOS_KERNEL_READY\r?$')
+    $done=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
+    # Boot probes can reuse this PID; only the explicitly admitted mutation
+    # task lifetime is relevant. Retain absolute indices for ordering checks.
+    $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$')) | Where-Object { $_.Index -gt $all[0].Index })
+    $exits=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: ([0-9]+)\r?$')) | Where-Object { $_.Index -gt $all[0].Index })
+    if (-not ($base.Success -and $stop.Success -and $ready.Success -and $done.Success) -or $blocks.Count -ne 6 -or $exits.Count -ne 1 -or $exits[0].Groups[1].Value -cne '77' -or $all[0].Index -le $ready.Index) { throw 'CPL3 mutation task evidence' }
+    [UInt64]$lastToken=0
+    for ($i=0;$i -lt 6;$i++) {
+        $row=$all[$i+1]
+        $match=[regex]::Match($row.Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$want[$i]+'$'))
+        if (-not $match.Success) { throw "CPL3 mutation return $i malformed" }
+        [UInt64]$token=0
+        if (-not [UInt64]::TryParse($match.Groups[1].Value,[ref]$token) -or $token -le $lastToken) { throw 'CPL3 mutation token order' }
+        $lastToken=$token
+        if ($blocks[$i].Index -le $all[$i].Index -or $blocks[$i].Index -ge $row.Index) { throw 'CPL3 mutation block order' }
+        if ($i -lt 4 -and $row.Index -ge $base.Index) { throw 'CPL3 rejected request reached disk write' }
+        if ($i -eq 4 -and ($blocks[$i].Index -ge $base.Index -or $row.Index -le $stop.Index)) { throw 'CPL3 success before durable readback' }
+    }
+    if ($all[7].Value -cne "${prefix}REAP PID=$pidText HANDLES=0" -or $all[8].Value -cne "${prefix}CLEAN PID=$pidText FREE=$freeText" -or $exits[0].Index -le $all[6].Index -or $exits[0].Index -ge $all[7].Index -or $all[8].Index -ge $done.Index) { throw 'CPL3 mutation cleanup/exit mismatch' }
+}
+function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
+    $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
+    $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    $report='logs/persistence-result.txt'
+    $flash=$null; $proc=$null; $ok=$false
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    @('status=RUNNING','profile=ram256-cpu1','mode=two_separate_qemu_processes','scope=private_raw_nvme_copy',"source_sha256=$($expected.base_disk_sha256)","expected_disk_sha256=$($expected.result_disk_sha256)","expected_partition_sha256=$($expected.partition_sha256)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
+    try {
+        if ($expected.base_disk_sha256 -ne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.partition_sha256 -cne $spec.result_sha256 -or $expected.disk_size -ne 74727936 -or $expected.partition_start_lba -ne 143872 -or @($spec.sectors).Count -ne 11) { throw 'Persistence pin mismatch' }
+        $flash=New-ZeroFlash -Pair $Pair
+        $private="$($flash.Folder)/nvme-ext2-test.img"
+        if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -ne $expected.base_disk_sha256) { throw 'Private persistence disk differs from source' }
+        # Only the private copy uses snapshot=off; normal FULL remains snapshot=on.
+        if ($flash.Nvme -cne "if=none,id=zero_nvme,format=raw,snapshot=on,file=$private") { throw 'Unexpected private drive configuration' }
+        $drive=$flash.Nvme.Replace('snapshot=on','snapshot=off')
+        foreach ($phase in @('write','read')) {
+            # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
+            if ($phase -eq 'read') { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
+            $name="persistence-$phase"; $log="logs/$name.serial.log"; $err="logs/$name.stderr.log"; $out="logs/$name.stdout.log"
+            $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+            $listener.Start()
+            try { $port=([Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
+            $argsLine="-machine q35 -accel tcg -m 256M -smp 1 -drive $($flash.Code) -drive $($flash.Vars) -drive $($flash.Esp) -drive $($flash.Fixture) -device ide-hd,drive=zero_fixture,bus=ide.1 -drive $drive -device nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0 -vga std -device virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu -net none -serial file:$log -monitor none -qmp tcp:127.0.0.1:${port},server=on,wait=off -display none -no-reboot -no-shutdown -cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9"
+            $proc=Start-Process -FilePath $Pair.Qemu -ArgumentList $argsLine -WorkingDirectory (Get-Location).Path -RedirectStandardError $err -RedirectStandardOutput $out -PassThru
+            # Windows PowerShell may lose ExitCode for a redirected Start-Process
+            # unless the Process handle is opened while the child is still alive.
+            # Keep the same Process object (and its handle) until Dispose.
+            "${phase}_pid=$($proc.Id)" | Add-Content -LiteralPath $report
+            $processHandle=$proc.Handle
+            if ($null -eq $processHandle -or $processHandle -eq [IntPtr]::Zero -or $processHandle -eq [IntPtr](-1)) { throw "Persistence $phase process handle unavailable" }
+            "${phase}_process_handle=retained" | Add-Content -LiteralPath $report
+            $timer=[Diagnostics.Stopwatch]::StartNew(); $ready=$false
+            while ($timer.Elapsed.TotalSeconds -lt $Timeout) {
+                if ($proc.HasExited) { throw "Persistence $phase QEMU exited before boot" }
+                $data=''; if (Test-Path -LiteralPath $log) { try { $data=[string](Get-Content -LiteralPath $log -Raw -ErrorAction Stop) } catch {} }
+                if ($data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED') { throw "Persistence $phase boot failed" }
+                if ($data -match '(?m)^ZEROOS_KERNEL_READY\r?$') { $ready=$true;break }
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not $ready) { throw "Persistence $phase boot timeout" }
+            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase
+            # Invoke-ZeroInputTest returns only after a successful QMP quit reply.
+            "${phase}_qmp_quit_ack=1" | Add-Content -LiteralPath $report
+            $exitWatch=[Diagnostics.Stopwatch]::StartNew()
+            $exited=$proc.WaitForExit(15000)
+            @( "${phase}_wait_for_exit=$exited", ("${phase}_exit_wait_ms={0:F2}" -f $exitWatch.Elapsed.TotalMilliseconds) ) | Add-Content -LiteralPath $report
+            if (-not $exited) { throw "Persistence $phase QEMU exit timeout (15000ms after QMP quit)" }
+            $exitCode=$proc.ExitCode
+            if ($null -eq $exitCode) {
+                "${phase}_exit_code=UNAVAILABLE" | Add-Content -LiteralPath $report
+                throw "Persistence $phase QEMU exit code unavailable"
+            }
+            "${phase}_exit_code=$exitCode" | Add-Content -LiteralPath $report
+            if ($exitCode -ne 0) { throw "Persistence $phase QEMU exited with code $exitCode" }
+            $proc.Dispose();$proc=$null
+            if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Persistence $phase QEMU stderr is not empty" }
+            $evidence=[string](Get-Content -LiteralPath $log -Raw)
+            Assert-ZeroPersistenceLog $evidence $phase $spec
+            Assert-ZeroUserMutationLog $evidence $phase
+            $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
+            if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $expected.result_disk_sha256) { throw "Persistence $phase full disk SHA256 mismatch: $hash" }
+            @("${phase}_disk_sha256=$hash","${phase}_status=PASS") | Add-Content -LiteralPath $report
+            Write-Host "PERSISTENCE $phase PASS disk SHA256 $hash"
+        }
+        $ok=$true
+    } catch { ('reason='+$_.Exception.Message) | Add-Content -LiteralPath $report; throw }
+    finally {
+        if ($null -ne $proc) { if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }; $proc.Dispose() }
+        try {
+            foreach ($fixture in @('read-test.img','nvme-test.img','nvme-ext2-test.img')) {
+                if ((Get-FileHash -LiteralPath "fixtures/$fixture" -Algorithm SHA256).Hash -ne $Pin.fixtures.$fixture) { $ok=$false;throw "Persistence protected fixture changed: $fixture" }
+            }
+            if ((Get-FileHash -LiteralPath 'esp/EFI/BOOT/BOOTX64.EFI' -Algorithm SHA256).Hash -ne $EfiHash -or ($null -ne $flash -and (Get-FileHash -LiteralPath "$($flash.Folder)/esp/EFI/BOOT/BOOTX64.EFI" -Algorithm SHA256).Hash -ne $EfiHash)) { $ok=$false;throw 'Persistence EFI changed' }
+        } catch { $ok=$false; ('integrity_error='+$_.Exception.Message) | Add-Content -LiteralPath $report; throw }
+        finally {
+            if ($null -ne $flash) { Remove-Item -LiteralPath $flash.Folder -Recurse -Force -ErrorAction SilentlyContinue }
+            @(('final_status='+$(if ($ok) {'PASS'} else {'FAIL'})),('elapsed_seconds={0:F2}' -f $watch.Elapsed.TotalSeconds)) | Add-Content -LiteralPath $report
+        }
+    }
+}

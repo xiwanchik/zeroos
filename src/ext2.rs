@@ -1,8 +1,15 @@
 //! Bounded ext2 admission: read-only, one or two groups, 4KiB blocks, 128-byte inodes,
-//! Direct and bounded single-indirect blocks; bounded nested regular-file paths. No writes.
+//! Direct, single-indirect and bounded sparse double-indirect blocks; fixture-only diagnostic writes.
 use crate::{block::{Backend,Device,Geometry,Error as BlockError},vfs::{Error,DirEntry,Filesystem,Vfs},serial};
+#[path="ext2_lifecycle.rs"]
+mod lifecycle;
 const B:u64=4096;
 const MAX_FILE_BLOCKS:usize=12+1024;
+const MAX_LOGICAL_BLOCKS:usize=MAX_FILE_BLOCKS+1024*1024;
+// Bound physical double-indirect occupancy, not logical size. Never allocate
+// a million-entry array or recurse on untrusted metadata.
+const MAX_DOUBLE_TABLES:usize=8;
+const MAX_DOUBLE_DATA:usize=64;
 const MAX_DIR_BLOCKS:usize=4;
 fn u16at(b:&[u8],i:usize)->u16{u16::from_le_bytes([b[i],b[i+1]])}
 fn u32at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
@@ -21,11 +28,40 @@ impl Group{
 #[derive(Clone,Copy)]
 struct BitmapSector{sector:u32,bytes:[u8;512]}
 impl BitmapSector{const EMPTY:Self=Self{sector:u32::MAX,bytes:[0;512]};}
-struct Ext2<'a,Bk>{dev:&'a mut Device<Bk>,blocks:u32,inodes:u32,bpg:u32,ipg:u32,groups:[Group;MAX_GROUPS],block_cache:[BitmapSector;MAX_GROUPS]}
+pub(crate) struct Ext2<'a,Bk>{dev:&'a mut Device<Bk>,blocks:u32,inodes:u32,bpg:u32,ipg:u32,groups:[Group;MAX_GROUPS],block_cache:[BitmapSector;MAX_GROUPS]}
 #[derive(Clone,Copy)]
-struct Inode {mode:u16,size:u64,blocks:[u32;MAX_FILE_BLOCKS],used:usize,indirect:u32}
+struct Inode {mode:u16,links:u16,size:u64,blocks:[u32;MAX_FILE_BLOCKS],used:usize,indirect:u32,
+    double_tables:[u32;MAX_DOUBLE_TABLES+1],tail:[(u32,u32);MAX_DOUBLE_DATA],tail_used:usize}
+impl Inode {
+    fn block(&self,k:usize)->u32 {
+        if k<MAX_FILE_BLOCKS {self.blocks[k]}
+        else {self.tail[..self.tail_used].iter().find(|&&(logical,_)|logical as usize==k).map_or(0,|&(_,physical)|physical)}
+    }
+    fn references(&self,blocks:&[u32])->bool {
+        self.blocks[..self.used.min(MAX_FILE_BLOCKS)].iter().any(|b|blocks.contains(b)) || blocks.contains(&self.indirect)
+            || self.double_tables.iter().any(|b|blocks.contains(b)) || self.tail[..self.tail_used].iter().any(|&(_,b)|blocks.contains(&b))
+    }
+}
+// Scratch-only allocation plan. Never a write capability or a persistent reservation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Allocation {blocks:[u32;8],inode:Option<u32>}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct FreePlan {blocks:[bool;256],inodes:[bool;65],reserved:u32}
+impl FreePlan {
+    fn reserve(&mut self, count:usize, inode:bool)->Result<Allocation,Error>{
+        if count>8 || (count==0 && !inode){return Err(Error::Unsupported);}
+        if count != 0 && self.blocks.iter().filter(|&&b|b).count() < count.saturating_add(self.reserved as usize){return Err(Error::Full);}
+        let mut a=Allocation{blocks:[0;8],inode:None};
+        if inode {a.inode=Some(self.inodes.iter().position(|&b|b).ok_or(Error::Full)? as u32);}
+        for (slot,n) in self.blocks.iter().enumerate().filter(|&(_,b)|*b).take(count).enumerate(){a.blocks[slot]=n.0 as u32;}
+        // All requirements checked before changing the local snapshot.
+        for &n in &a.blocks[..count]{self.blocks[n as usize]=false;}
+        if let Some(n)=a.inode{self.inodes[n as usize]=false;}
+        Ok(a)
+    }
+}
 impl<'a,Bk:Backend> Ext2<'a,Bk>{
-    fn mount(dev:&'a mut Device<Bk>)->Result<Self,Error>{
+    pub(crate) fn mount(dev:&'a mut Device<Bk>)->Result<Self,Error>{
         if dev.geometry().block_bytes!=512{return Err(Error::Format);}
         let mut s=[0u8;1024];read(dev,1024,&mut s)?;
         if u16at(&s,56)!=0xef53 || u32at(&s,76)!=1 || u16at(&s,58)!=1{return Err(Error::Format);}
@@ -93,12 +129,12 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         if !matches!(mode,0x4000|0x8000) || u16at(&i,26)==0 || u32at(&i,20)!=0 || u32at(&i,32)!=0 || u32at(&i,104)!=0{return Err(Error::Unsupported);}
         let size=u64::from(u32at(&i,4))|(if mode==0x8000{u64::from(u32at(&i,108))<<32}else{0});
         // A bounded file: 12 direct + 1024 single-indirect logical blocks.
-        // Zero pointers denote holes in regular files only. Double/triple indirection stays unsupported.
-        if size>MAX_FILE_BLOCKS as u64*B || i[92..100].iter().any(|&v|v!=0){return Err(Error::Unsupported);}
+        // Zero pointers denote holes in regular files only. Triple indirection stays unsupported.
+        if size>MAX_LOGICAL_BLOCKS as u64*B || u32at(&i,96)!=0{return Err(Error::Unsupported);}
         let used=((size+B-1)/B) as usize;
         let indirect=u32at(&i,88);
-        let extra=if indirect!=0{1}else{0};
-        if mode==0x4000 && (extra!=0 || used==0 || used>MAX_DIR_BLOCKS || size%B!=0){return Err(Error::Unsupported);}
+        let mut extra=if indirect!=0{1}else{0};let double=u32at(&i,92);
+        if mode==0x4000 && (extra!=0 || double!=0 || used==0 || used>MAX_DIR_BLOCKS || size%B!=0){return Err(Error::Unsupported);}
         let mut allocated=0u32;
         let mut blocks=[0u32;MAX_FILE_BLOCKS];
         for k in 0..12{let b=u32at(&i,40+k*4);if k<used{if b!=0{self.data_block(b)?;if blocks[..k].contains(&b){return Err(Error::Chain);}allocated+=1;}else if mode==0x4000{return Err(Error::Chain);}}else if b!=0{return Err(Error::Chain);}blocks[k]=b;}
@@ -117,8 +153,147 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
                 }
             }
         }else if indirect!=0{return Err(Error::Chain);}
+        let mut double_tables=[0u32;MAX_DOUBLE_TABLES+1];
+        let mut tail=[(0u32,0u32);MAX_DOUBLE_DATA];let mut tail_used=0usize;
+        if double!=0 {
+            if used<=MAX_FILE_BLOCKS{return Err(Error::Chain);}
+            self.data_block(double)?;
+            if double==indirect || blocks.contains(&double){return Err(Error::Chain);}
+            double_tables[0]=double;let mut table_used=1usize;extra+=1;
+            let mut top=[0u8;512];let mut leaf=[0u8;512];
+            for page in 0..8usize {
+                read(self.dev,u64::from(double)*B+(page*512) as u64,&mut top)?;
+                for slot in 0..128usize {
+                    let base=MAX_FILE_BLOCKS+(page*128+slot)*1024;
+                    let table=u32at(&top,slot*4);if table==0{continue;}
+                    if base>=used || table==indirect || blocks.contains(&table) || double_tables[..table_used].contains(&table) || tail[..tail_used].iter().any(|&(_,b)|b==table){return Err(Error::Chain);}
+                    if table_used==double_tables.len(){return Err(Error::Unsupported);}
+                    self.data_block(table)?;double_tables[table_used]=table;table_used+=1;extra+=1;
+                    for sub in 0..8usize {
+                        read(self.dev,u64::from(table)*B+(sub*512) as u64,&mut leaf)?;
+                        for entry in 0..128usize {
+                            let b=u32at(&leaf,entry*4);if b==0{continue;}
+                            let k=base+sub*128+entry;
+                            if k>=used || b==indirect || blocks.contains(&b) || double_tables[..table_used].contains(&b) || tail[..tail_used].iter().any(|&(_,p)|p==b){return Err(Error::Chain);}
+                            if tail_used==MAX_DOUBLE_DATA{return Err(Error::Unsupported);}
+                            self.data_block(b)?;tail[tail_used]=(k as u32,b);tail_used+=1;allocated+=1;
+                        }
+                    }
+                }
+            }
+        }
         if u32at(&i,28)!=(allocated+extra)*8{return Err(Error::Chain);}
-        Ok(Inode{mode,size,blocks,used,indirect})
+        Ok(Inode{mode,links:u16at(&i,26),size,blocks,used,indirect,double_tables,tail,tail_used})
+    }
+    // Pre-write research gate, NOT a writable mount. Bound scratch space to the
+    // small disposable volume and reject hardlinks and unreachable allocations.
+    fn audit_ownership(&mut self)->Result<(),Error>{
+        if self.blocks>256 || self.inodes>64{return Err(Error::Unsupported);}
+        let count=(self.blocks-1)/self.bpg+1;
+        let mut owned=[false;256];let mut parents=[0u32;65];let mut queue=[0u32;64];
+        let mut dir_counts=[0u16;MAX_GROUPS];
+        // Bounded exact names; no hash collisions and no recursion. Reset per directory.
+        let mut names=[[0u8;64];64];
+        for g in &self.groups[..count as usize]{
+            for b in (g.start..g.start+2).chain([g.bb,g.ib]).chain(g.it..g.it_end){owned[b as usize]=true;}
+        }
+        parents[2]=2;queue[0]=2;let mut head=0;let mut end=1;
+        while head<end{
+            let n=queue[head];head+=1;let i=self.inode(n)?;
+            for b in i.blocks.iter().copied().chain([i.indirect]).chain(i.double_tables.iter().copied()).chain(i.tail[..i.tail_used].iter().map(|&(_,b)|b)){
+                if b==0{continue;}
+                if owned[b as usize]{return Err(Error::Chain);}owned[b as usize]=true;
+            }
+            if i.mode==0x4000{
+                dir_counts[((n-1)/self.ipg) as usize]+=1;
+                let mut bad=false;let mut subdirs=0u16;let mut name_count=0usize;
+                self.scan_dir(n,parents[n as usize],&i,|name,child,mode|{
+                    let mut key=[0u8;64];key[..name.len()].copy_from_slice(name);
+                    if name_count==names.len() || names[..name_count].contains(&key){bad=true;return true;}
+                    names[name_count]=key;name_count+=1;
+                    if parents[child as usize]!=0 || end==queue.len(){bad=true;return true;}
+                    parents[child as usize]=n;queue[end]=child;end+=1;
+                    if mode==0x4000{subdirs+=1;}false
+                })?;
+                if bad || i.links!=2+subdirs{return Err(Error::Format);}
+            }else if i.links!=1{return Err(Error::Unsupported);}
+        }
+        let mut bits=[0u8;4096];
+        for index in 0..count as usize{
+            let g=self.groups[index];let mut desc=[0u8;32];
+            read(self.dev,B+index as u64*32,&mut desc)?;
+            if u16at(&desc,16)!=dir_counts[index]{return Err(Error::Format);}
+            read(self.dev,u64::from(g.bb)*B,&mut bits)?;
+            for b in g.start..g.end{let k=b-g.start;
+                if owned[b as usize]!=(bits[(k/8) as usize]&(1u8<<(k%8))!=0){return Err(Error::Chain);}
+            }
+            read(self.dev,u64::from(g.ib)*B,&mut bits)?;
+            for k in 0..self.ipg{let n=index as u32*self.ipg+k+1;
+                let allocated=bits[(k/8) as usize]&(1u8<<(k%8))!=0;
+                if n<11 && n!=2{
+                    let mut raw=[0u8;128];read(self.dev,u64::from(g.it)*B+u64::from(k)*128,&mut raw)?;
+                    if !allocated || raw.iter().any(|&b|b!=0){return Err(Error::Unsupported);}
+                }else if allocated!=(parents[n as usize]!=0){return Err(Error::Format);}
+            }
+        }
+        Ok(())
+    }
+    // Before any write research, check immutable backup layout and bitmap tails.
+    // Backup state and free counts may legitimately lag primary metadata.
+    fn audit_backup_metadata(&mut self)->Result<(),Error>{
+        if self.blocks>256 || self.inodes>64{return Err(Error::Unsupported);}
+        let count=(self.blocks-1)/self.bpg+1;
+        let mut primary=[0u8;120];read(self.dev,1024,&mut primary)?;
+        let mut copy=[0u8;120];let mut bits=[0u8;4096];
+        if u16at(&primary,90)!=0{return Err(Error::Format);}
+        for index in 0..count as usize{
+            let g=self.groups[index];
+            if index!=0{
+                read(self.dev,u64::from(g.start)*B,&mut copy)?;
+                if u16at(&copy,90)!=index as u16 || primary[..8]!=copy[..8]
+                    || primary[20..44]!=copy[20..44] || primary[56..58]!=copy[56..58]
+                    || primary[76..80]!=copy[76..80] || primary[84..90]!=copy[84..90]
+                    || primary[92..120]!=copy[92..120]{return Err(Error::Format);}
+                for j in 0..count as u64{
+                    let mut a=[0u8;12];let mut b=[0u8;12];
+                    read(self.dev,B+j*32,&mut a)?;
+                    read(self.dev,u64::from(g.start+1)*B+j*32,&mut b)?;
+                    if a!=b{return Err(Error::Format);}
+                }
+            }
+            for (block,valid) in [(g.bb,g.end-g.start),(g.ib,self.ipg)]{
+                read(self.dev,u64::from(block)*B,&mut bits)?;
+                if (valid..32768).any(|k|bits[(k/8) as usize]&(1u8<<(k%8))==0){return Err(Error::Format);}
+            }
+        }
+        Ok(())
+    }
+    // Called after the whole-volume ownership and backup metadata audits,
+    // under the same exclusive read-only device borrow. Do not retain across mounts.
+    fn free_plan(&mut self)->Result<FreePlan,Error>{
+        if self.blocks>256 || self.inodes>64{return Err(Error::Unsupported);}
+        let mut header=[0u8;20];read(self.dev,1024,&mut header)?;
+        let mut plan=FreePlan{blocks:[false;256],inodes:[false;65],reserved:u32at(&header,8)};
+        let count=(self.blocks-1)/self.bpg+1;let mut bits=[0u8;4096];
+        for index in 0..count as usize{
+            let g=self.groups[index];read(self.dev,u64::from(g.bb)*B,&mut bits)?;
+            for k in 0..g.end-g.start{
+                let n=g.start+k;
+                if bits[(k/8) as usize]&(1u8<<(k%8))==0{
+                    if g.metadata(n){return Err(Error::Format);}plan.blocks[n as usize]=true;
+                }
+            }
+            read(self.dev,u64::from(g.ib)*B,&mut bits)?;
+            for k in 0..self.ipg{
+                let n=index as u32*self.ipg+k+1;
+                if bits[(k/8) as usize]&(1u8<<(k%8))==0{
+                    if n<11{return Err(Error::Format);}plan.inodes[n as usize]=true;
+                }
+            }
+        }
+        if plan.blocks.iter().filter(|&&b|b).count()!=u32at(&header,12) as usize ||
+            plan.inodes.iter().filter(|&&b|b).count()!=u32at(&header,16) as usize{return Err(Error::Format);}
+        Ok(plan)
     }
     fn scan_dir(&mut self,dir:u32,parent:u32,root:&Inode,mut visit:impl FnMut(&[u8],u32,u16)->bool)->Result<(),Error>{
         if root.mode!=0x4000 || root.size!=root.used as u64*B || root.used==0 || root.used>MAX_DIR_BLOCKS{return Err(Error::Unsupported);}
@@ -135,7 +310,7 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
                 else {
                     if n<11 || n==dir || n==parent || !matches!(typ,1|2) || name.is_empty() || name.len()>64 || name.iter().any(|&c|c<32||c==127||c==b'/'||c==b'\\'||c==b':') || core::str::from_utf8(name).is_err(){return Err(Error::Unsupported);}
                     let inode=self.inode(n)?;
-                    if inode.mode!=(if typ==1{0x8000}else{0x4000}) || inode.blocks[..inode.used].iter().any(|b|root.blocks[..root.used].contains(b)) || root.blocks[..root.used].contains(&inode.indirect){return Err(Error::Format);}
+                    if inode.mode!=(if typ==1{0x8000}else{0x4000}) || inode.references(&root.blocks[..root.used]){return Err(Error::Format);}
                     if typ==2 && (inode.size!=inode.used as u64*B || inode.used==0 || inode.used>MAX_DIR_BLOCKS){return Err(Error::Unsupported);}
                     // Validate all entries, even after finding the requested one.
                     if !found{found=visit(name,n,inode.mode);}
@@ -161,7 +336,7 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
             self.scan_dir(dir,parent,&current,|b,n,_|{if b==part.as_bytes(){if selected.is_some(){duplicate=true;}selected=Some(n);}false})?;
             if duplicate{return Err(Error::Format);}
             let n=selected.ok_or(Error::Missing)?;let inode=self.inode(n)?;
-            if dirs[..depth].contains(&n) || inode.blocks[..inode.used].iter().any(|b|dir_blocks[..seen_blocks].contains(b)) || dir_blocks[..seen_blocks].contains(&inode.indirect){return Err(Error::Chain);}
+            if dirs[..depth].contains(&n) || inode.references(&dir_blocks[..seen_blocks]){return Err(Error::Chain);}
             if parts.peek().is_none(){return if inode.mode==0x8000{Ok(inode)}else{Err(Error::Unsupported)};}
             if inode.mode!=0x4000{return Err(Error::Path);}
             parent=dir;dir=n;
@@ -181,7 +356,7 @@ impl<Bk:Backend> Filesystem for Ext2<'_,Bk>{
     fn read_range(&mut self,name:&str,offset:u64,out:&mut[u8])->Result<usize,Error>{
         let i=self.lookup(name)?;let count=i.size.saturating_sub(offset).min(out.len() as u64) as usize;
         let mut done=0;while done<count{let pos=offset+done as u64;let within=pos%B;let len=(B-within).min((count-done) as u64) as usize;
-            let block=i.blocks[(pos/B) as usize];if block==0{out[done..done+len].fill(0);}else{read(self.dev,u64::from(block)*B+within,&mut out[done..done+len])?;}done+=len;}Ok(count)
+            let block=i.block((pos/B) as usize);if block==0{out[done..done+len].fill(0);}else{read(self.dev,u64::from(block)*B+within,&mut out[done..done+len])?;}done+=len;}Ok(count)
     }
 }
 // Embedded, immutable fixture only. Faults alter the returned bytes, never storage.
@@ -360,7 +535,7 @@ impl Backend for BulkFixture{
         let ino=132*4096+2*128;let ptr=11*4096;
         // Cross-sector duplicate, missing data pointer, metadata alias,
         // nonzero unused slot, invalid i_blocks, over-limit size.
-        let (off,value)=match self.fault{1=>(ptr+128*4,13u32),2=>(ptr+128*4,0),3=>(ptr+128*4,130),4=>(ptr+180*4,13),5=>(ino+28,8),6=>(ino+4,1037*4096),_=>(usize::MAX,0)};
+        let (off,value)=match self.fault{1=>(ptr+128*4,13u32),2=>(ptr+128*4,0),3=>(ptr+128*4,130),4=>(ptr+180*4,13),5=>(ino+28,8),6=>(ino+108,2),_=>(usize::MAX,0)};
         if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
     }
 }
@@ -394,7 +569,7 @@ impl Backend for SparseFixture{
         if count==0 || count>2 || lba>=2048 || u64::from(count)>2048-lba || dst.len()!=count as usize*512{return Err(BlockError::Range);}
         let start=lba as usize*512;dst.copy_from_slice(&raw[start..start+dst.len()]);
         let ino=132*4096+3*128;let ptr=239*4096;
-        let (off,value)=match self.fault{1=>(ino+28,40u32),2=>(ptr+1023*4,240),3=>(ptr+1023*4,130),4=>(ino+4,1037*4096),5=>(ino+92,240),6=>(ptr+128*4,0),_=>(usize::MAX,0)};
+        let (off,value)=match self.fault{1=>(ino+28,40u32),2=>(ptr+1023*4,240),3=>(ptr+1023*4,130),4=>(ino+108,2),5=>(ino+92,240),6=>(ptr+128*4,0),_=>(usize::MAX,0)};
         if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
     }
 }
@@ -402,6 +577,337 @@ fn sparse_test()->Result<(),Error>{
     let mut dev=Device::new(SparseFixture{fault:0}).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;sparse_probe(&mut fs)?;
     for fault in 1..=6{let mut dev=Device::new(SparseFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("games/data/sparse.bin").is_ok(){return Err(Error::Format);}}}
     serial::line("ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6");Ok(())
+}
+fn double_probe<Bk:Backend>(fs:&mut Ext2<'_,Bk>)->Result<(),Error>{
+    const SIZE:u64=(1u64<<32)+17;const PATH:&str="/ext2/games/data/double.bin";
+    let mut v=Vfs::new();v.mount("ext2",fs)?;
+    if v.stat(PATH)!=Ok(SIZE) || v.open(PATH,true)!=Err(Error::ReadOnly){return Err(Error::Format);}
+    let h=v.open(PATH,false)?;let mut buf=[0xa5u8;4096];
+    let expected=|pos:u64| if matches!(pos/4096,1036|2059|2060|1048575|1048576){((pos*37+pos/4096*11+19)&255) as u8}else{0};
+    for off in [0u64,1035*4096,1036*4096,1037*4096,2059*4096,2060*4096,2061*4096,1048574*4096,1048575*4096,1048576*4096,1036*4096-19,2060*4096-19,(1u64<<32)-19]{
+        if v.seek(h,off)!=Ok(off){return Err(Error::Format);}buf.fill(0xa5);let n=(SIZE-off).min(4096) as usize;
+        if v.read_handle(h,&mut buf)!=Ok(n) || v.position(h)!=Ok(off+n as u64) || !buf[..n].iter().enumerate().all(|(i,&b)|b==expected(off+i as u64)) || buf[n..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}
+    }
+    v.seek(h,SIZE)?;if v.read_handle(h,&mut buf)!=Ok(0){return Err(Error::Format);}v.close(h)?;
+    if v.read_handle(h,&mut buf)!=Err(Error::Handle){return Err(Error::Format);}Ok(())
+}
+struct DoubleFixture{fault:u8}
+impl Backend for DoubleFixture{
+    fn geometry(&self)->Geometry{Geometry{blocks:2048,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+        if count==0 || count>2 || lba>=2048 || u64::from(count)>2048-lba || dst.len()!=count as usize*512{return Err(BlockError::Range);}
+        let start=lba as usize*512;dst.copy_from_slice(&raw[start..start+dst.len()]);
+        let ino=132*4096+5*128;let root=245*4096;
+        let (off,value)=match self.fault{1=>(root+4,246u32),2=>(246*4096,245),3=>(247*4096,249),4=>(root+4,130),5=>(248*4096+1013*4,254),6=>(ino+28,64),7=>(ino+108,2),8=>(ino+96,245),9=>(4*4096+10*128+40,6),10=>(38*4096+56,0),11=>(ino+26,(72<<16)|2),12=>(4096+16,4),13=>(38*4096+64,u32::from_le_bytes(*b"bulk")),14=>(128*4096+56,0),15=>(129*4096,7),16=>(2*4096+16,0),17=>(3*4096+4,0),18=>(128*4096+104,0),_=>(usize::MAX,0)};
+        if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
+    }
+}
+// Diagnostic-only transaction overlay. No WriteBackend, no hardware writes.
+// A failed transaction discards every staged sector; original fixture is immutable.
+const STAGE_SECTORS:usize=32;
+#[derive(Clone,Copy)]
+struct StagedSector {lba:u64,bytes:[u8;512]}
+struct Scratch {source:DoubleFixture,pages:[StagedSector;STAGE_SECTORS],len:usize,limit:usize}
+impl Scratch {
+    fn new(limit:usize)->Self{Self{source:DoubleFixture{fault:0},pages:[StagedSector{lba:0,bytes:[0;512]};STAGE_SECTORS],len:0,limit:limit.min(STAGE_SECTORS)}}
+    fn patch(&mut self,mut off:u64,mut data:&[u8])->Result<(),Error>{
+        if off>1048576 || data.len() as u64>1048576-off{return Err(Error::Format);}
+        while !data.is_empty(){
+            let lba=off/512;let within=(off%512) as usize;let n=(512-within).min(data.len());
+            let slot=match self.pages[..self.len].iter().position(|p|p.lba==lba){Some(i)=>i,None=>{
+                if self.len==self.limit{return Err(Error::Full);}
+                let i=self.len;self.source.read_raw(lba,1,&mut self.pages[i].bytes).map_err(|_|Error::Io)?;
+                self.pages[i].lba=lba;self.len+=1;i
+            }};
+            self.pages[slot].bytes[within..within+n].copy_from_slice(&data[..n]);off+=n as u64;data=&data[n..];
+        }Ok(())
+    }
+    fn stage_direct(&mut self,ino:u32,off:u64,data:&[u8])->Result<(),Error>{
+        if self.len!=0{return Err(Error::Unsupported);}
+        let result=self.stage_direct_inner(ino,off,data);
+        if result.is_err(){self.len=0;}result
+    }
+    fn stage_direct_inner(&mut self,ino:u32,off:u64,data:&[u8])->Result<(),Error>{
+        if data.is_empty(){return Err(Error::Unsupported);}
+        let end=off.checked_add(data.len() as u64).ok_or(Error::Format)?;
+        let (groups,bpg,count,ino_off,mut blocks,old_used,new_used,free,allocation,size)={
+            let mut dev=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;
+            fs.audit_ownership()?;fs.audit_backup_metadata()?;
+            let i=fs.inode(ino)?;
+            if i.mode!=0x8000 || i.links!=1 || i.used>12 || i.indirect!=0 || off>i.size || end>12*B || i.blocks[..i.used].contains(&0){return Err(Error::Unsupported);}
+            let size=i.size.max(end);let new_used=((size+B-1)/B) as usize;let mut blocks=[0u32;12];blocks[..i.used].copy_from_slice(&i.blocks[..i.used]);
+            let mut plan=fs.free_plan()?;let free=plan.blocks.iter().filter(|&&b|b).count() as u32;
+            let allocation=if new_used>i.used{Some(plan.reserve(new_used-i.used,false)?)}else{None};
+            let g=fs.groups[((ino-1)/fs.ipg) as usize];let ino_off=u64::from(g.it)*B+u64::from((ino-1)%fs.ipg)*128;
+            (fs.groups,fs.bpg,((fs.blocks-1)/fs.bpg+1) as usize,ino_off,blocks,i.used,new_used,free,allocation,size)
+        };
+        let added=new_used-old_used;
+        if let Some(a)=allocation{
+            let mut per_group=[0u16;MAX_GROUPS];
+            for k in 0..added{
+                let b=a.blocks[k];blocks[old_used+k]=b;
+                self.patch(u64::from(b)*B,&[0;4096])?;
+                let gi=(b/bpg) as usize;let g=groups[gi];let local=b-g.start;
+                let bitmap=u64::from(g.bb)*B+u64::from(local/8);let mut byte=[0u8;1];
+                {let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;read(&mut d,bitmap,&mut byte)?;}
+                if byte[0]&(1u8<<(local%8))!=0{return Err(Error::Format);}
+                byte[0]|=1u8<<(local%8);self.patch(bitmap,&byte)?;per_group[gi]+=1;
+                self.patch(ino_off+40+4*(old_used+k) as u64,&b.to_le_bytes())?;
+            }
+            for gi in 0..count{
+                if per_group[gi]==0{continue;}
+                let mut raw=[0u8;2];let rel=gi as u64*32+12;
+                {let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;read(&mut d,B+rel,&mut raw)?;}
+                let left=u16::from_le_bytes(raw).checked_sub(per_group[gi]).ok_or(Error::Format)?;
+                for g in &groups[..count]{self.patch(u64::from(g.start+1)*B+rel,&left.to_le_bytes())?;}
+            }
+            let left=free.checked_sub(added as u32).ok_or(Error::Format)?;
+            for g in &groups[..count]{let sb=if g.start==0{1024}else{u64::from(g.start)*B};self.patch(sb+12,&left.to_le_bytes())?;}
+            self.patch(ino_off+28,&((new_used as u32)*8).to_le_bytes())?;
+        }
+        let mut done=0usize;
+        while done<data.len(){let pos=off+done as u64;let within=pos%B;let n=(B-within).min((data.len()-done) as u64) as usize;
+            self.patch(u64::from(blocks[(pos/B) as usize])*B+within,&data[done..done+n])?;done+=n;
+        }
+        self.patch(ino_off+4,&(size as u32).to_le_bytes())?;
+        // Re-mount from the staged sectors; use original readers and all audits.
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        if fs.inode(ino)?.size!=size || fs.free_plan()?.blocks.iter().filter(|&&b|b).count()!=free as usize-added{return Err(Error::Format);}Ok(())
+    }
+}
+impl Backend for &mut Scratch{
+    fn geometry(&self)->Geometry{self.source.geometry()}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        self.source.read_raw(lba,count,dst)?;
+        for p in &self.pages[..self.len]{if p.lba>=lba && p.lba-lba<u64::from(count){let i=(p.lba-lba) as usize*512;dst[i..i+512].copy_from_slice(&p.bytes);}}
+        Ok(())
+    }
+}
+// Fixed, disposable P3.10b fixture only. No public writable filesystem mount.
+// This order writes data before metadata, but is NOT a crash recovery protocol.
+pub(crate) const WRITE_SECTORS:[u64;14]=[73,74,75,76,77,78,79,2032,1040,8,1032,2,1024,34];
+const NVME_EXT2_FIRST:u64=143872;
+pub(crate) fn fixture_write_allowed(lba:u64)->bool{
+    lba.checked_sub(NVME_EXT2_FIRST).is_some_and(|n|WRITE_SECTORS.contains(&n))
+}
+fn growth_stage(scratch:&mut Scratch)->Result<(),Error>{
+    let mut payload=[0u8;3500];
+    for (i,b) in payload.iter_mut().enumerate(){*b=(i*17+3) as u8;}
+    scratch.stage_direct(11,4990,&payload)
+}
+// Check the entire 1MiB fixture against the immutable original or the staged view.
+// In particular, do not trust only a partition signature or a metadata checksum.
+fn compare_disk<Bk:Backend>(disk:&mut Device<Bk>,stage:Option<&Scratch>)->Result<(),Error>{
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut got=[0u8;1024];let mut expected=[0u8;1024];
+    for lba in (0u64..2048).step_by(2){
+        let at=lba as usize*512;expected.copy_from_slice(&raw[at..at+1024]);
+        if let Some(s)=stage{for p in &s.pages[..s.len]{if p.lba>=lba && p.lba<lba+2{
+            let off=(p.lba-lba) as usize*512;expected[off..off+512].copy_from_slice(&p.bytes);
+        }}}
+        disk.read_blocks(NVME_EXT2_FIRST+lba,2,&mut got).map_err(|_|Error::Io)?;
+        if got!=expected{return Err(Error::Format);}
+    }Ok(())
+}
+pub(crate) fn commit_fixture_growth<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    compare_disk(disk,None)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);growth_stage(&mut stage)?;let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
+    if stage.pages[..stage.len].iter().filter(|p|changed(p)).count()!=WRITE_SECTORS.len()
+        || stage.pages[..stage.len].iter().any(|p|changed(p) && !WRITE_SECTORS.contains(&p.lba))
+        || WRITE_SECTORS.iter().any(|n|!stage.pages[..stage.len].iter().any(|p|p.lba==*n && changed(p))){return Err(Error::Format);}
+    // Prove the write capability does not cover adjacent partitions or free sectors.
+    let guard=[0u8;512];
+    for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,8190]{
+        if disk.write_blocks(lba,1,&guard)!=Err(BlockError::Range){return Err(Error::Io);}
+    }
+    for n in WRITE_SECTORS{
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?;
+        disk.write_blocks(NVME_EXT2_FIRST+n,1,&p.bytes).map_err(|_|Error::Io)?;
+    }
+    disk.flush().map_err(|_|Error::Io)?;
+    serial::line("ZEROOS_P3_EXT2_COMMIT_FLUSH SECTORS=14");Ok(())
+}
+pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);growth_stage(&mut stage)?;compare_disk(disk,Some(&stage))?;
+    {
+        let mut dev=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        if fs.stat_file("hello.bin")!=Ok(8490) || fs.inode(11)?.blocks[..3]!=[7,9,254]
+            || fs.free_plan()?.blocks.iter().filter(|&&b|b).count()!=1{return Err(Error::Format);}
+        let mut buf=[0u8;512];let mut pos=0usize;
+        while pos<8490{let n=fs.read_range("hello.bin",pos as u64,&mut buf)?;if n!=(8490-pos).min(512){return Err(Error::Format);}
+            for (j,&b) in buf[..n].iter().enumerate(){let k=pos+j;let want=if k<4990{(k*37+19) as u8}else{((k-4990)*17+3) as u8};if b!=want{return Err(Error::Format);}}pos+=n;}
+        if fs.read_range("hello.bin",8490,&mut buf)!=Ok(0){return Err(Error::Format);}
+    }
+    // Export actual uncached readback bytes (not the model) for independent e2fsck.
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    for n in WRITE_SECTORS{
+        let mut actual=[0u8;512];disk.read_blocks(NVME_EXT2_FIRST+n,1,&mut actual).map_err(|_|Error::Io)?;
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?;
+        if actual!=p.bytes{return Err(Error::Format);}
+        serial::write("ZEROOS_P3_EXT2_DISK_SECTOR LBA=");serial::number(n);serial::write(" HEX=");
+        for b in actual{serial::write_byte(HEX[(b>>4) as usize]);serial::write_byte(HEX[(b&15) as usize]);}serial::line("");
+    }
+    serial::line("ZEROOS_P3_EXT2_DISK_COMPARE BLOCKS=2048 BYTES=1048576");Ok(())
+}
+
+// Separate diagnostic capabilities. Restore only the qualified growth sectors,
+// then apply the namespace transaction to the exact original disposable image.
+const LIFE_WRITE_ORDER:[u64;11]=[2032,2040,24,32,35,1040,8,1032,2,1024,40];
+pub(crate) fn fixture_life_write_allowed(lba:u64)->bool{
+    lba.checked_sub(NVME_EXT2_FIRST).is_some_and(|n|LIFE_WRITE_ORDER.contains(&n))
+}
+#[inline(never)]
+pub(crate) fn restore_fixture_growth<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);growth_stage(&mut stage)?;
+    compare_disk(disk,Some(&stage))?;
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    for n in WRITE_SECTORS{
+        let at=n as usize*512;
+        disk.write_blocks(NVME_EXT2_FIRST+n,1,&raw[at..at+512]).map_err(|_|Error::Io)?;
+    }
+    disk.flush().map_err(|_|Error::Io)?;
+    serial::line("ZEROOS_P3_EXT2_LIFE_RESET_FLUSH SECTORS=14");Ok(())
+}
+fn lifecycle_stage(stage:&mut Scratch)->Result<(),Error>{
+    lifecycle_stage_payload(stage,b"ZeroOS lifecycle payload")
+}
+fn lifecycle_stage_payload(stage:&mut Scratch,payload:&[u8])->Result<(),Error>{
+    stage.life_transaction_payload(payload)?;
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
+    if stage.pages[..stage.len].iter().filter(|p|changed(p)).count()!=LIFE_WRITE_ORDER.len()
+        || stage.pages[..stage.len].iter().any(|p|changed(p) && !LIFE_WRITE_ORDER.contains(&p.lba))
+        || LIFE_WRITE_ORDER.iter().any(|n|!stage.pages[..stage.len].iter().any(|p|p.lba==*n && changed(p))){return Err(Error::Format);}
+    Ok(())
+}
+#[inline(never)]
+pub(crate) fn commit_fixture_lifecycle<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    commit_fixture_lifecycle_payload(disk,b"ZeroOS lifecycle payload")
+}
+#[inline(never)]
+pub(crate) fn commit_fixture_lifecycle_payload<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
+    if payload!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    compare_disk(disk,None)?;
+    serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_payload(&mut stage,payload)?;
+    // Reject writes outside the specific lifecycle allowlist before any DMA.
+    let guard=[0u8;512];
+    for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190]{
+        if disk.write_blocks(lba,1,&guard)!=Err(BlockError::Range){return Err(Error::Io);}
+    }
+    for n in LIFE_WRITE_ORDER{
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?;
+        disk.write_blocks(NVME_EXT2_FIRST+n,1,&p.bytes).map_err(|_|Error::Io)?;
+    }
+    disk.flush().map_err(|_|Error::Io)?;
+    serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11");Ok(())
+}
+#[inline(never)]
+pub(crate) fn reopen_fixture_lifecycle<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;compare_disk(disk,Some(&stage))?;
+    {
+        let mut dev=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        let plan=fs.free_plan()?;let payload=b"ZeroOS lifecycle payload";let mut buf=[0u8;64];
+        if plan.blocks.iter().any(|&b|b) || plan.inodes.iter().filter(|&&b|b).count()!=43
+            || fs.stat_file("hello.bin")!=Ok(5000) || fs.stat_file("work/saved.bin")!=Ok(payload.len() as u64)
+            || fs.read_range("work/saved.bin",0,&mut buf)!=Ok(payload.len()) || buf[..payload.len()]!=payload[..]
+            || fs.stat_file("work/draft.bin")!=Err(Error::Missing) || fs.stat_file("work/renamed-long.bin")!=Err(Error::Missing){return Err(Error::Format);}
+    }
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    for n in 0..2048u64{
+        if !LIFE_WRITE_ORDER.contains(&n){continue;}
+        let mut actual=[0u8;512];disk.read_blocks(NVME_EXT2_FIRST+n,1,&mut actual).map_err(|_|Error::Io)?;
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?;
+        if actual!=p.bytes{return Err(Error::Format);}
+        serial::write("ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA=");serial::number(n);serial::write(" HEX=");
+        for b in actual{serial::write_byte(HEX[(b>>4) as usize]);serial::write_byte(HEX[(b&15) as usize]);}serial::line("");
+    }
+    serial::line("ZEROOS_P3_EXT2_LIFE_DISK_COMPARE BLOCKS=2048 BYTES=1048576");Ok(())
+}
+
+fn staged_write_probe()->Result<(),Error>{
+    let mut scratch=Scratch::new(STAGE_SECTORS);let mut payload=[0u8;3500];
+    for (i,b) in payload.iter_mut().enumerate(){*b=(i*17+3) as u8;}
+    // Capacity exhaustion and invalid gaps must leave no staged changes.
+    if scratch.stage_direct(11,5000,&[0;16384])!=Err(Error::Full) || scratch.len!=0{return Err(Error::Format);}
+    if scratch.stage_direct(11,5001,&[1])!=Err(Error::Unsupported) || scratch.len!=0{return Err(Error::Format);}
+    // Force exhaustion after two sectors were staged, not just before mutation.
+    scratch.limit=2;
+    if scratch.stage_direct(11,4990,&payload)!=Err(Error::Full) || scratch.len!=0{return Err(Error::Format);}
+    {let mut d=Device::new(&mut scratch).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;if fs.stat_file("hello.bin")!=Ok(5000){return Err(Error::Format);}}
+    scratch.limit=STAGE_SECTORS;
+    // Standalone overwrite crossing a physical block boundary, no allocation.
+    scratch.stage_direct(11,4090,&payload[..24])?;
+    {let mut d=Device::new(&mut scratch).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        let mut buf=[0u8;26];
+        if fs.stat_file("hello.bin")!=Ok(5000) || fs.free_plan()?.blocks.iter().filter(|&&b|b).count()!=2 || fs.read_range("hello.bin",4089,&mut buf)!=Ok(26)
+            || buf[0]!=(4089u32*37+19) as u8 || buf[1..25]!=payload[..24] || buf[25]!=(4114u32*37+19) as u8{return Err(Error::Format);}
+    }
+    scratch.len=0;
+    scratch.stage_direct(11,4990,&payload)?;
+    {let mut d=Device::new(&mut scratch).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        if fs.stat_file("hello.bin")!=Ok(8490) || fs.inode(11)?.blocks[..3]!=[7,9,254]{return Err(Error::Format);}
+        let mut buf=[0u8;512];let mut pos=0usize;
+        while pos<8490{let n=fs.read_range("hello.bin",pos as u64,&mut buf)?;if n!=(8490-pos).min(512){return Err(Error::Format);}
+            for (j,&b) in buf[..n].iter().enumerate(){let k=pos+j;let want=if k<4990{(k*37+19) as u8}else{payload[k-4990]};if b!=want{return Err(Error::Format);}}pos+=n;}
+        if fs.read_range("hello.bin",8490,&mut buf)!=Ok(0){return Err(Error::Format);}
+    }
+    // Drop overlay and read original again; no persistent mutation.
+    let mut d=Device::new(DoubleFixture{fault:0}).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+    if fs.stat_file("hello.bin")!=Ok(5000) || fs.free_plan()?.blocks.iter().filter(|&&b|b).count()!=2{return Err(Error::Format);}
+    Ok(())
+}
+
+// Exercise actual bitmap-derived planning, including atomic ENOSPC in scratch.
+fn allocation_probe<Bk:Backend>(fs:&mut Ext2<'_,Bk>)->Result<(),Error>{
+    let mut p=fs.free_plan()?;let original=p;
+    if p.blocks.iter().filter(|&&b|b).count()!=2 || p.inodes.iter().filter(|&&b|b).count()!=45 || p.reserved!=0{return Err(Error::Format);}
+    if p.reserve(3,true)!=Err(Error::Full) || p!=original{return Err(Error::Format);}
+    if p.reserve(9,true)!=Err(Error::Unsupported) || p!=original{return Err(Error::Format);}
+    if p.reserve(0,false)!=Err(Error::Unsupported) || p!=original{return Err(Error::Format);}
+    let a=p.reserve(1,true)?;let b=p.reserve(1,true)?;
+    if a.blocks[0]!=254 || b.blocks[0]!=255 || a.inode!=Some(14) || b.inode!=Some(15){return Err(Error::Format);}
+    let exhausted=p;
+    if p.reserve(1,true)!=Err(Error::Full) || p!=exhausted{return Err(Error::Format);}
+    for _ in 0..43{p.reserve(0,true)?;}
+    let exhausted=p;
+    if p.reserve(0,true)!=Err(Error::Full) || p!=exhausted{return Err(Error::Format);}
+    let mut reserved=original;reserved.reserved=1;let before=reserved;
+    if reserved.reserve(2,true)!=Err(Error::Full) || reserved!=before{return Err(Error::Format);}
+    if reserved.reserve(1,false)?.blocks[0]!=254{return Err(Error::Format);}
+    // A failed inode allocation must not consume otherwise available blocks.
+    let mut no_inode=original;no_inode.inodes.fill(false);let before=no_inode;
+    if no_inode.reserve(1,true)!=Err(Error::Full) || no_inode!=before{return Err(Error::Format);}
+    // Re-read the on-disk bitmap; all reservations above existed only in RAM.
+    if fs.free_plan()?!=original{return Err(Error::Format);}Ok(())
+}
+fn double_test()->Result<(),Error>{
+    let mut dev=Device::new(DoubleFixture{fault:0}).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;double_probe(&mut fs)?;
+    for fault in 1..=8{let mut dev=Device::new(DoubleFixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("games/data/double.bin").is_ok(){return Err(Error::Format);}}}
+    serial::line("ZEROOS_P3_EXT2_DOUBLE_OK LOGICAL=4294967313 DATA=5 CASES=8");
+    fs.audit_ownership()?;
+    for fault in 9..=12{let mut dev=Device::new(DoubleFixture{fault}).map_err(|_|Error::Io)?;
+        let mut bad=Ext2::mount(&mut dev)?;if bad.audit_ownership().is_ok(){return Err(Error::Format);}}
+    serial::line("ZEROOS_P3_EXT2_OWNERSHIP_OK BLOCKS=256 INODES=64 CASES=4");
+    fs.audit_backup_metadata()?;
+    for fault in 13..=18{let mut dev=Device::new(DoubleFixture{fault}).map_err(|_|Error::Io)?;
+        let mut bad=Ext2::mount(&mut dev)?;
+        let result=if fault==13{bad.audit_ownership()}else{bad.audit_backup_metadata()};
+        if result.is_ok(){return Err(Error::Format);}}
+    serial::line("ZEROOS_P3_EXT2_METADATA_OK CASES=6");
+    allocation_probe(&mut fs)?;
+    serial::line("ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
+    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;Ok(())
 }
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{
@@ -413,7 +919,7 @@ pub(crate) fn self_test()->bool{
         v.seek(h,4990)?;out.fill(0xa5);if v.read_handle(h,&mut out)!=Ok(10) || v.read_handle(h,&mut out)!=Ok(0) || !out[..10].iter().enumerate().all(|(i,&b)|b==((i+4990)*37+19) as u8) || out[10..].iter().any(|&b|b!=0xa5){return Err(Error::Format);}v.close(h)?;
         serial::line("ZEROOS_P3_EXT2_RANGE_OK OFFSET=4000 BYTES=256");
         for fault in 1..=6{let mut dev=Device::new(Fixture{fault}).map_err(|_|Error::Io)?;if let Ok(mut fs)=Ext2::mount(&mut dev){if fs.stat_file("hello.bin").is_ok(){return Err(Error::Format);}}}
-        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;groups_test()?;nested_test()?;multidirectory_test()?;bulk_reject_test()?;sparse_test()?;Ok(())
+        serial::line("ZEROOS_P3_EXT2_REJECT_OK CASES=6");indirect_test()?;groups_test()?;nested_test()?;multidirectory_test()?;bulk_reject_test()?;sparse_test()?;double_test()?;Ok(())
     };run().is_ok()
 }
 
@@ -486,5 +992,13 @@ pub(crate) fn nvme_test<Bk:Backend>(dev:&mut Device<Bk>)->Result<(),Error>{
     serial::line("ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591");
     sparse_probe(&mut fs)?;
     serial::line("ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5");
+    double_probe(&mut fs)?;
+    serial::line("ZEROOS_P3_EXT2_NVME_DOUBLE_OK LOGICAL=4294967313 DATA=5");
+    fs.audit_ownership()?;
+    serial::line("ZEROOS_P3_EXT2_NVME_OWNERSHIP_OK BLOCKS=256 INODES=64");
+    fs.audit_backup_metadata()?;
+    serial::line("ZEROOS_P3_EXT2_NVME_METADATA_OK");
+    allocation_probe(&mut fs)?;
+    serial::line("ZEROOS_P3_EXT2_NVME_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
     Ok(())
 }

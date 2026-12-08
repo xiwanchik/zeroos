@@ -1,0 +1,29 @@
+=== ram256-cpu1 ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+ram256-cpu1.img: 19/64 files (26.3% non-contiguous), 255/256 blocks
+PASS: readback reconstructed from actual sector evidence, SHA256=9906c631b813a85337ba71d18b2cdbabba31b8531e35644c24e2dc5cb474d18f
+=== ram512-cpu2 ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+ram512-cpu2.img: 19/64 files (26.3% non-contiguous), 255/256 blocks
+PASS: readback reconstructed from actual sector evidence, SHA256=9906c631b813a85337ba71d18b2cdbabba31b8531e35644c24e2dc5cb474d18f
+=== ram2048-cpu4 ===
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+ram2048-cpu4.img: 19/64 files (26.3% non-contiguous), 255/256 blocks
+PASS: readback reconstructed from actual sector evidence, SHA256=9906c631b813a85337ba71d18b2cdbabba31b8531e35644c24e2dc5cb474d18f
+EXT2_DISK_GROWTH_OFFLINE PASS=3 FAIL=0 TOTAL=3
+WSL_EXIT_CODE=0

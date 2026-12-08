@@ -35,5 +35,5 @@ def build():
     return old[:START]+a+old[END:]
 if __name__=='__main__':
     raw=build();pin=hashlib.sha256(raw).hexdigest();assert pin=='e0eca5b2a54aed9daa29c1c298ba52605cf11389073297dfd406ba073da44a3a'
-    (r/'tests/nvme-ext2-test.img.gz').write_bytes(gzip.compress(raw,compresslevel=9,mtime=0))
+    (r/'tests/nvme-ext2-p3.9k.img.gz').write_bytes(gzip.compress(raw,compresslevel=9,mtime=0))
     (r/'fixtures/ext2-nvme-sparse.img').write_bytes(raw[START:END]);print('PASS: exact sparse NVMe fixture',pin)

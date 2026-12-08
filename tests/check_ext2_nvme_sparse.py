@@ -3,7 +3,7 @@ from pathlib import Path
 import gzip, hashlib, struct
 from make_ext2_nvme_sparse import build,SLOTS,SIZE
 r=Path(__file__).resolve().parents[1];B=4096;start=143872*512;end=145920*512
-image=gzip.decompress((r/'tests/nvme-ext2-test.img.gz').read_bytes());old=gzip.decompress((r/'tests/nvme-ext2-p3.9j.img.gz').read_bytes());a=image[start:end];o=old[start:end]
+image=gzip.decompress((r/'tests/nvme-ext2-p3.9k.img.gz').read_bytes());old=gzip.decompress((r/'tests/nvme-ext2-p3.9j.img.gz').read_bytes());a=image[start:end];o=old[start:end]
 assert image==build() and image[:start]==old[:start] and image[end:]==old[end:]
 assert a==(r/'fixtures/ext2-nvme-sparse.img').read_bytes() and hashlib.sha256(a).hexdigest()=='2832c0a5828528a3353152a96a719c8c6d14341698e4fa30e3609b458b97617f'
 u16=lambda p:struct.unpack_from('<H',a,p)[0];u32=lambda p:struct.unpack_from('<I',a,p)[0]
@@ -29,7 +29,7 @@ while pos<39*B:
     n,rec,names,typ=struct.unpack_from('<IHBB',a,pos);assert rec>=8 and rec%4==0 and pos+rec<=39*B and names<=rec-8
     rows.append((n,a[pos+8:pos+8+names],typ));pos+=rec
 assert rows==[(34,b'groups.bin',1),(35,b'bulk.bin',1),(36,b'sparse.bin',1),(37,b'zero.bin',1)]
-for off,value in [(p+28,40),(ptr*B+1023*4,240),(ptr*B+1023*4,130),(p+4,1037*B),(p+92,240),(ptr*B+128*4,0)]:assert u32(off)!=value
+for off,value in [(p+28,40),(ptr*B+1023*4,240),(ptr*B+1023*4,130),(p+108,2),(p+92,240),(ptr*B+128*4,0)]:assert u32(off)!=value
 s=(r/'src/ext2.rs').read_text();assert 'let ino=132*4096+3*128;let ptr=239*4096;' in s and '/tmp/z9' not in s
 assert 'MAX_FILE_BLOCKS:usize=12+1024' in s and '(allocated+extra)*8' in s and 'out[done..done+len].fill(0)' in s and 'else if mode==0x4000' in s
 print('PASS: sparse logical extent, exact allocated data, zero-file, counts, six fault fields and preserved prior files')

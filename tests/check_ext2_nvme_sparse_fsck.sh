@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 python3 - "$work/partition.img" <<'PY'
 import gzip,hashlib,pathlib,sys
-with gzip.open('nvme-ext2-test.img.gz','rb') as f: image=f.read(74727937)
+with gzip.open('nvme-ext2-p3.9k.img.gz','rb') as f: image=f.read(74727937)
 assert len(image)==74727936
 assert hashlib.sha256(image).hexdigest()=='e0eca5b2a54aed9daa29c1c298ba52605cf11389073297dfd406ba073da44a3a'
 a=image[143872*512:145920*512]

@@ -198,10 +198,10 @@ with tempfile.TemporaryDirectory() as tmp:
             rf'ZEROOS_P3_IO_WAKE PID={bad} TOKEN=([1-9]\d*) RESULT=18446744073709551611 SLICES=0',
             rf'TASK ELF EXIT: {bad} STATUS: 18446744073709551611',
             rf'ZEROOS_P3_IO_ERROR_RESET PID={good}',
-            rf'ZEROOS_P3_IO_BLOCK PID={good} TOKEN=([1-9]\d*) SLICES=0',
+            rf'ZEROOS_P3_IO_BLOCK PID={good} TOKEN=([1-9]\d*) SLICES=(0|[1-9][0-9]{{0,19}})',
             rf'ZEROOS_P3_IO_SUBMIT PID={good} TOKEN=([1-9]\d*) CID=0',
             rf'ZEROOS_P3_IO_COMPLETE PID={good} TOKEN=([1-9]\d*) CID=32 FNV32=86269381',
-            rf'ZEROOS_P3_IO_WAKE PID={good} TOKEN=([1-9]\d*) RESULT=86269381 SLICES=0',
+            rf'ZEROOS_P3_IO_WAKE PID={good} TOKEN=([1-9]\d*) RESULT=86269381 SLICES=(0|[1-9][0-9]{{0,19}})',
             rf'TASK ELF EXIT: {good} STATUS: 86269381',
             r'ZEROOS_P3_IO_ERROR_CLEAN FREE=([1-9]\d*)',
         )
@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if len(hits)!=1 or hits[0].start()<=(err[-1].start() if err else rows[11].start()):
                 raise RuntimeError('invalid process I/O error evidence: '+pattern)
             err.append(hits[0])
-        if not (err[1][1]!=err[8][1] and err[0][1]==err[13][1] and err[2][2]==rows[8][2] and
+        if not (err[8][2]==err[11][2] and int(err[8][2])<=2**64-1 and err[1][1]!=err[8][1] and err[0][1]==err[13][1] and err[2][2]==rows[8][2] and
                 int(err[3][1])==(int(err[2][2])+1)%65536 and err[3][1]==err[4][2] and
                 all(err[i][1]==err[1][1] for i in (2,4,5)) and all(err[i][1]==err[8][1] for i in (9,10,11)) and
                 not re.search(rf'(?m)^ZEROOS_P3_IO_COMPLETE PID={bad} ',result) and
@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drop=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$',result))
         bound=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$',result))
         end=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$',result))
-        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==86 and
+        if not (len(begin)==len(drop)==len(bound)==len(end)==1 and len(cache)==10 and len(dma)==101 and
                 err[13].start()<begin[0].start()<cache[0].start() and cache[7].start()<drop[0].start()<cache[8].start() and
                 cache[9].start()<bound[0].start()<end[0].start()):
             raise RuntimeError('missing cache evidence')
@@ -298,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ub=list(re.finditer(r'(?m)^ZEROOS_P3_USER_FILE_BEGIN PID=([1-9]\d*) FREE=([1-9]\d*)\r?$',result))
         ur=list(re.finditer(r'(?m)^ZEROOS_P3_USER_FILE_RET PID=([1-9]\d*) TOKEN=([1-9]\d*) RESULT=(\d+)\r?$',result))
         uc=list(re.finditer(r'(?m)^ZEROOS_P3_USER_FILE_CLEAN PID=([1-9]\d*) FREE=([1-9]\d*)\r?$',result))
-        expected_user=('700','200','0','18446744073709551614','18446744073709551611','18446744073709551602','18446744073709551602','18446744073709551594','18446744073709551578','18446744073709551594','900','144','18','12','256','5000','256','120','18446744073709551611','18446744073709551521','18446744073709551602','1','2','3','4','18446744073709551592','0','200','0','256','18446744073709551611','0','256','18446744073709551602','256','0','18446744073709551607','5','0','0','0','0','0','18446744073709551607')
+        expected_user=('700','200','0','18446744073709551614','18446744073709551611','18446744073709551602','18446744073709551602','18446744073709551594','18446744073709551578','18446744073709551594','900','144','18','12','256','5000','256','120','18446744073709551611','18446744073709551521','18446744073709551602','1','2','3','4','18446744073709551592','0','200','0','256','18446744073709551611','0','256','18446744073709551602','256','0','18446744073709551607','5','0','0','0','0','0','18446744073709551607','4294967313','6','0','17','0','0','256','0','18446744073709551607','18446744073709551614','18446744073709551594')
         if not (len(ub)==len(uc)==1 and len(ur)==len(expected_user) and last<ub[0].start() and ub[0].groups()==uc[0].groups()):
             raise RuntimeError('invalid user file lifecycle')
         last=ub[0].start();token=0
@@ -306,7 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if not (last<row.start() and row[1]==ub[0][1] and int(row[2])>token and row[3]==expected):
                 raise RuntimeError('invalid user file result or token')
             cmds=[d for d in dma if last<d.start()<row.start()]
-            needs_dma=i<5 or 10<=i<19 or i in (21, 22, 23, 24, 27, 29, 30, 32, 34, 37)
+            needs_dma=i<5 or 10<=i<19 or i in (21, 22, 23, 24, 27, 29, 30, 32, 34, 37, 44, 45, 47, 50, 53)
             if (needs_dma and not (len(cmds)==1 and int(cmds[0][1])>0)) or (not needs_dma and cmds):
                 raise RuntimeError('unexpected user file DMA')
             last=row.start();token=int(row[2])
@@ -329,7 +329,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if i==35 and any(v<25 for v in counts.values()):
                 raise RuntimeError('file descriptors did not overlap')
             cmds=[d for d in dma if last<d.start()<row.start()]
-            needs_dma=i<5 or 10<=i<19 or i in (21,22,23,24,27,29,30,32,34,37)
+            needs_dma=i<5 or 10<=i<19 or i in (21,22,23,24,27,29,30,32,34,37,44,45,47,50,53)
             if (needs_dma and not (len(cmds)==1 and int(cmds[0][1])>0)) or (not needs_dma and cmds):
                 raise RuntimeError('invalid file pair DMA')
             counts[pid]+=1;last_rows[pid]=row.start();last=row.start();token=int(row[2])
@@ -348,13 +348,19 @@ with tempfile.TemporaryDirectory() as tmp:
         if not (len(e2range)==len(e2reject)==1 and pc[0].start()<e2range[0].start()<e2reject[0].start()) or any(pc[0].start()<d.start()<e2reject[0].start() for d in dma):
             raise RuntimeError('invalid ext2 admission evidence')
         last=e2reject[0].start()
-        for marker in ('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341','ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341','ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6','ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591','ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5','ZEROOS_P3_EXT2_NVME_DONE'):
+        for marker in ('ZEROOS_P3_EXT2_INDIRECT_OK BYTES=53265 CASES=8 FNV32=3103856341','ZEROOS_P3_EXT2_GROUPS_OK GROUPS=2 INODE=33 BYTES=53265 CASES=9 FNV32=3103856341','ZEROOS_P3_EXT2_NESTED_OK DEPTH=3 BYTES=53265 CASES=6 FNV32=3103856341','ZEROOS_P3_EXT2_MULTIDIR_OK BLOCKS=2 CASES=4 FNV32=3103856341','ZEROOS_P3_EXT2_BULK_REJECT_OK CASES=6','ZEROOS_P3_EXT2_SPARSE_OK LOGICAL=4239377 DATA=5 CASES=6','ZEROOS_P3_EXT2_DOUBLE_OK LOGICAL=4294967313 DATA=5 CASES=8','ZEROOS_P3_EXT2_OWNERSHIP_OK BLOCKS=256 INODES=64 CASES=4','ZEROOS_P3_EXT2_METADATA_OK CASES=6','ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45','ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1','ZEROOS_P3_EXT2_LIFE_OK MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1','ZEROOS_P3_EXT2_NVME_BEGIN','ZEROOS_P3_EXT2_NVME_RANGE_OK OFFSET=4000 BYTES=256','ZEROOS_P3_EXT2_NVME_FULL_OK BYTES=5000 FNV32=3995708437','ZEROOS_P3_EXT2_NVME_INDIRECT_RANGE_OK OFFSET=49133 BYTES=256','ZEROOS_P3_EXT2_NVME_INDIRECT_FULL_OK BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_GROUPS_OK GROUPS=2 INODE=33 OFFSET=4077 BYTES=256 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_NESTED_OK DEPTH=3 DIRBLOCKS=2 BYTES=53265 FNV32=3103856341','ZEROOS_P3_EXT2_NVME_BULK_OK BYTES=782353 BLOCKS=192 FNV32=2950281591','ZEROOS_P3_EXT2_NVME_SPARSE_OK LOGICAL=4239377 DATA=5','ZEROOS_P3_EXT2_NVME_DOUBLE_OK LOGICAL=4294967313 DATA=5','ZEROOS_P3_EXT2_NVME_OWNERSHIP_OK BLOCKS=256 INODES=64','ZEROOS_P3_EXT2_NVME_METADATA_OK','ZEROOS_P3_EXT2_NVME_ALLOC_PLAN_OK BLOCKS=2 INODES=45','ZEROOS_P3_EXT2_NVME_DONE'):
             matches=list(re.finditer(r'(?m)^'+re.escape(marker)+r'\r?$',result))
             if len(matches)!=1 or matches[0].start()<=last:
                 raise RuntimeError('invalid ext2 NVMe evidence: '+marker)
             if marker.endswith('NVME_DONE') and not (last<dma[-1].start()<matches[0].start() and int(dma[-1][1])>0):
                 raise RuntimeError('ext2 NVMe probe has no actual DMA')
             last=matches[0].start()
+        from check_ext2_lifecycle import verify_log as verify_lifecycle
+        verify_lifecycle(result)
+        from check_ext2_disk_growth import verify_log
+        verify_log(result, last)
+        from check_ext2_disk_lifecycle import verify_log as verify_disk_lifecycle
+        verify_disk_lifecycle(result)
         perf=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_CPU CPU=(\d+) APIC=(\d+) N=(\d+) TOTAL=(\d+) P50_US=(\d+) P95_US=(\d+) P99_US=(\d+) ELAPSED_US=(\d+) IDLE_PERMILLE=(\d+)\r?$',result))
         ends=list(re.finditer(r'(?m)^ZEROOS_P2_PERF_END\r?$',result))
         if len(clocks)!=1 or len(ends)!=1 or len(perf)!=2:

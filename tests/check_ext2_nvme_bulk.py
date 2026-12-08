@@ -42,6 +42,6 @@ assert '/tmp/z9' not in s
 assert p==132*B+2*128 and ptr==11
 assert 13 in blocks[:12] and blocks[140]!=13 and 130 not in blocks
 for off,value in [(ptr*B+128*4,13),(ptr*B+128*4,0),(ptr*B+128*4,130),
-                  (ptr*B+180*4,13),(p+28,8),(p+4,1037*B)]:
+                  (ptr*B+180*4,13),(p+28,8),(p+108,2)]:
     assert u32(off)!=value
 print('PASS: bulk fault injector source offsets match all six real mutation fields')

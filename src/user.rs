@@ -664,7 +664,7 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_handles:UserFiles, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<bool>, file_handles:UserFiles, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -750,8 +750,8 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
         for (i,b) in raw[64..40+path_len as usize].iter_mut().enumerate(){*b=unsafe {read_volatile((full+64+i as u64) as *const u8)};}
     }
     let Ok(path)=core::str::from_utf8(&raw[40..40+path_len as usize]) else {return -22;};
-    let Ok((mount,_))=crate::vfs::split(path) else {return -22;};
-    if !matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat") {return -95;}
+    let Ok((mount,_))=crate::vfs::split_user(path) else {return -22;};
+    if !matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat"|"ext2") {return -95;}
     if op==3 {
         let Some(slot)=files.slots.iter().position(Option::is_none) else {return -24;};
         let id=files.next;
@@ -778,6 +778,28 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
         Err(E::Missing)=>-2,Err(E::Path|E::Buffer)=>-22,Err(E::Mount|E::Unsupported)=>-95,
         Err(E::ReadOnly)=>-30,Err(_)=>-5,
     }
+}
+// Dedicated diagnostic capability: an exact fixture namespace transaction.
+// Copy both the request and its data through the task-owned stack alias.
+// No raw LBA, writable mount, or mutation privilege for ordinary file probes.
+fn serve_mutation_request(space:&paging::UserSpace,committed:&mut bool,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
+    if *committed {return -1;}
+    let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
+    let mut raw=[0u8;64];
+    for (i,b) in raw.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    if word(0)!=7 {return -38;}
+    const PATH:&[u8]=b"/ext2/work/saved.bin";
+    const PAYLOAD:&[u8]=b"ZeroOS lifecycle payload";
+    if word(8)!=0 || word(24)!=PAYLOAD.len() as u64 || word(32)!=PATH.len() as u64 || &raw[40..40+PATH.len()]!=PATH {return -22;}
+    let Some(source)=file_stack_alias(space,word(16),word(24)) else {return -14;};
+    let mut payload=[0u8;24];
+    for (i,b) in payload.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    if payload.as_slice()!=PAYLOAD {return -22;}
+    // Consume before any DMA, including failure; never retry a partial write.
+    *committed=true;
+    if !storage.ext2_user_mutation(&payload) {return -5;}
+    PAYLOAD.len() as i64
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }
 const BLOCK_PAYLOAD: &[u8] = include_bytes!("block_payload.bin");
@@ -872,7 +894,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -916,7 +938,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -948,6 +970,13 @@ impl TaskTable {
         self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.file_probe=true;
         Some(pid)
     }
+    pub(crate) fn spawn_file_mutation(&mut self,frames:&mut crate::allocator::Frames)->Option<u64> {
+        self.guard();
+        if self.slots.iter().any(Option::is_some) {return None;}
+        let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_mutation.elf"))?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        t.file_probe=true;t.file_mutation=Some(false);Some(pid)
+    }
     // Two actual BSP jobs, each with a fresh private address space and
     // descriptor table. Admission is atomic from the scheduler's perspective.
     pub(crate) fn spawn_file_pair(&mut self,frames:&mut crate::allocator::Frames)->Option<(u64,u64)> {
@@ -975,11 +1004,13 @@ impl TaskTable {
         let Some(c)=t.context.as_mut() else {crate::halt();};
         if !c.valid(&t.process) || c.frame[14]!=0 {crate::halt();}
         serial::line("");
-        let result=serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage);
+        let result=if let Some(committed)=t.file_mutation.as_mut() {
+            serve_mutation_request(&t.process.space,committed,c.frame[12],storage)
+        } else {serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage)};
         c.frame[14]=result as u64;
         t.blocked=None;t.process.state=ProcessState::Ready;
         t.ready_since=unsafe {crate::timer::tsc()};
-        serial::line("");serial::write(if t.file_pair {"ZEROOS_P3_FILE_PAIR_RET PID="} else {"ZEROOS_P3_USER_FILE_RET PID="});serial::number(t.process.pid);
+        serial::line("");serial::write(if t.file_mutation.is_some() {"ZEROOS_P3_USER_MUTATION_RET PID="} else if t.file_pair {"ZEROOS_P3_FILE_PAIR_RET PID="} else {"ZEROOS_P3_USER_FILE_RET PID="});serial::number(t.process.pid);
         serial::write(" TOKEN=");serial::number(token);serial::write(" RESULT=");serial::number(result as u64);serial::line("");
         true
     }
@@ -987,7 +1018,7 @@ impl TaskTable {
         self.guard();
         let Some(t)=self.slots.iter().flatten().find(|t|t.process.pid==pid && t.file_probe) else {return Some(false);};
         if t.owner.is_some() || !finished(t.process.state) {return None;}
-        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77))
+        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation!=Some(false))
     }
     pub(crate) fn io_wait_request(&self)->Option<(u64,u64)> {
         self.guard();
@@ -1217,7 +1248,7 @@ impl TaskTable {
             }
             if t.file_probe {
                 // The slot and its owned descriptor table are no longer reachable.
-                serial::line("");serial::write(if t.file_pair {"ZEROOS_P3_FILE_PAIR_REAP PID="} else {"ZEROOS_P3_USER_FILE_REAP PID="});serial::number(pid);
+                serial::line("");serial::write(if t.file_mutation.is_some() {"ZEROOS_P3_USER_MUTATION_REAP PID="} else if t.file_pair {"ZEROOS_P3_FILE_PAIR_REAP PID="} else {"ZEROOS_P3_USER_FILE_REAP PID="});serial::number(pid);
                 serial::write(" HANDLES=");serial::number(live_files as u64);serial::line("");
             }
             if t.ap_runtime {

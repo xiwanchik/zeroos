@@ -8,6 +8,12 @@ const PAGE: u64 = 4096;
 const SCRATCH_LBA: u64 = 8190;
 const NOTE_LBA: u64 = 293;
 const SETTINGS_LBA: u64 = 294;
+// Unreachable namespace LBAs used only as explicit diagnostic session selectors.
+const EXT2_WRITE_TARGET:u64=u64::MAX-1;
+const EXT2_REOPEN_TARGET:u64=u64::MAX-2;
+const EXT2_LIFE_RESET_TARGET:u64=u64::MAX-3;
+const EXT2_LIFE_WRITE_TARGET:u64=u64::MAX-4;
+const EXT2_LIFE_REOPEN_TARGET:u64=u64::MAX-5;
 fn log(label: &str, value: u64) { serial::write(label); serial::number(value); serial::line(""); }
 unsafe fn load(base: u64, offset: u64) -> u32 { read_volatile((base + offset) as *const u32) }
 unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset) as *mut u32, v); }
@@ -146,7 +152,10 @@ impl WriteBackend for Nvme<'_> {
     fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),Error>{
         if self.failed {return Err(Error::Io);}
         // Only the explicitly selected fixture sector is writable.
-        if self.cache.is_some() || lba!=self.write_target || count!=1 {return Err(Error::Range);}
+        let permitted=if self.write_target==EXT2_WRITE_TARGET || self.write_target==EXT2_LIFE_RESET_TARGET{crate::ext2::fixture_write_allowed(lba)}
+            else if self.write_target==EXT2_LIFE_WRITE_TARGET{crate::ext2::fixture_life_write_allowed(lba)}
+            else {lba==self.write_target};
+        if self.cache.is_some() || !permitted || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}
         unsafe {
             for i in 0..PAGE {write_volatile((self.data+i) as *mut u8,0xa5);}
@@ -567,6 +576,11 @@ impl Runtime {
                         }
                         if trace {log("STORAGE LIVE DMA COMMANDS: ",backend.commands as u64);}
                         else if persistent {log("ZEROOS_P3_CACHE_DMA_CMDS: ",backend.commands as u64);}
+                        else if target==EXT2_WRITE_TARGET {log("ZEROOS_P3_EXT2_COMMIT_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_REOPEN_TARGET {log("ZEROOS_P3_EXT2_REOPEN_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_LIFE_RESET_TARGET {log("ZEROOS_P3_EXT2_LIFE_RESET_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_LIFE_WRITE_TARGET {log("ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_LIFE_REOPEN_TARGET {log("ZEROOS_P3_EXT2_LIFE_REOPEN_DMA: ",backend.commands as u64);}
                         else {log("ZEROOS_P3_COHERENCE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
                             evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
@@ -596,6 +610,16 @@ impl Runtime {
             }
         } else if trace {
             serial::line("STORAGE_LIVE_STOP_OK");
+        } else if target==EXT2_WRITE_TARGET {
+            serial::line("ZEROOS_P3_EXT2_COMMIT_STOP_OK");
+        } else if target==EXT2_REOPEN_TARGET {
+            serial::line("ZEROOS_P3_EXT2_REOPEN_STOP_OK");
+        } else if target==EXT2_LIFE_RESET_TARGET {
+            serial::line("ZEROOS_P3_EXT2_LIFE_RESET_STOP_OK");
+        } else if target==EXT2_LIFE_WRITE_TARGET {
+            serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK");
+        } else if target==EXT2_LIFE_REOPEN_TARGET {
+            serial::line("ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK");
         } else {
             serial::line("ZEROOS_P3_COHERENCE_STOP_OK");
         }
@@ -994,12 +1018,12 @@ impl Runtime {
     }
     pub(crate) fn user_file_at(&mut self,path:&str,read:bool,offset:u64,out:&mut[u8])->Result<u64,crate::vfs::Error> {
         use crate::vfs::{Vfs,Error as E};
-        let (mount,_)=crate::vfs::split(path)?;
-        let index=match mount {"nvme"=>0,"fat32"=>1,"ntfs"=>2,"exfat"=>3,_=>return Err(E::Unsupported)};
+        let (mount,_)=crate::vfs::split_user(path)?;
+        let index=match mount {"nvme"=>0,"fat32"=>1,"ntfs"=>2,"exfat"=>3,"ext2"=>4,_=>return Err(E::Unsupported)};
         self.with_session(u64::MAX,true,false,|disk|{
             let part=crate::gpt::runtime_partition(disk,index).ok_or(E::Format)?;
             let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
-            // Same scoped VFS contract on all four read-only volumes.
+            // Same scoped VFS contract on all five read-only volumes.
             let mut access=|name:&'static str,fs:&mut dyn crate::vfs::Filesystem|->Result<u64,E>{
                 let mut v=Vfs::new();v.mount(name,fs)?;
                 if !read {return v.stat(path);}
@@ -1014,6 +1038,7 @@ impl Runtime {
                 1=>access("fat32",&mut crate::fat32::Fat32::mount(&mut dev,0)?),
                 2=>access("ntfs",&mut crate::ntfs::Ntfs::mount(&mut dev)?),
                 3=>access("exfat",&mut crate::exfat::Exfat::mount(&mut dev)?),
+                4=>access("ext2",&mut crate::ext2::Ext2::mount(&mut dev)?),
                 _=>Err(E::Unsupported),
             }
         })
@@ -1026,6 +1051,34 @@ impl Runtime {
             let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
             crate::ext2::nvme_test(&mut dev)
         }).is_ok() && {serial::line("ZEROOS_P3_EXT2_NVME_DONE");true}
+    }
+    pub(crate) fn ext2_growth_probe(&mut self)->bool {
+        let result=self.with_session(EXT2_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_growth(disk))
+            .and_then(|_|self.with_session(EXT2_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_growth(disk)));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        serial::line("ZEROOS_P3_EXT2_DISK_GROWTH_OK BYTES=8490 SECTORS=14");true
+    }
+    pub(crate) fn ext2_lifecycle_probe(&mut self)->bool {
+        let result=self.with_session(EXT2_LIFE_RESET_TARGET,false,false,|disk|crate::ext2::restore_fixture_growth(disk))
+            .and_then(|_|self.with_session(EXT2_LIFE_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_lifecycle(disk)))
+            .and_then(|_|self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_lifecycle(disk)));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        serial::line("ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11");true
+    }
+    // Explicit single-use CPL3 fixture transaction, not a generic write ABI.
+    pub(crate) fn ext2_user_mutation(&mut self,payload:&[u8])->bool {
+        if payload!=b"ZeroOS lifecycle payload" {return false;}
+        if self.with_session(EXT2_LIFE_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_lifecycle_payload(disk,payload)).is_err() {
+            self.invalidate_cache();self.failed=true;return false;
+        }
+        self.ext2_persistence_read()
+    }
+    // Second VM only opens/reads, no write capability.
+    pub(crate) fn ext2_persistence_read(&mut self)->bool {
+        if self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_lifecycle(disk)).is_err() {
+            self.invalidate_cache();self.failed=true;return false;
+        }
+        self.quiesce().is_ok()
     }
     pub fn read(&mut self,path:&str,out:&mut[u8])->Result<usize,crate::vfs::Error> {
         use crate::vfs::{self,Error as E};

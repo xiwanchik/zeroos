@@ -24,4 +24,5 @@ assert '$timer.Elapsed.TotalSeconds -lt 10' in ps and 'deadline=time.monotonic()
 assert '$Occurrences -eq 1' in ps and 'occurrences==1' in py
 assert 'ZEROOS_QMP_PREVIOUS_LOG_STAT' in ps and '$waitInfo.Refresh()' in ps and '$waitInfo.Exists' in ps and 'GetUnresolvedProviderPathFromPSPath($Log)' in ps
 assert 'Get-Item -LiteralPath $Log -ErrorAction Stop' in ps
+assert 'ZEROOS_QMP_PREVIOUS_LOG_STREAM' in ps and '[IO.FileShare]::ReadWrite' in ps and '$logReader.ReadToEnd()' in ps and '$stream.Dispose()' in ps
 print('PASS: shared log snapshot model, cross-wait reuse, split marker, timestamp, reset/error and previous policy fallback')
