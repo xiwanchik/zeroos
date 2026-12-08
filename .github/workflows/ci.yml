@@ -1,0 +1,105 @@
+name: ZeroOS CI
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      windows_full:
+        description: 'Attempt the strict Windows FULL qualification (requires exact pinned QEMU/UEFI)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Rust / UEFI build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build native ELF and kernel
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          git rev-parse HEAD | tee logs/CI_SOURCE_COMMIT.txt
+          rustc --version | tee logs/CI_RUST_VERSION.txt
+          bash build.sh 2>&1 | tee logs/CI_BUILD.txt
+          test -s esp/EFI/BOOT/BOOTX64.EFI
+          sha256sum esp/EFI/BOOT/BOOTX64.EFI apps/native.elf | tee logs/CI_BUILD_SHA256.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zeroos-build-${{ github.sha }}
+          path: |
+            logs/
+            esp/EFI/BOOT/BOOTX64.EFI
+          if-no-files-found: warn
+          retention-days: 30
+  offline:
+    name: Independent ext2 checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install filesystem checker
+        run: |
+          command -v e2fsck || (sudo apt-get update && sudo apt-get install -y e2fsprogs)
+      - name: Verify raw fixtures and all preserved read-only gates
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/SOURCE_COMMIT.txt
+          e2fsck -V 2>&1 | tee evidence/e2fsck-version.txt
+          for name in external indirect groups nested nvme_indirect nvme_groups nvme_nested nvme_bulk nvme_sparse; do
+            python3 "tests/check_ext2_${name}.py" | tee "evidence/${name}-raw.txt"
+          done
+          if test -f tests/check_ext2_all_fsck.sh; then
+            python3 tests/check_ext2_nvme_double.py | tee evidence/double-raw.txt
+            sh tests/check_ext2_all_fsck.sh 2>&1 | tee evidence/e2fsck.txt
+          else
+            for name in fsck indirect_fsck groups_fsck nested_fsck nvme_indirect_fsck nvme_groups_fsck nvme_nested_fsck nvme_bulk_fsck nvme_sparse_fsck; do
+              sh "tests/check_ext2_${name}.sh" 2>&1 | tee "evidence/${name}.txt"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zeroos-offline-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+  windows-full:
+    name: Strict Windows FULL (opt-in)
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_full
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run existing FULL qualification without changing environment pins
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          git rev-parse HEAD | Set-Content logs/CI_SOURCE_COMMIT.txt
+          & .\start.ps1 -TestMode FULL
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "FULL exit code $LASTEXITCODE" }
+          $rows = @(Get-Content logs/results.txt)
+          if ($rows.Count -ne 6 -or @($rows | Where-Object { $_ -notmatch ' PASS ' }).Count -ne 0) { throw 'FULL matrix not 6/6 PASS' }
+          if (Test-Path persistence.ps1) {
+            if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Persistence not PASS' }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zeroos-full-${{ github.sha }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 30
