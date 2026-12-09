@@ -928,16 +928,18 @@ impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for LifeRecoveryV
 // issue the transaction Flush here; the host terminates the guest process
 // after the controller has stopped and DMA is disabled.
 #[inline(never)]
-pub(crate) fn fixture_recovery_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+pub(crate) fn fixture_recovery_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{
+    if !matches!(count,1|5|10){return Err(Error::Unsupported);}
     if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
-    for &lba in &LIFE_WRITE_ORDER[..5]{
+    for &lba in &LIFE_WRITE_ORDER[..count]{
         let p=stage.pages[..stage.len].iter().find(|p|p.lba==lba).ok_or(Error::Format)?;
         disk.write_blocks(NVME_EXT2_FIRST+lba,1,&p.bytes).map_err(|_|Error::Io)?;
     }
-    serial::line("ZEROOS_P3_EXT2_CUT_FUA WRITES=5 MASK=31");Ok(())
+    serial::write("ZEROOS_P3_EXT2_CUT_FUA WRITES=");serial::number(count as u64);
+    serial::write(" MASK=");serial::number((1u64<<count)-1);serial::line("");Ok(())
 }
 #[inline(never)]
 pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
@@ -948,9 +950,9 @@ pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut
     let before=life_recovery_mask(&mut volume,&stage)?;
     // The external crash test must actually have interrupted this exact
     // transaction. Never report recovery success for an unmodified disk.
-    if before!=31{return Err(Error::Format);}
+    if !matches!(before,1|31|1023){return Err(Error::Format);}
     if life_recover(&mut volume,&stage)?!=0{return Err(Error::Format);}
-    serial::line("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=31 AFTER=0");Ok(())
+    serial::write("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=");serial::number(u64::from(before));serial::line(" AFTER=0");Ok(())
 }
 
 // In-guest fault-injecting block backend: represents ONLY whole old/new

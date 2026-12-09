@@ -1075,8 +1075,8 @@ impl Runtime {
     }
     // Diagnostic-only cut and recovery sessions. Same sector allowlist as
     // lifecycle commit, independent controller stop and DMA disable.
-    pub(crate) fn ext2_recovery_cut(&mut self)->bool {
-        let result=self.with_session(EXT2_LIFE_CUT_TARGET,false,false,|disk|crate::ext2::fixture_recovery_cut(disk));
+    pub(crate) fn ext2_recovery_cut(&mut self,count:usize)->bool {
+        let result=self.with_session(EXT2_LIFE_CUT_TARGET,false,false,|disk|crate::ext2::fixture_recovery_cut(disk,count));
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         true
     }

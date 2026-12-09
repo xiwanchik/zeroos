@@ -90,19 +90,25 @@ def main():
     assert len(raw)==spec['disk_size']==74727936 and sha(raw)==spec['base_disk_sha256']
     start=spec['partition_start_lba']*512
     assert raw[start:start+len(base)]==base
-    partial=bytearray(raw)
-    for lba in (2032,2040,24,32,35):
-        offset=lba*SECTOR;at=start+offset
-        partial[at:at+SECTOR]=final[offset:offset+SECTOR]
-    assert sha(partial) not in (sha(raw),spec['result_disk_sha256'])
-    assert classify(partial[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in (2032,2040,24,32,35))
-    assert partial[:start]==raw[:start] and partial[start+len(base):]==raw[start+len(base):]
-    print('PASS: independent full disk partial SHA256='+sha(partial))
+    cut_order=(2032,2040,24,32,35,1040,8,1032,2,1024,40)
+    assert tuple(map(int,order[1].split(',')))==cut_order
+    hashes=set()
+    for count in (1,5,10):
+        partial=bytearray(raw)
+        for lba in cut_order[:count]:
+            offset=lba*SECTOR;at=start+offset
+            partial[at:at+SECTOR]=final[offset:offset+SECTOR]
+        digest=sha(partial)
+        assert digest not in (sha(raw),spec['result_disk_sha256']) and digest not in hashes
+        hashes.add(digest)
+        assert classify(partial[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in cut_order[:count])
+        assert partial[:start]==raw[:start] and partial[start+len(base):]==raw[start+len(base):]
+        print(f'PASS: independent full disk cut {count} SHA256={digest}')
     cut=source.split('fn fixture_recovery_cut<',1)[1].split('fn fixture_recovery_rollback<',1)[0]
-    assert 'runtime_partition(disk,4)' in cut and 'compare_disk(disk,None)?' in cut and 'LIFE_WRITE_ORDER[..5]' in cut
+    assert 'runtime_partition(disk,4)' in cut and 'compare_disk(disk,None)?' in cut and 'LIFE_WRITE_ORDER[..count]' in cut and '!matches!(count,1|5|10)' in cut
     assert 'disk.flush()' not in cut
     roll=source.split('fn fixture_recovery_rollback<',1)[1].split('struct LifeRecoveryDisk',1)[0]
-    assert 'runtime_partition(disk,4)' in roll and 'before!=31' in roll and 'life_recover(&mut volume,&stage)?!=0' in roll
+    assert 'runtime_partition(disk,4)' in roll and '!matches!(before,1|31|1023)' in roll and 'life_recover(&mut volume,&stage)?!=0' in roll
     n=(ROOT/'src/nvme.rs').read_text();p=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text()
     assert 'EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET' in n
     assert 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in n
@@ -114,5 +120,11 @@ def main():
     cut=q.split("elseif ($PersistencePhase -eq 'cut')",1)[1].split('} else {',1)[0]
     assert 'CUT_READY' in cut and 'return # NO QMP quit.' in cut and "execute='quit'" not in cut
     assert "($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS')" in smoke
+    assert 'foreach ($cut in @(1,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }' in smoke
+    assert '$cutOrder=@(2032,2040,24,32,35,1040,8,1032,2,1024,40)' in host and '$cutOrder[0..($CutWrites-1)]' in host
+    assert '$mask=(1 -shl $CutWrites)-1' in p and 'WRITES=$CutWrites MASK=$mask' in p and 'BEFORE=$mask AFTER=0' in p
+    assert '-PersistencePhase $phase -RecoveryCutWrites $CutWrites' in host
+    assert "$keys+=@('o','n','e')" in q and "$keys+=@('t','e','n')" in q
+    assert "foreach ($case in @('recovery-1','recovery','recovery-10'))" in (ROOT/'.github/workflows/ci.yml').read_text()
     print('MODEL/STATIC ONLY: actual forced VM termination and recovery require the Windows FULL run; no torn-sector repair')
 if __name__=='__main__':main()
