@@ -244,7 +244,13 @@ impl Scratch{
         // Keep the original boot regression unchanged. For the CPL3 plan,
         // retain the actual copied inode and move it into the final directory.
         if steps==LIFE_COPY_STEPS {
-            take(9)?;let source=self.life_create(2,"copy-source.bin",false,data)?;
+            take(9)?;let source=self.life_create(2,"copy-source.bin",false,&data[..12])?;
+            if source!=14{return Err(Error::Format);}
+            self.life_payload("copy-source.bin",&data[..12])?;
+            let before=self.life_check()?;
+            take(16)?;self.stage_direct_inner(source,12,&data[12..])?;
+            if self.life_check()?!=before{return Err(Error::Format);}
+            self.life_payload("copy-source.bin",data)?;
             take(14)?;let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
             if source!=14 || target!=15{return Err(Error::Format);}
             self.life_payload("copy-source.bin",data)?;self.life_payload("copy-target.bin",data)?;

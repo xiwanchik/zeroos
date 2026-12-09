@@ -68,7 +68,7 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 13, empty, 0, 0, 0, 0
     stage 9, draft, 0, 24, -22, 14
-    # 10-45. Separate user requests queue the namespace operations.
+    # 10-50. Separate user requests queue the namespace operations.
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 1, 0, 0, 14
@@ -145,8 +145,32 @@ fill_append:
     stage 11, temp_source, 0, 0, 0, 10
     stage 11, temp_source, 0, 0, -22, 10
     stage 11, temp_target, 0, 0, 0, 19
-    # Persist a separately allocated copy, not a recreated payload.
-    stage 9, copy_source, 0, 24, 0, 15
+    # Persist the actual grown file's independent copy.
+    stage 9, copy_source, 0, 24, -22, 15
+    stage 9, copy_source, 0, 12, 0, 15
+    mov rdi,r12
+    xor eax,eax
+    mov ecx,12
+    rep stosb
+    add r12,12
+    stage 16, copy_source, 0, 13, -22, 15
+    lea r12,[rip+payload+12]
+    stage 16, copy_source, 0, 12, -14, 15
+    lea r12,[rbx+140]
+    xor byte ptr [r12],1
+    stage 16, copy_source, 0, 12, -22, 15
+    xor byte ptr [r12],1
+    stage 16, copy_source, 0, 12, 0, 15
+    mov rdi,r12
+    xor eax,eax
+    mov ecx,12
+    rep stosb
+    lea r12,[rbx+128]
+    # Commit still checks the separate original exact 24-byte argument.
+    mov rdi,r12
+    lea rsi,[rip+payload]
+    mov ecx,24
+    rep movsb
     stage 14, copy_source, 3, 0, 0, 15
     stage 11, copy_source, 0, 0, 0, 15
     stage 15, copy_target, 4, 0, -22, 15
@@ -154,9 +178,9 @@ fill_append:
     stage 15, copy_target, 3, 0, -22, 15
     stage 15, copy_source, 4, 0, -22, 15
     stage 15, copy_target, 4, 0, 0, 15
-    # 46. Commit uses the original exact fixture path and payload.
+    # 51. Commit uses the original exact fixture path and payload.
     stage 7, path, 0, 24, 24, 20
-    # 47. Capability consumed; no second disk write.
+    # 52. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77

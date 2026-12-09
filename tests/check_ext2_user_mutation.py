@@ -10,13 +10,14 @@ COPY='ZEROOS_P3_EXT2_COPY_OK BYTES=1024 FNV32=3009087941 REJECTS=7 INDEPENDENT=1
 DURABLE='ZEROOS_P3_EXT2_DURABLE_COPY_OK BYTES=24 INODE=15 MOVE=1 REJECTS=4'
 NAMES='ZEROOS_P3_EXT2_COPY_NAMES_OK SRC=tmp-in.bin DST=tmp-output-long.bin'
 GROW='ZEROOS_P3_EXT2_GROW_OK FROM=512 TO=1024 PREFIX_FNV32=2258809285 INODE=14 REJECTS=2'
-RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22,0,0,0,0,0,0,0,-22,-22,-22,-22,-14,0,-22,-22,-22,-14,0,-22,-22,-22,-22,-14,-22,0,0,-22,0,0,0,0,-22,0,-22,-22,0,24,-1]
+DURABLE_GROW='ZEROOS_P3_EXT2_DURABLE_GROW_OK FROM=12 TO=24 INODE=14'
+RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22,0,0,0,0,0,0,0,-22,-22,-22,-22,-14,0,-22,-22,-22,-14,0,-22,-22,-22,-22,-14,-22,0,0,-22,0,-22,0,-22,-14,-22,0,0,0,-22,0,-22,-22,0,24,-1]
 
 def valid(text,phase,results=RESULTS):
     commit=len(results)-2
     if not disk_valid(text,phase):return False
     rows=list(re.finditer(r'(?m)^'+PREFIX+r'[^\r\n]*',text))
-    if phase=='read':return not rows and not re.search(r'(?m)^ZEROOS_P3_EXT2_(GROW_OK|COPY_OK|COPY_NAMES_OK|DURABLE_COPY_OK)',text)
+    if phase=='read':return not rows and not re.search(r'(?m)^ZEROOS_P3_EXT2_(GROW_OK|COPY_OK|COPY_NAMES_OK|DURABLE_GROW_OK|DURABLE_COPY_OK)',text)
     if len(rows)!=len(results)+3:return False
     begin=re.fullmatch(PREFIX+r'BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)',rows[0][0])
     if not begin:return False
@@ -27,8 +28,8 @@ def valid(text,phase,results=RESULTS):
     ready=one('ZEROOS_KERNEL_READY');base=one(WRITE[0]);stop=one(END[-1]);done=one('ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
     if not (ready and base and stop and done):return False
     if results==RESULTS:
-        grow=one(GROW);copy=one(COPY);names=one(re.escape(NAMES));durable=one(DURABLE);flush=one(WRITE[1])
-        if not (grow and copy and names and durable and flush and base.start()<grow.start()<copy.start()<names.start()<durable.start()<flush.start()) or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_GROW_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_COPY_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_DURABLE_COPY_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_COPY_NAMES_OK',text))!=1:return False
+        grow=one(GROW);copy=one(COPY);names=one(re.escape(NAMES));durable_grow=one(DURABLE_GROW);durable=one(DURABLE);flush=one(WRITE[1])
+        if not (grow and copy and names and durable_grow and durable and flush and base.start()<grow.start()<copy.start()<names.start()<durable_grow.start()<durable.start()<flush.start()) or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_GROW_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_COPY_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_DURABLE_GROW_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_DURABLE_COPY_OK',text))!=1 or len(re.findall(r'(?m)^ZEROOS_P3_EXT2_COPY_NAMES_OK',text))!=1:return False
     # PID reuse during boot is legal; retain absolute indices in this lifetime.
     blocks=[m for m in re.finditer(r'(?m)^(?:zero> )?TASK BLOCK: '+pid+r'\r?$',text) if m.start()>rows[0].start()]
     exits=[m for m in re.finditer(r'(?m)^TASK ELF EXIT: '+pid+r' STATUS: ([0-9]+)\r?$',text) if m.start()>rows[0].start()]
@@ -68,16 +69,24 @@ def static():
     assert 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data,names,initial_len)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps,copy_data,names,initial_len)' in ext
     assert 'stage.life_transaction_plan(payload,steps,copy_data,names,initial_len)' in ext and 'self.life_sequence(data,steps,copy_data,names,initial_len)' in life
     assert 'self.life_create(dir,"draft.bin",false,data)' in life
-    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 50' in ps and '$blocks.Count -ne 47' in ps
-    assert 'op==14' in h and '(14,b"copy-source.bin",3)' in h and 'steps:[u8;17]' in user
-    assert 'LIFE_COPY_STEPS:[u8;17]=[8,9,10,11,9,11,12,9,16,14,11,11,9,14,11,8,15]' in ext
+    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 55' in ps and '$blocks.Count -ne 52' in ps
+    assert 'op==14' in h and '(14,b"copy-source.bin",3)' in h and 'steps:[u8;18]' in user
+    assert 'LIFE_COPY_STEPS:[u8;18]=[8,9,10,11,9,11,12,9,16,14,11,11,9,16,14,11,8,15]' in ext
     copy=life.split('fn life_copy(',1)[1].split('fn life_rename(',1)[0]
     assert copy.index('fs.stat_file(source)?')<copy.index('fs.read_range(source,0,&mut bytes[..count])?')<copy.index('self.life_create(parent,destination,false,&bytes[..count])')
     assert 'if source!=14 || target!=15' in life and 'self.life_missing(src)?;self.life_payload(dst,copy_data)?' in life
     assert 'serial::write("ZEROOS_P3_EXT2_COPY_OK BYTES=")' in ext and COPY in ps
     assert 'copy_data.iter().fold(2166136261u32' in ext
     assert '(14..=16).contains(&op)' in h and '(15,b"copy-target.bin",4)' in h
-    assert DURABLE in ext and DURABLE in ps
+    assert DURABLE in ext and DURABLE in ps and DURABLE_GROW in ext and DURABLE_GROW in ps
+    assert '(op==9 && plan.len==12) || (op==16 && plan.len==13)' in h
+    assert 'if half.as_slice()!=&PAYLOAD[offset..offset+12]' in h and 'if op==9{plan.data=[0;24];}' in h and 'plan.data[offset..offset+12].copy_from_slice(&half)' in h
+    final=life.split('// Keep the original boot regression unchanged.',1)[1]
+    create=final.index('self.life_create(2,"copy-source.bin",false,&data[..12])?')
+    grow=final.index('self.stage_direct_inner(source,12,&data[12..])?')
+    copy_at=final.index('self.life_copy("copy-source.bin",2,"copy-target.bin")?')
+    assert create<grow<copy_at
+    assert 'self.life_payload("copy-source.bin",&data[..12])?' in final and 'self.life_payload("copy-source.bin",data)?' in final
     move=life.split('fn life_move_file(',1)[1].split('fn life_unlink(',1)[0]
     assert move.index('insert(&mut dst,new,ino,kind)?')<move.index('remove(&mut src,old)?')<move.index('self.life_block(source_block,&src)?')<move.index('self.life_check()?!=plan')
     assert 'i.mode!=0x8000 || i.links!=1' in move
@@ -99,6 +108,8 @@ def static():
     assert 'ZEROOS_P3_EXT2_GROW_OK FROM=' in ext and GROW in ps
     asm=(ROOT/'apps/file_mutation.S').read_text()
     assert 'mov al,11\nfill_copy:\n    stosb\n    add al,37' in asm
+    assert 'stage 9, copy_source, 0, 12, 0, 15\n    mov rdi,r12\n    xor eax,eax\n    mov ecx,12\n    rep stosb' in asm
+    assert 'stage 16, copy_source, 0, 12, 0, 15\n    mov rdi,r12\n    xor eax,eax\n    mov ecx,12\n    rep stosb' in asm
     assert 'mov al,93\nfill_append:\n    stosb\n    add al,19' in asm
     assert 'stage 16, temp_source, 0, 512, 0, 10\n    mov rdi,r12\n    xor eax,eax\n    mov ecx,512\n    rep stosb' in asm
     assert 'stage 9, temp_source, 0, 512, 0, 10\n    mov rdi,r12\n    xor eax,eax\n    mov ecx,512\n    rep stosb' in asm
@@ -114,7 +125,7 @@ def model():
     pid='1099';free='12345';rows=START+[PREFIX+f'BEGIN PID={pid} FREE={free}']
     for i,r in enumerate(RESULTS):
         rows.append(('zero> ' if i==0 else '')+f'TASK BLOCK: {pid}')
-        if i==len(RESULTS)-2:rows+=WRITE[:1]+[GROW,COPY,NAMES,DURABLE]+WRITE[1:]+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
+        if i==len(RESULTS)-2:rows+=WRITE[:1]+[GROW,COPY,NAMES,DURABLE_GROW,DURABLE]+WRITE[1:]+SECTORS+[s.replace('[1-9][0-9]{3,}','1542') for s in END]
         rows.append(PREFIX+f'RET PID={pid} TOKEN={100+i*2} RESULT={r%(1<<64)}')
     rows += [f'TASK ELF EXIT: {pid} STATUS: 77',PREFIX+f'REAP PID={pid} HANDLES=0',PREFIX+f'CLEAN PID={pid} FREE={free}','ZEROOS_P3_EXT2_PERSIST_WRITE_OK']
     assert valid('\n'.join(rows),'write') and valid('\r\n'.join(rows),'write')
@@ -134,6 +145,7 @@ def model():
     assert not valid('\n'.join(read+[DURABLE]),'read');n+=1
     assert not valid('\n'.join(read+[NAMES]),'read');n+=1
     assert not valid('\n'.join(read+[GROW]),'read');n+=1
+    assert not valid('\n'.join(read+[DURABLE_GROW]),'read');n+=1
     # Same PID before admission must not be attributed to this task.
     boot=START[:1]+[f'TASK BLOCK: {pid}',f'TASK ELF EXIT: {pid} STATUS: 1']+rows[1:]
     assert valid('\n'.join(boot),'write') and valid('\r\n'.join(boot),'write')

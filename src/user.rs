@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;17],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool}
+struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;17],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false}}
+    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -805,12 +805,12 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
         // destination selectors 1/2 mean renamed-long.bin/saved.bin;
         // copy selector 3 means the separate root file copy-target.bin;
         // move selector 4 means work/saved.bin (regular file only).
-        const COMMANDS:[(u64,&[u8],u64);17]=[
+        const COMMANDS:[(u64,&[u8],u64);18]=[
             (8,b"work",0),(9,b"work/draft.bin",0),(10,b"work/draft.bin",1),
             (11,b"work/renamed-long.bin",0),(9,b"work/saved.bin",0),
             (11,b"work/saved.bin",0),(12,b"work",0),
             (9,b"",0),(16,b"",0),(14,b"",3),(11,b"",0),(11,b"",0),
-            (9,b"copy-source.bin",0),(14,b"copy-source.bin",3),
+            (9,b"copy-source.bin",0),(16,b"copy-source.bin",0),(14,b"copy-source.bin",3),
             (11,b"copy-source.bin",0),(8,b"work",0),(15,b"copy-target.bin",4)];
         let Some(&(expected,path,arg))=COMMANDS.get(plan.len) else{return -22;};
         let path_len=word(32);
@@ -858,6 +858,18 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
             let name=&dest[..count as usize];
             if !valid_name(name) || name==&plan.copy_src[..plan.copy_src_len]{return -22;}
             plan.copy_dst=dest;plan.copy_dst_len=count as usize;
+        }else if (op==9 && plan.len==12) || (op==16 && plan.len==13) {
+            // The final persistent payload is assembled from two separate
+            // private-stack snapshots, not from the later commit argument.
+            // Retain the exact previous fixture oracle and sector authority.
+            let offset=if op==9{0}else{12};
+            if word(24)!=12{return -22;}
+            let Some(source)=file_stack_alias(space,word(16),12) else{return -14;};
+            let mut half=[0u8;12];
+            for (i,b) in half.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+            if half.as_slice()!=&PAYLOAD[offset..offset+12]{return -22;}
+            if op==9{plan.data=[0;24];}
+            plan.data[offset..offset+12].copy_from_slice(&half);
         }else if op==9 {
             if word(24)!=PAYLOAD.len() as u64 {return -22;}
             let Some(source)=file_stack_alias(space,word(16),word(24)) else{return -14;};

@@ -761,7 +761,7 @@ pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<()
 pub(super) const LIFE_USER_STEPS:[u8;10]=[8,9,10,11,9,11,12,8,9,10];
 // Keep the old boot/disk lifecycle regression unchanged. Only the admitted
 // user transaction adds the explicit copy commands, with the same final image.
-pub(super) const LIFE_COPY_STEPS:[u8;17]=[8,9,10,11,9,11,12,9,16,14,11,11,9,14,11,8,15];
+pub(super) const LIFE_COPY_STEPS:[u8;18]=[8,9,10,11,9,11,12,9,16,14,11,11,9,16,14,11,8,15];
 // Deliberately isolated temporary root namespace. Never admit an existing
 // production path or a directory separator through this experimental ABI.
 pub(crate) fn fixture_copy_name(name:&str)->bool {
@@ -828,6 +828,7 @@ pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:
         serial::write(" FNV32=");serial::number(u64::from(hash));serial::line(" REJECTS=7 INDEPENDENT=1");
         serial::write("ZEROOS_P3_EXT2_COPY_NAMES_OK SRC=");serial::write(names.0);
         serial::write(" DST=");serial::line(names.1);
+        serial::line("ZEROOS_P3_EXT2_DURABLE_GROW_OK FROM=12 TO=24 INODE=14");
         serial::line("ZEROOS_P3_EXT2_DURABLE_COPY_OK BYTES=24 INODE=15 MOVE=1 REJECTS=4");
     }
     // Reject writes outside the specific lifecycle allowlist before any DMA.
