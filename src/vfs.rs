@@ -281,8 +281,8 @@ static WAIT_ELF:[u8;4182]=lifecycle_elf(&WAIT_CODE);
 static FAULT_ELF:[u8;4098]=lifecycle_elf(&FAULT_CODE);
 // Both are normal ELF envelopes exposed by the read-only boot application
 // filesystem; permission to issue file syscalls is a separate task property.
-static WORKSPACE_ELF:[u8;4096+2493]=lifecycle_elf(include_bytes!("../apps/file_mutation_workspace.bin"));
-static WORKSPACE_READER_ELF:[u8;4096+243]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
+static WORKSPACE_ELF:[u8;4096+3029]=lifecycle_elf(include_bytes!("../apps/file_mutation_workspace.bin"));
+static WORKSPACE_READER_ELF:[u8;4096+661]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
 const BOOT_APPS: [(&str, &[u8]); 7] = [
     ("wait.elf", &WAIT_ELF),
     ("fault.elf", &FAULT_ELF),

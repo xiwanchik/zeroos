@@ -45,6 +45,80 @@ check:
     mov qword ptr [rbx+24],0
     mov r13d,5000
     call request
+    # The same typed metadata contract is available without a writer grant.
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,8
+    rep stosq
+    mov qword ptr [rbx],23
+    mov [rbx+16],r12
+    mov qword ptr [rbx+24],5
+    mov rdi,r12
+    lea rsi,[rip+root]
+    mov ecx,5
+    rep movsb
+    mov r13d,1
+    call request
+    cmp qword ptr [r12],4096
+    jne fail
+    cmp qword ptr [r12+8],2
+    jne fail
+    mov rdi,r12
+    lea rsi,[rip+dir]
+    mov ecx,10
+    rep movsb
+    mov qword ptr [rbx],24
+    mov qword ptr [rbx+24],10
+    mov r13d,1
+    call request
+    cmp qword ptr [r12],404
+    jne fail
+    cmp qword ptr [r12+8],0x901
+    jne fail
+    lea rdi,[r12+16]
+    lea rsi,[rip+renamed]
+    mov ecx,9
+    repe cmpsb
+    jne fail
+    xor eax,eax
+    mov ecx,55
+    repe scasb
+    jne fail
+    mov rdi,r12
+    lea rsi,[rip+old]
+    mov ecx,20
+    rep movsb
+    mov qword ptr [r12+72],-1
+    mov qword ptr [rbx],23
+    mov qword ptr [rbx+24],20
+    mov r13,-2
+    call request
+    cmp qword ptr [r12+72],-1
+    jne fail
+    mov qword ptr [rbx+16],0
+    mov r13,-14
+    call request
+    # Writer's tenth return is the durable cross-block write; read it now.
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,8
+    rep stosq
+    mov qword ptr [rbx],1
+    mov qword ptr [rbx+8],4090
+    mov [rbx+16],r12
+    mov qword ptr [rbx+24],12
+    mov qword ptr [rbx+32],15
+    lea rdi,[rbx+40]
+    lea rsi,[rip+name]
+    mov ecx,15
+    rep movsb
+    mov r13d,12
+    call request
+    mov rdi,r12
+    mov al,0x5a
+    mov ecx,12
+    repe scasb
+    jne fail
     mov edx,77
     jmp done
 fail:
@@ -61,3 +135,7 @@ request:
     jne fail
     ret
 name: .ascii "/ext2/hello.bin"
+root: .ascii "/ext2"
+dir: .ascii "/ext2/work"
+renamed: .ascii "other.bin"
+old: .ascii "/ext2/work/saved.bin"

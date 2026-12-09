@@ -398,7 +398,15 @@ pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Devic
         let mut count=0usize;
         for op in ops{
             if count==crate::vfs::BATCH_OPS{return Err(Error::Unsupported);}
-            stage.apply_mutation(op)?;count+=1;
+            if let Err(e)=stage.apply_mutation(op){
+                // No journal/header/data writes have occurred; all changes were staged.
+                if !stage.aborted || stage.len!=0{return Err(Error::Format);}
+                if e==Error::Full{
+                    serial::write("ZEROOS_P3_WORKSPACE_USER_ABORT OPS=");serial::number(count as u64);serial::line(" ERRNO=28");
+                }
+                return Err(e);
+            }
+            count+=1;
         }
         if count==0 || stage.aborted{return Err(Error::Unsupported);}
         {

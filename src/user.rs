@@ -716,6 +716,34 @@ fn file_stack_alias(space:&paging::UserSpace,ptr:u64,len:u64)->Option<u64> {
     if space.stack_phys==0 || offset.checked_add(len)?>4096 {return None;}
     space.stack_phys.checked_add(offset)
 }
+// Typed metadata is read-only and uses the same validated request for both
+// explicitly admitted readers and the workspace writer. No capability upgrade.
+fn serve_ext2_metadata(space:&paging::UserSpace,raw:&[u8],storage:&mut crate::nvme::Runtime)->i64 {
+    use crate::vfs::{Error as E,ENTRY_METADATA_BYTES};
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    let (op,id,ptr,len)=(word(0),word(8),word(16),word(24));
+    if word(32)!=0 || raw[40..].iter().any(|&b|b!=0){return -22;}
+    if !matches!(op,23|24) || (op==23 && id!=0) || !(5..=70).contains(&len){return -22;}
+    let Some(alias)=file_stack_alias(space,ptr,ENTRY_METADATA_BYTES as u64) else{return -14;};
+    let mut name=[0u8;70];
+    for (i,b) in name[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+    let Ok(path)=core::str::from_utf8(&name[..len as usize]) else{return -22;};
+    let index=if op==24{
+        let Ok(index)=usize::try_from(id) else{return -22;};
+        Some(index)
+    }else{None};
+    match storage.user_ext2_metadata(path,index){
+        Ok(Some(entry))=>{
+            let bytes=entry.encode();
+            for (i,&b) in bytes.iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
+            1
+        },
+        Ok(None) if op==24=>0,
+        Ok(None)=>-5,
+        Err(E::Full)=>-28,Err(E::Missing)=>-2,Err(E::Path|E::Buffer)=>-22,Err(E::Handle)=>-9,
+        Err(E::ReadOnly)=>-30,Err(E::Mount|E::Unsupported)=>-95,Err(_)=>-5,
+    }
+}
 fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,storage:&mut crate::nvme::Runtime,workspace_writer:bool)->i64 {
     use crate::vfs::Error as E;
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
@@ -723,6 +751,7 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
     for (i,b) in raw[..64].iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
     let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
     let (op,offset,dst,len,path_len)=(word(0),word(8),word(16),word(24),word(32));
+    if matches!(op,23|24){return serve_ext2_metadata(space,&raw[..64],storage);}
     if !matches!(op,0|1|3|4|5|6) {return -38;}
     // Handle operations use the same copied header. Word 1 is the ID;
     // word 2 is a destination (read), absolute offset (seek), or zero (close).
@@ -882,31 +911,10 @@ fn serve_repeat_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u
         plan.repeat_fd=Some(UserFile{id:next,path:name,len:len as usize,size,offset:0});plan.repeat_next=after;
         return next as i64;
     }
-    // Workspace-only stat/enumeration. Input path and output record share
-    // a task-private 80-byte buffer. Snapshot the input before any I/O;
-    // never copy on EOF or error and never retain the user address.
+    // Only the workspace variant of the legacy mutation protocol has typed metadata.
     if matches!(op,23|24){
-        use crate::vfs::ENTRY_METADATA_BYTES;
         if !plan.workspace{return -38;}
-        if (op==23 && id!=0) || !(5..=70).contains(&len){return -22;}
-        let Some(alias)=file_stack_alias(space,ptr,ENTRY_METADATA_BYTES as u64) else{return -14;};
-        let mut name=[0u8;70];
-        for (i,b) in name[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
-        let Ok(path)=core::str::from_utf8(&name[..len as usize]) else{return -22;};
-        let index=if op==24{
-            let Ok(index)=usize::try_from(id) else{return -22;};
-            Some(index)
-        }else{None};
-        return match storage.user_ext2_metadata(path,index){
-            Ok(Some(entry))=>{
-                let bytes=entry.encode();
-                for (i,&b) in bytes.iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
-                1
-            },
-            Ok(None) if op==24=>0,
-            Ok(None)=>-5,
-            Err(e)=>errno(e),
-        };
+        return serve_ext2_metadata(space,raw,storage);
     }
     if !matches!(op,19..=22){return -38;}
     let Some(fd)=plan.repeat_fd.filter(|f|f.id==id) else{return -9;};
@@ -1355,7 +1363,7 @@ impl TaskTable {
         if t.owner.is_some() || !finished(t.process.state) {return None;}
         if let Some(p)=t.file_mutation.as_ref().filter(|p|p.workspace){
             return Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && p.committed
-                && p.repeat_fd.is_none() && p.repeat_batches==1 && p.repeat_writes==1 && p.repeat_seq==2 && p.repeat_next==4);
+                && p.repeat_fd.is_none() && p.repeat_batches==1 && p.repeat_writes==1 && p.repeat_seq==3 && p.repeat_next==4);
         }
         Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation.as_ref().map_or(true,|p|p.committed && (!p.repeat || (p.repeat_fd.is_none() && p.repeat_batches==2 && p.repeat_writes==2 && p.repeat_seq==4 && p.repeat_next==4))))
     }

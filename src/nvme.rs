@@ -1083,7 +1083,7 @@ impl Runtime {
         })
     }
     // Metadata uses only the existing read-only transport and GPT volume.
-    // The writable workspace capability is checked by the syscall service.
+    // Both explicitly admitted read-only clients and the workspace writer use this path.
     pub(crate) fn user_ext2_metadata(&mut self,path:&str,index:Option<usize>)->Result<Option<crate::vfs::EntryMetadata>,crate::vfs::Error>{
         use crate::vfs::Error as E;
         let relative=if path=="/ext2"{""}else{

@@ -138,6 +138,21 @@ _start:
  check_unchanged
  send 23,0,71,-22
  check_unchanged
+ # Valid rename followed by impossible allocation must discard the whole
+ # scratch transaction, consume its sequence and preserve the endpoint.
+ load reject_batch
+ send 17,2,80,-28
+ send 17,2,80,-1
+ load new_path
+ send 23,0,20,1
+ check_meta 404,1,9,new_name
+ load old_path
+ mov qword ptr [r12+72],-1
+ send 23,0,20,-2
+ check_unchanged
+ load denied_path
+ send 23,0,21,-2
+ check_unchanged
  mov edx,77
  jmp done
 fail:
@@ -178,3 +193,17 @@ empty_name:
 dir_name: .ascii "work"
 file_name: .ascii "hello.bin"
 new_name: .ascii "other.bin"
+reject_batch:
+ .short 2,0
+ .byte 5,14,14,0
+ .short 0,0
+ .quad 0
+ .ascii "work/other.binwork/saved.bin"
+ .byte 2,15,0,0
+ .short 1,0
+ .quad 0
+ .ascii "work/denied.bin"
+ .byte 0x7f
+reject_batch_end:
+denied_path: .ascii "/ext2/work/denied.bin"
+denied_path_end:

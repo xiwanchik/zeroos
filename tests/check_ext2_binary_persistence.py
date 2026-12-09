@@ -483,6 +483,8 @@ def workspace_contract():
     legacy={i for i in range(2048) if base[i*512:(i+1)*512]!=prior[i*512:(i+1)*512]}
     assert len(changes)==3 and len(set(changes)-legacy)==2 and 2032 in changes
     for endpoint in (prior,new):
+        # Independent ext2 superblock oracle: nonempty create must fail ENOSPC.
+        assert struct.unpack_from('<I',endpoint,1024+12)[0]==0
         with tempfile.TemporaryDirectory() as td:
             img=Path(td)/'workspace.img';img.write_bytes(endpoint)
             subprocess.run(['e2fsck','-fn',str(img)],check=True);assert img.read_bytes()==endpoint
@@ -550,15 +552,15 @@ def workspace_user_contract():
         obj=Path(td)/'workspace.o';out=Path(td)/'workspace.bin'
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
         subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
-        assert out.read_bytes()==code and len(code)==2493
+        assert out.read_bytes()==code and len(code)==3029
     requests=[tuple(map(int,row)) for row in re.findall(r'(?m)^ send (\d+),(\d+),(\d+),(-?\d+)$',source.read_text())]
-    expected_returns=[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0,1,1,1,1,1,0,-2,-95,-22,-95,-14,-22,-22]
-    assert len(requests)==29 and [r[3] for r in requests]==expected_returns
-    assert requests[16:]==[(23,0,5,1),(23,0,10,1),(23,0,15,1),(23,0,20,1),(24,0,10,1),(24,1,10,0),(23,0,20,-2),(24,0,15,-95),(23,0,13,-22),(23,0,10,-95),(23,0,5,-14),(23,1,5,-22),(23,0,71,-22)]
+    expected_returns=[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0,1,1,1,1,1,0,-2,-95,-22,-95,-14,-22,-22,-28,-1,1,-2,-2]
+    assert len(requests)==34 and [r[3] for r in requests]==expected_returns
+    assert requests[16:29]==[(23,0,5,1),(23,0,10,1),(23,0,15,1),(23,0,20,1),(24,0,10,1),(24,1,10,0),(23,0,20,-2),(24,0,15,-95),(23,0,13,-22),(23,0,10,-95),(23,0,5,-14),(23,1,5,-22),(23,0,71,-22)]
     assert 'check_meta 4096,2,0,empty_name' in source.read_text()
     assert 'check_meta 4096,2,4,dir_name' in source.read_text()
     assert 'check_meta 5000,1,9,file_name' in source.read_text()
-    assert source.read_text().count('check_meta 404,1,9,new_name')==2
+    assert source.read_text().count('check_meta 404,1,9,new_name')==3
     assert 'repe cmpsb' in source.read_text() and 'repe scasb' in source.read_text()
     assert bytes((k*37+19)&255 for k in range(4090,4102)).hex()=='355a7fa4c9ee13385d82a7cc'
     j=(ROOT/'src/ext2_journal.rs').read_text();u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text()
@@ -567,7 +569,7 @@ def workspace_user_contract():
     assert 'if legacy!=[0;1024]' in attach and 'virgin(&mut volume)?' in attach
     assert 'if adapter.writes!=0 || adapter.flushes!=0' in attach
     commit=j.split('fn workspace_commit<',1)[1].split('fn workspace_readback<',1)[0]
-    tokens=('intent_nvme_admit(disk)?','if legacy!=[0;1024]','reject_only:true','virgin(&mut volume)?','workspace_audit_clean(disk)?','stage.apply_mutation(op)?','fs.audit_ownership()?','stage.source.read_raw','virgin(&mut volume)?','prepare(&mut volume','workspace_inspect(&mut volume)?','apply_prefix','flush(&mut volume)?','recover(&mut volume)?')
+    tokens=('intent_nvme_admit(disk)?','if legacy!=[0;1024]','reject_only:true','virgin(&mut volume)?','workspace_audit_clean(disk)?','stage.apply_mutation(op)','fs.audit_ownership()?','stage.source.read_raw','virgin(&mut volume)?','prepare(&mut volume','workspace_inspect(&mut volume)?','apply_prefix','flush(&mut volume)?','recover(&mut volume)?')
     pos=0
     for token in tokens:pos=commit.index(token,pos)+len(token)
     assert 'storage.ext2_workspace_mutation(batch.operations())' in u and 'plan.workspace=true' in u
@@ -588,9 +590,9 @@ def workspace_user_contract():
         obj=Path(td)/'peer.o';out=Path(td)/'peer.bin'
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(peer_source),'-o',str(obj)],check=True)
         subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
-        assert out.read_bytes()==peer_code and len(peer_code)==243
+        assert out.read_bytes()==peer_code and len(peer_code)==661
     assert 'imul eax,ecx,37' in peer_source.read_text() and 'add eax,19' in peer_source.read_text()
-    assert [int(x) for x in re.findall(r'(?m)^    mov r13d?,(-?\d+)$',peer_source.read_text())]==[5000,-16,16,-38,5000]
+    assert [int(x) for x in re.findall(r'(?m)^    mov r13d?,(-?\d+)$',peer_source.read_text())]==[5000,-16,16,-38,5000,1,1,-2,-14,12]
     assert 'lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"))' in (ROOT/'src/vfs.rs').read_text()
     ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
     assert "if ($WorkspaceUser){@('cut','recover','read')}" in ps
@@ -604,18 +606,25 @@ def workspace_user_contract():
     assert not re.search(r'\$last\b',parser,re.I)
     assert 'Workspace user durable ordering' in parser and 'Workspace user cleanup/readback ordering' in parser and 'Unexpected workspace commits' in parser
     assert 'Workspace peer UI/durable overlap/cleanup ordering' in parser
-    assert '$peerRows.Count -ne 5' in parser and '$peerBlocks.Count -ne 5' in parser
+    assert '$peerRows.Count -ne 10' in parser and '$peerBlocks.Count -ne 10' in parser
     assert "Wait-Guest 'ZEROOS_P3_WORKSPACE_WAIT_UI'" in q and "Wait-Guest 'ZEROOS_P3_WORKSPACE_UI_VERSION_OK'" in q
     assert 'Clean reopen unexpectedly mutated disk' in parser
     host_returns=re.search(r"\$want=@\(([^\n]+)\)",parser)
     assert host_returns and [int(x) for x in re.findall(r"'(-?\d+)'",host_returns.group(1))]==expected_returns
     assert '$rows.Count -ne ($requests+3)' in parser and '$blocks.Count -ne $requests' in parser
     assert '$i -lt $requests' in parser and '$rows[($requests+2)]' in parser
-    metadata=u.split('if matches!(op,23|24){',1)[1].split('if !matches!(op,19..=22)',1)[0]
-    assert 'if !plan.workspace{return -38;}' in metadata
+    metadata=u.split('fn serve_ext2_metadata(',1)[1].split('fn serve_file_request(',1)[0]
+    assert 'if !plan.workspace{return -38;}' in u
+    assert 'return serve_ext2_metadata(space,&raw[..64],storage)' in u and 'return serve_ext2_metadata(space,raw,storage)' in u
+    assert requests[29:]==[(17,2,80,-28),(17,2,80,-1),(23,0,20,1),(23,0,20,-2),(23,0,21,-2)]
+    rejected=struct.pack('<HH',2,0)+struct.pack('<BBBBHHQ',5,14,14,0,0,0,0)+b'work/other.binwork/saved.bin'+struct.pack('<BBBBHHQ',2,15,0,0,1,0,0)+b'work/denied.bin\x7f'
+    assert len(rejected)==80 and code.count(rejected)==1
+    assert 'if !stage.aborted || stage.len!=0' in commit and 'ZEROOS_P3_WORKSPACE_USER_ABORT OPS=' in commit
+    assert 'Workspace atomic ENOSPC abort ordering' in parser and 'Workspace stop count including rejected transaction' in parser
+    assert 'mov qword ptr [rbx+8],4090' in peer_source.read_text() and 'mov al,0x5a' in peer_source.read_text()
     assert 'file_stack_alias(space,ptr,ENTRY_METADATA_BYTES as u64)' in metadata
     assert metadata.index('read_volatile')<metadata.index('storage.user_ext2_metadata')<metadata.index('write_volatile')
-    assert 'Ok(None) if op==24=>0' in metadata and 'Err(e)=>errno(e)' in metadata
+    assert 'Ok(None) if op==24=>0' in metadata and 'Err(E::Missing)=>-2' in metadata
     nv=(ROOT/'src/nvme.rs').read_text().split('fn user_ext2_metadata(',1)[1].split('fn ext2_nvme_probe(',1)[0]
     assert 'self.with_session(u64::MAX,true,false' in nv and 'runtime_partition(disk,4)' in nv
     assert 'entry_metadata(relative,index)' in nv and 'write_blocks' not in nv
