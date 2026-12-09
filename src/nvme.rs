@@ -1104,6 +1104,14 @@ impl Runtime {
         }
         self.quiesce().is_ok()
     }
+    // Cold boot: no in-memory or compiled-in expected file content.
+    // The existing read-only target still denies all writes.
+    pub(crate) fn ext2_binary_read_cold(&mut self)->bool{
+        if self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_binary_cold(disk)).is_err(){
+            self.invalidate_cache();self.failed=true;return false;
+        }
+        self.quiesce().is_ok()
+    }
     // Explicit single-use CPL3 fixture transaction, not a generic write ABI.
     pub(crate) fn ext2_user_mutation(&mut self,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->bool {
         if payload!=b"ZeroOS lifecycle payload" {return false;}

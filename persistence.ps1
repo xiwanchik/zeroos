@@ -20,7 +20,7 @@ function Assert-ZeroPersistenceLog([string]$Data,[string]$Phase,$Spec) {
     if ($Data -match ('(?m)^ZEROOS_P3_EXT2_PERSIST_'+$(if ($Phase -eq 'write') {'READ'} else {'WRITE'})+'_OK\r?$')) { throw 'Unexpected persistence phase' }
 }
 function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
-    if ($Data -match '(?m)^ZEROOS_P3_EXT2_BINARY_STAGED'){throw 'Binary transaction ran on legacy disk'}
+    if ($Data -match '(?m)^ZEROOS_P3_EXT2_BINARY_(STAGED|COLD_OK)'){throw 'Binary transaction ran on legacy disk'}
     $prefix='ZEROOS_P3_USER_MUTATION_'
     $all=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
     $grow=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_GROW_OK FROM=512 TO=1024 PREFIX_FNV32=2258809285 INODE=14 REJECTS=2\r?$'))
@@ -69,12 +69,16 @@ function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
 function Assert-ZeroBinaryMutationLog([string]$Data,[string]$Phase) {
     $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
     $staged=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_STAGED[^\r\n]*'))
+    $cold=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_COLD_OK[^\r\n]*'))
     if ($Data -match '(?m)^ZEROOS_P3_EXT2_(GROW_OK|COPY_OK|COPY_NAMES_OK|DURABLE_GROW_OK|DURABLE_COPY_OK)'){throw 'Legacy mutation ran on binary disk'}
     if ($Phase -eq 'read'){
         if ($rows.Count -ne 0 -or $staged.Count -ne 0){throw 'Binary read performed mutation'}
+        $compare=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_COMPARE BLOCKS=2048 BYTES=1048576\r?$')
+        $stop=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK\r?$')
+        if ($cold.Count -ne 1 -or $cold[0].Value -cne 'ZEROOS_P3_EXT2_BINARY_COLD_OK BYTES=404 FNV32=4046591636' -or -not ($compare.Success -and $stop.Success) -or $cold[0].Index -le $compare.Index -or $cold[0].Index -ge $stop.Index){throw 'Binary cold-read evidence'}
         return
     }
-    if ($rows.Count -ne 20 -or $staged.Count -ne 1 -or $staged[0].Value -cne 'ZEROOS_P3_EXT2_BINARY_STAGED FROM=193 TO=404 FNV32=4046591636'){throw 'Binary evidence count/hash'}
+    if ($cold.Count -ne 0 -or $rows.Count -ne 20 -or $staged.Count -ne 1 -or $staged[0].Value -cne 'ZEROOS_P3_EXT2_BINARY_STAGED FROM=193 TO=404 FNV32=4046591636'){throw 'Binary evidence count/hash'}
     $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
     if (-not $begin.Success){throw 'Binary begin'}
     $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value

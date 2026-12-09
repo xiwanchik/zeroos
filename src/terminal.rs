@@ -733,9 +733,9 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
                             serial::write(" FREE=");serial::number(free);serial::line("");
                         }else{
-                            // Independent test expectation, never a write-path
-                            // requirement. The actual user task chose the bytes.
-                            if !storage.ext2_binary_read(&crate::ext2::binary_probe_payload()){serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();}
+                            // Reopen actual committed contents. The host
+                            // independently verifies the expected full disk hash.
+                            if !storage.ext2_binary_read_cold(){serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();}
                             serial::line("ZEROOS_P3_EXT2_PERSIST_READ_OK");crate::halt();
                         }
                     }

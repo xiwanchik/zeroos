@@ -822,12 +822,6 @@ fn lifecycle_stage_binary(stage:&mut Scratch,payload:&[u8],initial_len:usize)->R
     stage.patch(2040*512,&actual)?;
     Ok(())
 }
-pub(crate) fn binary_probe_payload()->[u8;404]{
-    let mut data=[0u8;404];
-    for (i,b) in data[..193].iter_mut().enumerate(){*b=7u8.wrapping_add((i as u8).wrapping_mul(29));}
-    for (i,b) in data[193..].iter_mut().enumerate(){*b=203u8.wrapping_add((i as u8).wrapping_mul(17));}
-    data
-}
 #[inline(never)]
 pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
     if !(2..=512).contains(&payload.len()) || initial_len==0 || initial_len>=payload.len(){return Err(Error::Unsupported);}
@@ -896,6 +890,35 @@ pub(crate) fn reopen_fixture_lifecycle<Bk:Backend>(disk:&mut Device<Bk>)->Result
     let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
     verify_lifecycle_disk(disk,part,&stage,b"ZeroOS lifecycle payload")
+}
+// Cold reopen has no retained user memory or compiled-in test payload.
+// Read only the fixed, bounded candidate inode and data sectors after GPT
+// admission. Do not mount or follow untrusted ext2 pointers until the
+// complete partition matches a canonical image for the extracted bytes.
+// Payload authenticity still requires a trusted external digest; this is
+// structural admission, not a journal or silent-corruption repair.
+#[inline(never)]
+pub(crate) fn reopen_fixture_binary_cold<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    const INODE_SIZE_OFFSET:usize=260; // inode 15, i_size, in sector 35
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut data=[0u8;512];
+    let count={
+        let mut dev=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
+        let mut inode=[0u8;512];
+        dev.read_blocks(35,1,&mut inode).map_err(|_|Error::Io)?;
+        let size=u32at(&inode,INODE_SIZE_OFFSET) as usize;
+        if !(2..=512).contains(&size){return Err(Error::Format);}
+        dev.read_blocks(2040,1,&mut data).map_err(|_|Error::Io)?;
+        if data[size..].iter().any(|&b|b!=0){return Err(Error::Format);}
+        size
+    };
+    let payload=&data[..count];
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,1)?;
+    verify_lifecycle_disk(disk,part,&stage,payload)?;
+    let hash=payload.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
+    serial::write("ZEROOS_P3_EXT2_BINARY_COLD_OK BYTES=");serial::number(count as u64);
+    serial::write(" FNV32=");serial::number(u64::from(hash));serial::line("");
+    Ok(())
 }
 fn verify_lifecycle_disk<Bk:Backend>(disk:&mut Device<Bk>,part:crate::gpt::Partition,stage:&Scratch,payload:&[u8])->Result<(),Error>{
     if !(2..=512).contains(&payload.len()){return Err(Error::Unsupported);}
