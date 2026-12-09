@@ -213,6 +213,7 @@ unsafe extern "efiapi" fn yield_finish() {
         "4:", "cmp qword ptr [rsp + 112], 61", "jne 6f", "mov qword ptr [rip + {yielded}], 4", "jmp 5f",
         "6:", "cmp qword ptr [rsp + 112], 0x5b01", "jne 5f", "mov qword ptr [rip + {yielded}], 5", "5:",
         "cmp qword ptr [rsp + 112], 0x5b02", "jne 1f", "mov qword ptr [rip + {yielded}], 6", "1:",
+        "cmp qword ptr [rsp + 112], 0x5b03", "jne 2f", "mov qword ptr [rip + {yielded}], 7", "2:",
         "mov qword ptr [rsp + 112], 0", // return value, adjusted by scheduler on invalid request
         "fxsave64 [rdi + 160]",
         "mov rax, cr4", "test eax, 0x40000", "jz 7f",
@@ -272,7 +273,7 @@ unsafe extern "efiapi" fn user_exit() {
     naked_asm!(
         "cmp qword ptr [rsp + 8], 0x33", "jne 9f",
         "cmp rax, 60", "je 2f",
-        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "je 3f", "cmp rax, 0x5b01", "je 3f", "cmp rax, 0x5b02", "jne 1f",
+        "cmp rax, 24", "je 3f", "cmp rax, 35", "je 3f", "cmp rax, 61", "je 3f", "cmp rax, 0x5b01", "je 3f", "cmp rax, 0x5b02", "je 3f", "cmp rax, 0x5b03", "jne 1f",
         "3:", "push rax", "push rdx", "push rcx", "push rbx", "push rdi",
         "mov eax, 1", "cpuid", "shr ebx, 24", "and ebx, 0xff", "shl rbx, 3",
         "lea rdi, [rip + {active}]", "add rdi, rbx", "mov rdi, [rdi]",
@@ -524,7 +525,7 @@ impl Process {
         write_volatile(addr_of_mut!(USER_PHYS), [0; 2]);
         write_volatile(addr_of_mut!(USER_EXTRA), [0; 16]);
         self.state = if read_volatile(addr_of!(PROCESS_FAULT))[0] != 255 { ProcessState::Faulted }
-            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6) { ProcessState::Blocked }
+            else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6 | 7) { ProcessState::Blocked }
             else if matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2) { ProcessState::Ready }
             else { ProcessState::Exited };
         let ok = paging::current_cr3() == old && cpu::on_boot_stack();
@@ -620,7 +621,7 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 // A task owns its private address space until explicit reap. PIDs never wrap/reuse.
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Block { Until(u64), WaitPid(u64), IoRead(u64), FileRead(u64) }
+enum Block { Until(u64), WaitPid(u64), IoRead(u64), FileRead(u64), Ipc(u64) }
 
 // One controller owns both BSP and AP blocking state. A wait may only
 // name an older PID, so the dependency graph cannot contain a cycle.
@@ -674,8 +675,24 @@ struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],co
 impl MutationPlan {
     const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false,batch:false,repeat:false,workspace:false,repeat_seq:1,repeat_next:1,repeat_fd:None,repeat_writes:0,repeat_batches:0}}
 }
+// BSP-owned, fixed capacity, FIFO mailbox. No shared user memory or heap.
+#[derive(Clone, Copy)]
+struct Message { sender:u64, value:u64 }
+struct Mailbox { slots:[Option<Message>;2] }
+impl Mailbox {
+    const fn new()->Self {Self{slots:[None;2]}}
+    fn push(&mut self,msg:Message)->bool {
+        let Some(slot)=self.slots.iter_mut().find(|s|s.is_none()) else{return false;};
+        *slot=Some(msg);true
+    }
+    fn pop(&mut self)->Option<Message> {
+        let first=self.slots[0].take()?;
+        self.slots[0]=self.slots[1].take();
+        Some(first)
+    }
+}
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, mailbox:Option<Mailbox>, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -1159,7 +1176,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1203,7 +1220,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1301,6 +1318,14 @@ impl TaskTable {
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         let mut plan=MutationPlan::new();plan.repeat=true;plan.workspace=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
+    }
+    // Explicit console grant. All EXECI clients form one bounded trust
+    // domain; ordinary ELF/AP/file clients have no mailbox authority.
+    pub(crate) fn spawn_ipc_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
+        self.guard();
+        let pid=self.spawn_runtime_elf(frames,raw)?;
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.mailbox=Some(Mailbox::new());
+        Some(pid)
     }
     pub(crate) fn spawn_readonly_file_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
         self.guard();
@@ -1411,8 +1436,56 @@ impl TaskTable {
     pub fn list(&self) -> impl Iterator<Item=(u64, &'static str)> + '_ {
         self.slots.iter().filter_map(|s| s.as_ref().map(|t| (t.process.pid, t.process.state.name())))
     }
+    // Service only an acknowledged, ownerless BSP execution generation.
+    // The full fixed record is copied before inspecting its fields. A failed
+    // receive never consumes a message or writes into the caller's memory.
+    fn ipc_request(&mut self,index:usize,ptr:u64,len:u64)->i64 {
+        let Some(t)=self.slots[index].as_ref() else{return -3;};
+        if t.owner.is_some() || t.ap_runtime || t.mailbox.is_none(){return -38;}
+        if len!=abi::IPC_BYTES{return -22;}
+        let Some(alias)=file_stack_alias(&t.process.space,ptr,len) else{return -14;};
+        let pid=t.process.pid;
+        let mut raw=[0u8;32];
+        for (i,b) in raw.iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+        let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+        let (op,peer,value,reserved)=(word(0),word(8),word(16),word(24));
+        if reserved!=0{return -22;}
+        match op {
+            abi::IPC_SEND=>{
+                let Some(dst)=self.slots.iter_mut().flatten().find(|t|t.process.pid==peer && !finished(t.process.state)) else{return -3;};
+                if dst.ap_runtime || dst.owner.is_some(){return -13;}
+                let Some(queue)=dst.mailbox.as_mut() else{return -13;};
+                if queue.push(Message{sender:pid,value}){0}else{-11}
+            },
+            abi::IPC_RECV if peer==0 && value==0=>{
+                let Some(msg)=self.slots[index].as_mut().unwrap().mailbox.as_mut().unwrap().pop() else{return -11;};
+                raw[8..16].copy_from_slice(&msg.sender.to_le_bytes());
+                raw[16..24].copy_from_slice(&msg.value.to_le_bytes());
+                for (i,&b) in raw.iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
+                0
+            },
+            _=>-22,
+        }
+    }
+    fn service_ipc(&mut self){
+        for index in 0..TASK_CAPACITY{
+            let Some(t)=self.slots[index].as_ref() else{continue;};
+            let Some(Block::Ipc(token))=t.blocked else{continue;};
+            if token==0 || t.owner.is_some() || t.ap_runtime || t.mailbox.is_none()
+                || t.process.state!=ProcessState::Blocked {crate::halt();}
+            let Some(c)=t.context.as_ref() else{crate::halt();};
+            if !c.valid(&t.process) || c.frame[14]!=0{crate::halt();}
+            let (ptr,len)=(c.frame[12],c.frame[7]);
+            let result=self.ipc_request(index,ptr,len);
+            let t=self.slots[index].as_mut().unwrap();
+            t.context.as_mut().unwrap().frame[14]=result as u64;
+            t.blocked=None;t.process.state=ProcessState::Ready;
+            t.ready_since=unsafe{crate::timer::tsc()};
+        }
+    }
     fn wake_blocked(&mut self) {
         self.guard();
+        self.service_ipc();
         if !self.slots.iter().flatten().any(|t| t.owner.is_none() && t.process.state == ProcessState::Blocked) { return; }
         let now = unsafe { crate::timer::tsc() };
         let done: [Option<u64>; TASK_CAPACITY] = core::array::from_fn(|i| self.slots[i].as_ref()
@@ -1423,7 +1496,7 @@ impl TaskTable {
                 Some(Block::Until(deadline)) => now >= deadline,
                 Some(Block::WaitPid(pid)) => done.contains(&Some(pid)),
                 Some(Block::IoRead(_)) | None => false,
-                Some(Block::FileRead(_)) => false,
+                Some(Block::FileRead(_)) | Some(Block::Ipc(_)) => false,
             };
             if ready {
                 t.blocked = None;
@@ -1481,7 +1554,7 @@ impl TaskTable {
                 executed && match t.process.state {
                     ProcessState::Ready => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 1 | 2)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
-                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6)
+                    ProcessState::Blocked => matches!(read_volatile(addr_of!(CONTEXT_YIELDED)), 3 | 4 | 5 | 6 | 7)
                         && read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected,
                     ProcessState::Exited => {
                         let f = read_volatile(addr_of!(RETURN_FRAME));
@@ -1535,6 +1608,9 @@ impl TaskTable {
                 // Explicit BSP-only file capability; unadmitted ELF receives ENOSYS.
                 if t.file_probe && !t.ap_runtime {Some(Block::FileRead(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
+            } else if reason==7 {
+                if t.elf_task && !t.ap_runtime && t.mailbox.is_some(){Some(Block::Ipc(lease.generation))}
+                else {c.frame[14]=-38i64 as u64;None}
             } else {resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])};
             if t.blocked.is_some() {
                 serial::write("TASK BLOCK: "); serial::number(t.process.pid); serial::line("");
@@ -1582,6 +1658,7 @@ impl TaskTable {
         let Some(t) = self.slots.iter_mut().filter_map(Option::as_mut).find(|t| t.process.pid == pid) else { return false; };
         if t.owner.is_some() || !matches!(t.process.state, ProcessState::Ready | ProcessState::Blocked) { return false; }
         t.blocked = None;
+        t.mailbox=None;
         t.process.state = ProcessState::Cancelled;
         true
     }
@@ -2218,6 +2295,38 @@ pub fn task_qualification_self_test(frames: &mut crate::allocator::Frames, disk:
         || frames.audit_allocated()!=Some(allocated) || !cpu::default_entry_stack_selected()
         || unsafe {paging::current_cr3()}!=table.kernel_root {return false;}
     serial::line("ZEROOS_P4_SDK_VFS_EXEC_OK");
+    // Run three independently assembled CPL3 tasks. The same admission
+    // path is exposed by EXECI; the third task has ordinary EXEC rights.
+    table.next_pid=21000;
+    let Ok(n)=crate::vfs::read_boot_app("/apps/ipc-sender.elf",&mut raw) else{return false;};
+    if table.spawn_ipc_elf(frames,&raw[..n])!=Some(21000){return false;}
+    let Ok(n)=crate::vfs::read_boot_app("/apps/ipc-receiver.elf",&mut raw) else{return false;};
+    if table.spawn_ipc_elf(frames,&raw[..n])!=Some(21001)
+        || table.spawn_runtime_elf(frames,&raw[..n])!=Some(21002)
+        || frames.remaining()!=before-18{return false;}
+    for _ in 0..512{
+        if table.slots.iter().flatten().all(|t|finished(t.process.state)){break;}
+        if table.dispatch().is_none(){return false;}
+    }
+    if table.slots.iter().flatten().count()!=3 || table.slots.iter().flatten().any(|t|
+        t.process.state!=ProcessState::Exited || t.exit_status!=Some(77) || t.owner.is_some()){return false;}
+    if !table.slots[0].as_ref().unwrap().mailbox.as_ref().is_some_and(|q|q.slots.iter().all(Option::is_none))
+        || !table.slots[1].as_ref().unwrap().mailbox.as_ref().is_some_and(|q|
+            q.slots[0].is_some_and(|m|m.sender==21001 && m.value==0x1234) && q.slots[1].is_none())
+        || table.slots[2].as_ref().unwrap().mailbox.is_some(){return false;}
+    if table.reap(frames)!=3 || frames.remaining()!=before || table.list().count()!=0
+        || frames.audit_allocated()!=Some(allocated){return false;}
+    // Fresh lifetime, monotonic PID, empty queue. Cancellation discards
+    // queued messages without touching any other task's mailbox.
+    if table.spawn_ipc_elf(frames,&raw[..n])!=Some(21003){return false;}
+    let Some(t)=table.slots[0].as_mut() else{return false;};
+    if !t.mailbox.as_mut().is_some_and(|q|q.slots.iter().all(Option::is_none) &&
+        q.push(Message{sender:21003,value:1})){return false;}
+    if !table.cancel(21003) || table.slots[0].as_ref().unwrap().mailbox.is_some()
+        || table.reap(frames)!=1 || frames.remaining()!=before || table.list().count()!=0
+        || frames.audit_allocated()!=Some(allocated) || !cpu::default_entry_stack_selected()
+        || unsafe{paging::current_cr3()}!=table.kernel_root{return false;}
+    serial::line("ZEROOS_P4_IPC_FIFO_PERMISSION_RECLAIM_OK");
     serial::line("TASK_QUAL_RECLAIM_OK"); true
 }
 

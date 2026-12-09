@@ -6,10 +6,10 @@ from prepare_ext2_nvme_fixture import prepare
 prepare(r)
 s=(r/'smoke.ps1').read_text(); p=(r/'test-policy.ps1').read_text(); q=(r/'qmp-input.ps1').read_text()
 markers=re.findall(r"'([^']+)'",s.split('$markers = @(')[1].split(')\n')[0]); skip=(r/'tests/fast-skip-markers.txt').read_text().splitlines()
-assert len(markers)==420 and len(set(markers))==420
+assert len(markers)==421 and len(set(markers))==421
 assert len(skip)==100 and len(set(skip))==100 and set(skip)<set(markers)
-fast=set(markers)-set(skip); assert len(fast)==320
-for m in ('ZEROOS_KERNEL_READY','SMP_SELF_TEST_OK','PMM_SELF_TEST_OK','VIRTIO_GPU_SELF_TEST_OK','VIRTIO_GPU_BENCHMARK_OK'):
+fast=set(markers)-set(skip); assert len(fast)==321
+for m in ('ZEROOS_P4_IPC_FIFO_PERMISSION_RECLAIM_OK','ZEROOS_KERNEL_READY','SMP_SELF_TEST_OK','PMM_SELF_TEST_OK','VIRTIO_GPU_SELF_TEST_OK','VIRTIO_GPU_BENCHMARK_OK'):
     assert m in fast
 for m in ('WM_LIVE_DRAG_OK','GFX_LIVE_OPEN_OK','SETTINGS_SAVE_OK','STORAGE_WRITE_SELF_TEST_OK'):
     assert m in skip
@@ -88,6 +88,9 @@ expected_added = {
     "apps/workspace_reader.bin",
     "apps/abi.rs",
     "apps/sdk.rs",
+    "apps/ipc_probe.S",
+    "apps/ipc_sender.bin",
+    "apps/ipc_receiver.bin",
 }
 added = set(actual) - set(manifest)
 missing = set(manifest) - set(actual)
@@ -475,6 +478,6 @@ changed=dict(actual);changed['src/new_driver.rs']='0'*64;assert choose('SMART',c
 changed=dict(actual);changed.pop('src/smp.rs');assert choose('SMART',changed)=='FULL'
 assert "return 'FULL'" in p and 'Core file inventory changed' in p
 for m in ('FAST','SMART','FULL'):assert f'-TestMode {m}' in (r/(m+'.cmd')).read_text()
-print('PASS: mode policy model, 420 full / 320 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
+print('PASS: mode policy model, 421 full / 321 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
 
 assert "else {lba==self.write_target}" in nvme and "crate::ext2::fixture_write_allowed(lba)" in nvme

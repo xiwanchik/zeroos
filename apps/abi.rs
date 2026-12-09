@@ -20,3 +20,9 @@ pub const fn query(selector: u64, reserved: u64) -> u64 {
         _ => (-22i64) as u64,
     }
 }
+
+// Optional explicit BSP mailbox capability. Base 1.0 discovery unchanged.
+pub const IPC: u64 = 0x5b03;
+pub const IPC_BYTES: u64 = 32;
+pub const IPC_SEND: u64 = 1;
+pub const IPC_RECV: u64 = 2;

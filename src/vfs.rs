@@ -283,7 +283,9 @@ static FAULT_ELF:[u8;4098]=lifecycle_elf(&FAULT_CODE);
 // filesystem; permission to issue file syscalls is a separate task property.
 static WORKSPACE_ELF:[u8;4096+3791]=lifecycle_elf(include_bytes!("../apps/file_mutation_workspace.bin"));
 static WORKSPACE_READER_ELF:[u8;4096+661]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
-const BOOT_APPS: [(&str, &[u8]); 8] = [
+static IPC_SENDER_ELF:[u8;4096+975]=lifecycle_elf(include_bytes!("../apps/ipc_sender.bin"));
+static IPC_RECEIVER_ELF:[u8;4096+376]=lifecycle_elf(include_bytes!("../apps/ipc_receiver.bin"));
+const BOOT_APPS: [(&str, &[u8]); 10] = [
     ("wait.elf", &WAIT_ELF),
     ("fault.elf", &FAULT_ELF),
     ("hello.elf", crate::elf::HELLO),
@@ -292,6 +294,8 @@ const BOOT_APPS: [(&str, &[u8]); 8] = [
     ("workspace.elf", &WORKSPACE_ELF),
     ("workspace-reader.elf", &WORKSPACE_READER_ELF),
     ("native.elf", crate::elf::NATIVE),
+    ("ipc-sender.elf", &IPC_SENDER_ELF),
+    ("ipc-receiver.elf", &IPC_RECEIVER_ELF),
 ];
 impl Filesystem for BootApps {
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error> {

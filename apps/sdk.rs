@@ -65,3 +65,24 @@ pub fn exit(status: u64) -> ! {
     unsafe { asm!("int 0x80", "ud2", in("rax") abi::EXIT, in("rdx") status,
                   in("r8") 0u64, options(nostack, noreturn)); }
 }
+
+// Optional IPC: an explicitly admitted BSP client only. The request is a
+// 32-byte local stack record, with no retained pointer or shared memory.
+#[repr(C)]
+struct IpcRequest { op:u64, peer:u64, value:u64, reserved:u64 }
+const _: () = assert!(core::mem::size_of::<IpcRequest>() == abi::IPC_BYTES as usize);
+fn ipc(req:&mut IpcRequest)->Result<()> {
+    let n=unsafe{raw_syscall(abi::IPC,req as *mut IpcRequest as u64,abi::IPC_BYTES)};
+    if result(n)?!=0{return Err(Error(-5));}
+    Ok(())
+}
+pub fn send(peer:u64,value:u64)->Result<()>{
+    let mut req=IpcRequest{op:abi::IPC_SEND,peer,value,reserved:0};
+    ipc(&mut req)
+}
+pub fn receive()->Result<(u64,u64)>{
+    let mut req=IpcRequest{op:abi::IPC_RECV,peer:0,value:0,reserved:0};
+    ipc(&mut req)?;
+    if req.op!=abi::IPC_RECV || req.reserved!=0 || req.peer==0{return Err(Error(-5));}
+    Ok((req.peer,req.value))
+}

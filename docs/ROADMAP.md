@@ -1,6 +1,6 @@
 # Active phase — P4 native userland and SDK
 
-P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Owner-approved MASTER_ROADMAP rev. 1.2 (2026-12-08): after P3 and P4, qualify P6-alpha before P5, then finish P6 and P7–P12. All existing gates remain mandatory. P3 CLOSED on 11b9b39 (FULL 6/6, persistence 3/3, recovery 21/21 and original gate audit). Active P4 candidate: native ABI discovery and standalone SDK, BSP/AP qualification and boot-VFS example. P4 remaining gates and latest qualified SHA are maintained in STATUS.md. Below is historical roadmap content, not current priorities.
+P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Owner-approved MASTER_ROADMAP rev. 1.2 (2026-12-08): after P3 and P4, qualify P6-alpha before P5, then finish P6 and P7–P12. All existing gates remain mandatory. P3 CLOSED on 11b9b39 (FULL 6/6, persistence 3/3, recovery 21/21 and original gate audit). Native ABI discovery and standalone SDK qualified at fdb8f42. Active P4 candidate: explicitly admitted native IPC with task-owned FIFO and SDK wrappers. P4 remaining gates and latest qualified SHA are maintained in STATUS.md. Below is historical roadmap content, not current priorities.
 
 ---
 
