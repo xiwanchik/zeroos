@@ -62,6 +62,19 @@ def exercise(real):
 
 def source_contract():
     p=(ROOT/'persistence.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text();n=(ROOT/'src/nvme.rs').read_text();t=(ROOT/'src/terminal.rs').read_text();q=(ROOT/'qmp-input.ps1').read_text()
+    # Each protocol owns one separate private disk. The recovery gate has
+    # its own source contract; do not let its markers satisfy the clean
+    # persistence checks or mistake its separate disk for a second clean disk.
+    assert p.count('function Invoke-ZeroPersistenceTest(')==1
+    assert p.count('function Invoke-ZeroRecoveryTest(')==1
+    assertions,host=p.split('function Invoke-ZeroPersistenceTest(',1)
+    clean,recovery=host.split('function Assert-ZeroRecoveryLog(',1)
+    assert 'function Invoke-ZeroRecoveryTest(' in recovery
+    assert 'New-ZeroFlash -Pair $Pair' not in assertions
+    assert clean.count('New-ZeroFlash -Pair $Pair')==1
+    assert recovery.count('New-ZeroFlash -Pair $Pair')==1
+    assert 'Invoke-ZeroRecoveryTest' not in clean
+    p=assertions+clean
     body=n.split('pub(crate) fn ext2_user_mutation',1)[1].split('pub fn read(',1)[0]
     assert 'self.with_session(EXT2_LIFE_WRITE_TARGET' in body and 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data,names)' in body
     read=body.split('pub(crate) fn ext2_persistence_read',1)[1]
