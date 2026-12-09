@@ -1,0 +1,88 @@
+"""Independent old/new sector recovery model. No real I/O or VM execution."""
+from pathlib import Path
+import hashlib,json,re
+ROOT=Path(__file__).resolve().parents[1]
+SECTOR=512
+LBAS=(2,8,24,32,35,40,1024,1032,1040,2032,2040)
+MARK='ZEROOS_P3_EXT2_RECOVERY_OK CASES=14 RETRY=10 REJECTS=3 FLUSH_FAIL=1 READBACK_FAIL=1'
+def sha(data):return hashlib.sha256(data).hexdigest()
+def load():
+    base=(ROOT/'fixtures/ext2-nvme-double.img').read_bytes()
+    spec=json.loads((ROOT/'tests/ext2-lifecycle-expected.json').read_text())
+    assert len(base)==1048576 and sha(base)==spec['base_sha256']=='16c1e704b0443b34cd18225e2aa700185cf0eba960bccf03cf952f5136968941'
+    assert tuple(row['lba'] for row in spec['sectors'])==LBAS
+    final=bytearray(base)
+    for row in spec['sectors']:
+        off=row['lba']*SECTOR;payload=bytes.fromhex(row['hex'])
+        assert len(payload)==SECTOR and payload!=base[off:off+SECTOR]
+        final[off:off+SECTOR]=payload
+    assert sha(final)==spec['result_sha256']=='afe93d3939dd608859ed162a7daa3d51ea831b4e487c469131d6842cc1ff1e23'
+    return base,bytes(final)
+def classify(image,base,final):
+    if len(image)!=len(base):return None
+    mask,start=0,0
+    for bit,lba in enumerate(LBAS):
+        off=lba*SECTOR;end=off+SECTOR
+        if image[start:off]!=base[start:off]:return None
+        sector=image[off:end]
+        if sector==final[off:end]:mask|=1<<bit
+        elif sector!=base[off:end]:return None
+        start=end
+    if image[start:]!=base[start:]:return None
+    return mask
+def rollback(image,base,final):
+    mask=classify(image,base,final)
+    if mask is None:return None
+    if mask in (0,(1<<len(LBAS))-1):return bytes(image)
+    result=bytearray(image)
+    for bit,lba in enumerate(LBAS):
+        if mask&(1<<bit):
+            off=lba*SECTOR;result[off:off+SECTOR]=base[off:off+SECTOR]
+    return bytes(result)
+def main():
+    base,final=load();full=(1<<len(LBAS))-1
+    for mask in range(full+1):
+        image=bytearray(base)
+        for bit,lba in enumerate(LBAS):
+            if mask&(1<<bit):
+                off=lba*SECTOR;image[off:off+SECTOR]=final[off:off+SECTOR]
+        assert classify(image,base,final)==mask
+        before=bytes(image)
+        assert rollback(image,base,final)==(final if mask==full else base)
+        assert image==before
+    print('PASS: all 2048 old/new sector masks, 2046 partial states, both endpoints preserved')
+    transitions=0
+    for mask in range(1,full):
+        remaining=mask
+        while True:
+            assert remaining&~mask==0 and remaining<full
+            transitions+=1
+            if remaining==0:break
+            remaining=(remaining-1)&mask
+    assert transitions==3**len(LBAS)-1-2**len(LBAS)
+    print(f'PASS: {transitions} possible interrupted rollback transitions remain old/partial')
+    rejected=0
+    for lba in range(len(base)//SECTOR):
+        for source in (base,final):
+            image=bytearray(source);off=lba*SECTOR
+            image[off]=next(v for v in range(256) if v not in (base[off],final[off]))
+            before=bytes(image)
+            assert classify(image,base,final) is None
+            assert rollback(image,base,final) is None and image==before
+            rejected+=1
+    for image in (base[:-1],base+b'\x00'):
+        assert rollback(image,base,final) is None;rejected+=1
+    print(f'PASS: {rejected} corrupt/size variants rejected without mutation')
+    source=(ROOT/'src/ext2.rs').read_text()
+    order=re.search(r'LIFE_WRITE_ORDER:\[u64;11\]=\[([^\]]+)\]',source)
+    assert order and tuple(sorted(map(int,order[1].split(','))))==LBAS
+    recovery=source.split('fn life_recover<',1)[1].split('struct LifeRecoveryDisk',1)[0]
+    at=0
+    for token in ('life_recovery_mask(disk,stage)?','mask==0 || mask==LIFE_RECOVERY_FULL','disk.write_blocks(lba,1,&raw[at..at+512])','disk.flush()','life_recovery_mask(disk,stage)?!=0'):
+        at=recovery.index(token,at)+len(token)
+    assert 'lifecycle::probe()?;life_recovery_probe()?;Ok(())' in source
+    for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
+        assert (ROOT/path).read_text().count(MARK)==1,path
+    assert 'python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt' in (ROOT/'.github/workflows/ci.yml').read_text()
+    print('MODEL/STATIC ONLY: no torn-sector repair, real device fault injection or VM power cut')
+if __name__=='__main__':main()

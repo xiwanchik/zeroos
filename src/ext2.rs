@@ -863,6 +863,140 @@ pub(crate) fn reopen_fixture_lifecycle<Bk:Backend>(disk:&mut Device<Bk>)->Result
     serial::line("ZEROOS_P3_EXT2_LIFE_DISK_COMPARE BLOCKS=2048 BYTES=1048576");Ok(())
 }
 
+// Fixture-only interrupted-commit recovery. No writable mount, physical
+// disk admission, journal, or torn-sector repair. The caller must exclusively
+// own the exact 1 MiB volume and supply the independently checked final stage.
+const LIFE_RECOVERY_FULL:u16=(1u16<<LIFE_WRITE_ORDER.len())-1;
+fn life_recovery_mask<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u16,Error>{
+    let g=disk.geometry();
+    if g.blocks!=2048 || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut pair=[0u8;1024];let mut mask=0u16;
+    for lba in (0u64..2048).step_by(2){
+        disk.read_blocks(lba,2,&mut pair).map_err(|_|Error::Io)?;
+        for j in 0..2usize{
+            let n=lba+j as u64;let at=n as usize*512;
+            let old=&raw[at..at+512];let got=&pair[j*512..(j+1)*512];
+            if let Some(bit)=LIFE_WRITE_ORDER.iter().position(|&x|x==n){
+                let new=&stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?.bytes;
+                if new.as_slice()==old{return Err(Error::Format);}
+                if got==new.as_slice(){mask|=1u16<<bit;}
+                else if got!=old{return Err(Error::Format);}
+            }else if got!=old{return Err(Error::Format);}
+        }
+    }
+    Ok(mask)
+}
+#[inline(never)]
+fn life_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u16,Error>{
+    // Finish the complete read-only scan before issuing any write. Old and
+    // complete-new endpoints are preserved; unknown bytes fail closed.
+    let mask=life_recovery_mask(disk,stage)?;
+    if mask==0 || mask==LIFE_RECOVERY_FULL{return Ok(mask);}
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    for (bit,&lba) in LIFE_WRITE_ORDER.iter().enumerate(){
+        if mask&(1u16<<bit)==0{continue;}
+        let at=lba as usize*512;
+        disk.write_blocks(lba,1,&raw[at..at+512]).map_err(|_|Error::Io)?;
+    }
+    disk.flush().map_err(|_|Error::Io)?;
+    if life_recovery_mask(disk,stage)?!=0{return Err(Error::Format);}
+    Ok(0)
+}
+
+// In-guest fault-injecting block backend: represents ONLY whole old/new
+// sectors of the exact fixture. No implementation on a hardware backend.
+struct LifeRecoveryDisk<'a>{
+    stage:&'a Scratch,mask:u16,writes:u16,flushes:u16,
+    fail_after:Option<u16>,bad_lba:Option<u64>,fail_read:bool,
+    fail_flush:bool,bad_readback:bool,
+}
+impl<'a> LifeRecoveryDisk<'a>{
+    fn new(stage:&'a Scratch,mask:u16)->Self{
+        Self{stage,mask,writes:0,flushes:0,fail_after:None,bad_lba:None,fail_read:false,fail_flush:false,bad_readback:false}
+    }
+}
+impl Backend for LifeRecoveryDisk<'_>{
+    fn geometry(&self)->Geometry{Geometry{blocks:2048,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        if count==0 || count>2 || lba>=2048 || u64::from(count)>2048-lba || dst.len()!=count as usize*512{return Err(BlockError::Range);}
+        if self.fail_read && lba+u64::from(count)==2048{return Err(BlockError::Io);}
+        let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+        for j in 0..count as usize{
+            let n=lba+j as u64;let at=n as usize*512;let old=&raw[at..at+512];
+            let bit=LIFE_WRITE_ORDER.iter().position(|&x|x==n);
+            let new=if bit.is_some(){Some(&self.stage.pages[..self.stage.len].iter().find(|p|p.lba==n).ok_or(BlockError::Io)?.bytes)}else{None};
+            let out=&mut dst[j*512..(j+1)*512];
+            match (bit,new){
+                (Some(k),Some(bytes)) if self.mask&(1u16<<k)!=0=>out.copy_from_slice(bytes),
+                _=>out.copy_from_slice(old),
+            }
+            if self.bad_lba==Some(n) || (self.bad_readback && self.flushes!=0 && n==2047){
+                out[0]=(0..=255u8).find(|&v|v!=old[0] && new.is_none_or(|b|v!=b[0])).ok_or(BlockError::Io)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl crate::block::WriteBackend for LifeRecoveryDisk<'_>{
+    fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),BlockError>{
+        let bit=LIFE_WRITE_ORDER.iter().position(|&n|n==lba).ok_or(BlockError::Range)?;
+        let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let at=lba as usize*512;
+        if count!=1 || src!=&raw[at..at+512] || self.mask&(1u16<<bit)==0{return Err(BlockError::Range);}
+        if self.fail_after==Some(self.writes){return Err(BlockError::Io);}
+        self.mask&=!(1u16<<bit);self.writes+=1;Ok(())
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{
+        self.flushes+=1;if self.fail_flush{Err(BlockError::Io)}else{Ok(())}
+    }
+}
+#[inline(never)]
+fn life_recovery_probe()->Result<(),Error>{
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
+    // Every sequential commit boundary plus two non-prefix persisted sets.
+    for mask in (0..=LIFE_WRITE_ORDER.len()).map(|n|(1u16<<n)-1).chain([0x555u16,0x2aau16]){
+        let mut disk=Device::new(LifeRecoveryDisk::new(&stage,mask)).map_err(|_|Error::Io)?;
+        let endpoint=mask==0 || mask==LIFE_RECOVERY_FULL;
+        let expected=if endpoint{mask}else{0};
+        if life_recover(&mut disk,&stage)?!=expected{return Err(Error::Format);}
+        let d=disk.into_inner();
+        if d.mask!=expected || u32::from(d.writes)!=if endpoint{0}else{mask.count_ones()} || d.flushes!=if endpoint{0}else{1}{return Err(Error::Format);}
+    }
+    // Fail before each of ten rollback writes, then retry from that partially
+    // reverted state. No successful result or flush before the injected error.
+    let partial=LIFE_RECOVERY_FULL-1;
+    for cut in 0..10u16{
+        let mut d=LifeRecoveryDisk::new(&stage,partial);d.fail_after=Some(cut);
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        if life_recover(&mut disk,&stage)!=Err(Error::Io){return Err(Error::Format);}
+        let mut d=disk.into_inner();
+        if d.writes!=cut || d.flushes!=0 || d.mask&!partial!=0 || d.mask.count_ones()!=10-u32::from(cut){return Err(Error::Format);}
+        d.fail_after=None;
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        if life_recover(&mut disk,&stage)?!=0{return Err(Error::Format);}
+        let d=disk.into_inner();if d.mask!=0 || d.writes!=10 || d.flushes!=1{return Err(Error::Format);}
+    }
+    // Unknown bytes inside/outside the allowlist and a late read failure.
+    for case in 0..3{
+        let mut d=LifeRecoveryDisk::new(&stage,partial);
+        if case==0{d.bad_lba=Some(LIFE_WRITE_ORDER[1]);}
+        else if case==1{d.bad_lba=Some(2047);}else{d.fail_read=true;}
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        let expected=if case==2{Error::Io}else{Error::Format};
+        if life_recover(&mut disk,&stage)!=Err(expected){return Err(Error::Format);}
+        let d=disk.into_inner();if d.mask!=partial || d.writes!=0 || d.flushes!=0{return Err(Error::Format);}
+    }
+    // Fail closed on flush error and post-flush readback mismatch. These
+    // simulated failures do not establish physical persistence semantics.
+    for bad_readback in [false,true]{
+        let mut d=LifeRecoveryDisk::new(&stage,partial);d.fail_flush=!bad_readback;d.bad_readback=bad_readback;
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        let expected=if bad_readback{Error::Format}else{Error::Io};
+        if life_recover(&mut disk,&stage)!=Err(expected){return Err(Error::Format);}
+        let d=disk.into_inner();if d.mask!=0 || d.writes!=10 || d.flushes!=1{return Err(Error::Format);}
+    }
+    serial::line("ZEROOS_P3_EXT2_RECOVERY_OK CASES=14 RETRY=10 REJECTS=3 FLUSH_FAIL=1 READBACK_FAIL=1");Ok(())
+}
 fn staged_write_probe()->Result<(),Error>{
     let mut scratch=Scratch::new(STAGE_SECTORS);let mut payload=[0u8;3500];
     for (i,b) in payload.iter_mut().enumerate(){*b=(i*17+3) as u8;}
@@ -935,7 +1069,7 @@ fn double_test()->Result<(),Error>{
     serial::line("ZEROOS_P3_EXT2_METADATA_OK CASES=6");
     allocation_probe(&mut fs)?;
     serial::line("ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
-    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;Ok(())
+    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;Ok(())
 }
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{
