@@ -76,7 +76,7 @@ def source_contract():
     assert 'Invoke-ZeroRecoveryTest' not in clean
     p=assertions+clean
     body=n.split('pub(crate) fn ext2_user_mutation',1)[1].split('pub fn read(',1)[0]
-    assert 'self.with_session(EXT2_LIFE_WRITE_TARGET' in body and 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data,names)' in body
+    assert 'self.with_session(EXT2_LIFE_WRITE_TARGET' in body and 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data,names,initial_len)' in body
     read=body.split('pub(crate) fn ext2_persistence_read',1)[1]
     assert 'EXT2_LIFE_WRITE_TARGET' not in read and 'EXT2_LIFE_REOPEN_TARGET,false,false' in read and 'self.quiesce().is_ok()' in read
     assert 'Command::PersistWrite | Command::PersistRead' in t and 'let write=cmd==Command::PersistWrite' in t

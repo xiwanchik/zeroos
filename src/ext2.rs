@@ -761,7 +761,7 @@ pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<()
 pub(super) const LIFE_USER_STEPS:[u8;10]=[8,9,10,11,9,11,12,8,9,10];
 // Keep the old boot/disk lifecycle regression unchanged. Only the admitted
 // user transaction adds the explicit copy commands, with the same final image.
-pub(super) const LIFE_COPY_STEPS:[u8;16]=[8,9,10,11,9,11,12,9,14,11,11,9,14,11,8,15];
+pub(super) const LIFE_COPY_STEPS:[u8;17]=[8,9,10,11,9,11,12,9,16,14,11,11,9,14,11,8,15];
 // Deliberately isolated temporary root namespace. Never admit an existing
 // production path or a directory separator through this experimental ABI.
 pub(crate) fn fixture_copy_name(name:&str)->bool {
@@ -790,10 +790,10 @@ fn lifecycle_stage(stage:&mut Scratch)->Result<(),Error>{
     lifecycle_stage_payload(stage,b"ZeroOS lifecycle payload")
 }
 fn lifecycle_stage_payload(stage:&mut Scratch,payload:&[u8])->Result<(),Error>{
-    lifecycle_stage_plan(stage,payload,&LIFE_USER_STEPS,&[],("",""))
+    lifecycle_stage_plan(stage,payload,&LIFE_USER_STEPS,&[],("",""),0)
 }
-fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str))->Result<(),Error>{
-    stage.life_transaction_plan(payload,steps,copy_data,names)?;
+fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->Result<(),Error>{
+    stage.life_transaction_plan(payload,steps,copy_data,names,initial_len)?;
     let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
     let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
     if stage.pages[..stage.len].iter().filter(|p|changed(p)).count()!=LIFE_WRITE_ORDER.len()
@@ -807,18 +807,22 @@ pub(crate) fn commit_fixture_lifecycle<Bk:crate::block::WriteBackend>(disk:&mut 
 }
 #[inline(never)]
 pub(crate) fn commit_fixture_lifecycle_payload<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
-    commit_fixture_lifecycle_plan(disk,payload,&LIFE_USER_STEPS,&[],("",""))
+    commit_fixture_lifecycle_plan(disk,payload,&LIFE_USER_STEPS,&[],("",""),0)
 }
 #[inline(never)]
-pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str))->Result<(),Error>{
+pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->Result<(),Error>{
     if payload!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
-    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps,copy_data,names)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps,copy_data,names,initial_len)?;
     if steps==LIFE_COPY_STEPS {
         // life_sequence compared every byte of both files to this retained
         // snapshot, including destination readback after deleting the source.
+        let initial_hash=copy_data[..initial_len].iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
+        serial::write("ZEROOS_P3_EXT2_GROW_OK FROM=");serial::number(initial_len as u64);
+        serial::write(" TO=");serial::number(copy_data.len() as u64);
+        serial::write(" PREFIX_FNV32=");serial::number(u64::from(initial_hash));serial::line(" INODE=14 REJECTS=2");
         let hash=copy_data.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
         serial::write("ZEROOS_P3_EXT2_COPY_OK BYTES=");serial::number(copy_data.len() as u64);
         serial::write(" FNV32=");serial::number(u64::from(hash));serial::line(" REJECTS=7 INDEPENDENT=1");

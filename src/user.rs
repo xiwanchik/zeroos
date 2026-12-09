@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;16],len:usize,data:[u8;24],copy_data:[u8;512],copy_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool}
+struct MutationPlan {steps:[u8;17],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;16],len:0,data:[0;24],copy_data:[0;512],copy_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false}}
+    const fn new()->Self{Self{steps:[0;17],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -800,16 +800,16 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
         if word(8)!=0 || word(16)!=0 || word(24)!=0 || word(32)!=0 {return -22;}
         *plan=MutationPlan::new();return 0;
     }
-    if (8..=12).contains(&op) || op==14 || op==15 {
+    if (8..=12).contains(&op) || (14..=16).contains(&op) {
         // Request paths are relative to the isolated ext2 capability. Rename
         // destination selectors 1/2 mean renamed-long.bin/saved.bin;
         // copy selector 3 means the separate root file copy-target.bin;
         // move selector 4 means work/saved.bin (regular file only).
-        const COMMANDS:[(u64,&[u8],u64);16]=[
+        const COMMANDS:[(u64,&[u8],u64);17]=[
             (8,b"work",0),(9,b"work/draft.bin",0),(10,b"work/draft.bin",1),
             (11,b"work/renamed-long.bin",0),(9,b"work/saved.bin",0),
             (11,b"work/saved.bin",0),(12,b"work",0),
-            (9,b"",0),(14,b"",3),(11,b"",0),(11,b"",0),
+            (9,b"",0),(16,b"",0),(14,b"",3),(11,b"",0),(11,b"",0),
             (9,b"copy-source.bin",0),(14,b"copy-source.bin",3),
             (11,b"copy-source.bin",0),(8,b"work",0),(15,b"copy-target.bin",4)];
         let Some(&(expected,path,arg))=COMMANDS.get(plan.len) else{return -22;};
@@ -819,8 +819,8 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
         let valid_name=|bytes:&[u8]|core::str::from_utf8(bytes).is_ok_and(crate::ext2::fixture_copy_name);
         let matches=match plan.len {
             7=>valid_name(name),
-            8|9=>name==&plan.copy_src[..plan.copy_src_len],
-            10=>name==&plan.copy_dst[..plan.copy_dst_len],
+            8|9|10=>name==&plan.copy_src[..plan.copy_src_len],
+            11=>name==&plan.copy_dst[..plan.copy_dst_len],
             _=>name==path,
         };
         if !matches{return -22;}
@@ -833,9 +833,21 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
             for (i,b) in plan.copy_data[..count as usize].iter_mut().enumerate(){
                 *b=unsafe {read_volatile((source+i as u64) as *const u8)};
             }
-            plan.copy_len=count as usize;
+            plan.copy_len=count as usize;plan.copy_initial_len=plan.copy_len;
             plan.copy_src[..name.len()].copy_from_slice(name);plan.copy_src_len=name.len();
-        }else if op==14 && plan.len==8 {
+        }else if op==16 && plan.len==8 {
+            // Append a separately retained private-stack snapshot. No user
+            // pointer survives queueing and no write occurs until commit.
+            let count=word(24);
+            if !(1..=512).contains(&count) || plan.copy_len!=plan.copy_initial_len{return -22;}
+            let end=plan.copy_len+count as usize;
+            if end>plan.copy_data.len(){return -22;}
+            let Some(source)=file_stack_alias(space,word(16),count) else{return -14;};
+            for (i,b) in plan.copy_data[plan.copy_len..end].iter_mut().enumerate(){
+                *b=unsafe {read_volatile((source+i as u64) as *const u8)};
+            }
+            plan.copy_len=end;
+        }else if op==14 && plan.len==9 {
             // Explicit second name, copied through the same private-stack
             // translation. Reject aliases, invalid UTF-8 and traversal.
             let count=word(24);
@@ -861,13 +873,13 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
     let Some(source)=file_stack_alias(space,word(16),word(24)) else {return -14;};
     let mut payload=[0u8;24];
     for (i,b) in payload.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
-    if payload.as_slice()!=PAYLOAD || plan.len!=plan.steps.len() || plan.data!=payload || !(1..=512).contains(&plan.copy_len) {return -22;}
+    if payload.as_slice()!=PAYLOAD || plan.len!=plan.steps.len() || plan.data!=payload || !(1..=512).contains(&plan.copy_initial_len) || plan.copy_len>1024 || plan.copy_len<=plan.copy_initial_len || plan.copy_len-plan.copy_initial_len>512 {return -22;}
     let Ok(src)=core::str::from_utf8(&plan.copy_src[..plan.copy_src_len]) else{return -22;};
     let Ok(dst)=core::str::from_utf8(&plan.copy_dst[..plan.copy_dst_len]) else{return -22;};
     if !crate::ext2::fixture_copy_name(src) || !crate::ext2::fixture_copy_name(dst) || src==dst{return -22;}
     // Consume before any DMA, even on failure. Mark committed only after readback.
     plan.consumed=true;
-    if !storage.ext2_user_mutation(&plan.data,&plan.steps,&plan.copy_data[..plan.copy_len],(src,dst)) {return -5;}
+    if !storage.ext2_user_mutation(&plan.data,&plan.steps,&plan.copy_data[..plan.copy_len],(src,dst),plan.copy_initial_len) {return -5;}
     plan.committed=true;PAYLOAD.len() as i64
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }

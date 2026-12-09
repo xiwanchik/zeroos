@@ -165,7 +165,7 @@ impl Scratch{
         if self.life_check()?!=plan{return Err(Error::Format);}Ok(())
     }
     fn life_payload(&mut self,path:&str,data:&[u8])->Result<(),Error>{
-        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;let mut out=[0u8;512];
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;let mut out=[0u8;1024];
         if data.len()>out.len() || fs.stat_file(path)!=Ok(data.len() as u64) || fs.read_range(path,0,&mut out)!=Ok(data.len()) || out[..data.len()]!=*data{return Err(Error::Format);}Ok(())
     }
     fn life_missing(&mut self,path:&str)->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
@@ -176,15 +176,15 @@ impl Scratch{
         self.life_transaction_payload(b"ZeroOS lifecycle payload")
     }
     pub(super) fn life_transaction_payload(&mut self,data:&[u8])->Result<(),Error>{
-        self.life_transaction_plan(data,&LIFE_USER_STEPS,&[],("",""))
+        self.life_transaction_plan(data,&LIFE_USER_STEPS,&[],("",""),0)
     }
-    pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str))->Result<(),Error>{
+    pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->Result<(),Error>{
         if self.len!=0 || data!=b"ZeroOS lifecycle payload" || (steps!=LIFE_USER_STEPS && steps!=LIFE_COPY_STEPS) {return Err(Error::Unsupported);}
-        if (steps==LIFE_USER_STEPS && !copy_data.is_empty()) || (steps==LIFE_COPY_STEPS && !(1..=512).contains(&copy_data.len())) {return Err(Error::Unsupported);}
+        if (steps==LIFE_USER_STEPS && (!copy_data.is_empty() || initial_len!=0)) || (steps==LIFE_COPY_STEPS && (!(1..=512).contains(&initial_len) || copy_data.len()>1024 || copy_data.len()<=initial_len || copy_data.len()-initial_len>512)) {return Err(Error::Unsupported);}
         if (steps==LIFE_USER_STEPS && names!=("","")) || (steps==LIFE_COPY_STEPS && (!fixture_copy_name(names.0) || !fixture_copy_name(names.1) || names.0==names.1)){return Err(Error::Unsupported);}
-        let r=self.life_sequence(data,steps,copy_data,names);if r.is_err(){self.len=0;}r
+        let r=self.life_sequence(data,steps,copy_data,names,initial_len);if r.is_err(){self.len=0;}r
     }
-    fn life_sequence(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str))->Result<(),Error>{
+    fn life_sequence(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->Result<(),Error>{
         let mut commands=steps.iter().copied();
         let mut take=|op|if commands.next()==Some(op){Ok(())}else{Err(Error::Format)};
         let original=self.life_check()?;take(8)?;let dir=self.life_create(2,"work",true,&[])?;if dir!=14{return Err(Error::Format);}
@@ -205,7 +205,19 @@ impl Scratch{
         // available here; the old namespace sequence and final image stay intact.
         if steps==LIFE_COPY_STEPS {
             let (src,dst)=names;
-            take(9)?;let source=self.life_create(2,src,false,copy_data)?;
+            take(9)?;let source=self.life_create(2,src,false,&copy_data[..initial_len])?;
+            if source!=14{return Err(Error::Format);}
+            self.life_payload(src,&copy_data[..initial_len])?;
+            let before=self.life_check()?;let len=self.len;
+            // Direct writer permits no holes or empty writes. These errors
+            // precede modification; the whole outer transaction is discarded
+            // if any later staged operation fails.
+            if self.stage_direct_inner(source,initial_len as u64+1,b"x")!=Err(Error::Unsupported)
+                || self.stage_direct_inner(source,initial_len as u64,&[])!=Err(Error::Unsupported)
+                || self.len!=len || self.life_check()?!=before{return Err(Error::Format);}
+            self.life_payload(src,&copy_data[..initial_len])?;
+            take(16)?;self.stage_direct_inner(source,initial_len as u64,&copy_data[initial_len..])?;
+            if self.life_check()?!=before{return Err(Error::Format);}
             self.life_payload(src,copy_data)?;
             let before=self.life_check()?;let len=self.len;
             if self.life_copy("copy-missing.bin",2,dst)!=Err(Error::Missing)
