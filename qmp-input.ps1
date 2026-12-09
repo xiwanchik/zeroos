@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read")][string]$PersistencePhase) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover")][string]$PersistencePhase) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -608,9 +608,17 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             if ($PersistencePhase -eq 'write') {
                 Send-Keys @('p','e','r','s','i','s','t','w','r','i','t','e','ret')
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
-            } else {
+            } elseif ($PersistencePhase -eq 'read') {
                 Send-Keys @('p','e','r','s','i','s','t','r','e','a','d','ret')
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_READ_OK'
+            } elseif ($PersistencePhase -eq 'cut') {
+                Send-Keys @('p','e','r','s','i','s','t','c','u','t','ret')
+                Wait-Guest 'ZEROOS_P3_EXT2_CUT_READY'
+                End-Stage 'recovery_cut'
+                return # NO QMP quit. The retained host Process is killed.
+            } else {
+                Send-Keys @('p','e','r','s','i','s','t','r','e','c','o','v','e','r','ret')
+                Wait-Guest 'ZEROOS_P3_EXT2_ROLLBACK_READY'
             }
             Send-Qmp @{execute='quit'}
             End-Stage ('persistence_' + $PersistencePhase)

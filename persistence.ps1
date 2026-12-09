@@ -141,3 +141,115 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
         }
     }
 }
+
+# Independent crash-cut gate on a SECOND private raw disk. No change to
+# the original two clean persistence boots or their report.
+function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase) {
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)|ZEROOS_P3_EXT2_PERSIST_') {throw "Recovery $Phase guest failure or wrong path"}
+    $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
+    if ($Phase -eq 'cut') {
+        $patterns+=@('ZEROOS_P3_EXT2_CUT_FUA WRITES=5 MASK=31','ZEROOS_P3_EXT2_CUT_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_CUT_STOP_OK','ZEROOS_P3_EXT2_CUT_READY')
+        if ($Data -match '(?m)^ZEROOS_P3_EXT2_ROLLBACK_') {throw 'Cut ran rollback'}
+        $prefix='CUT'
+    } else {
+        $patterns+=@('ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=31 AFTER=0','ZEROOS_P3_EXT2_ROLLBACK_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_ROLLBACK_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_EXT2_ROLLBACK_READY')
+        if ($Data -match '(?m)^ZEROOS_P3_EXT2_CUT_') {throw 'Rollback ran cut'}
+        $prefix='ROLLBACK'
+    }
+    $last=-1
+    foreach ($pattern in $patterns) {
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+        if ($hits.Count -ne 1 -or $hits[0].Index -le $last){throw "Recovery $Phase invalid marker: $pattern"}
+        $last=$hits[0].Index
+    }
+    if ([regex]::Matches($Data,('(?m)^ZEROOS_P3_EXT2_'+$prefix+'_')).Count -ne 4){throw "Recovery $Phase unexpected extra evidence"}
+}
+function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
+    $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
+    $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    $report='logs/recovery-result.txt';$flash=$null;$proc=$null;$ok=$false
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    @('status=RUNNING','scope=second_private_raw_nvme_copy','cut=5_fua_before_transaction_flush','termination=host_process_kill', "base_sha256=$($expected.base_disk_sha256)") | Set-Content -LiteralPath $report
+    try {
+        if ($expected.base_disk_sha256 -ne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.partition_start_lba -ne 143872 -or $expected.disk_size -ne 74727936 -or @($spec.sectors).Count -ne 11 -or $spec.result_sha256 -cne $expected.partition_sha256){throw 'Recovery pin mismatch'}
+        $flash=New-ZeroFlash -Pair $Pair
+        $private="$($flash.Folder)/nvme-ext2-test.img"
+        if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -ne $expected.base_disk_sha256){throw 'Recovery private base mismatch'}
+        if ($flash.Nvme -cne "if=none,id=zero_nvme,format=raw,snapshot=on,file=$private"){throw 'Recovery drive configuration mismatch'}
+        $drive=$flash.Nvme.Replace('snapshot=on','snapshot=off')
+        # Construct independent expected partial image from the existing
+        # exact sector oracle, not the guest log or actual modified disk.
+        $bytes=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $private).Path)
+        foreach ($lba in @(2032,2040,24,32,35)) {
+            $row=@($spec.sectors | Where-Object {$_.lba -eq $lba})
+            if ($row.Count -ne 1 -or $row[0].hex -cnotmatch '^[0-9a-f]{1024}$'){throw 'Invalid cut sector oracle'}
+            $offset=([int]$expected.partition_start_lba+$lba)*512
+            for($i=0;$i -lt 512;$i++){$bytes[$offset+$i]=[Convert]::ToByte($row[0].hex.Substring($i*2,2),16)}
+        }
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {$partialHash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')} finally {$sha.Dispose()}
+        $bytes=$null
+        if ($partialHash -eq $expected.base_disk_sha256 -or $partialHash -eq $expected.result_disk_sha256){throw 'Partial oracle equals endpoint'}
+        "expected_partial_sha256=$partialHash" | Add-Content -LiteralPath $report
+        foreach ($phase in @('cut','recover')) {
+            if ($phase -eq 'recover') {
+                Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force
+                (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false
+            }
+            $name="recovery-$phase";$log="logs/$name.serial.log";$err="logs/$name.stderr.log";$out="logs/$name.stdout.log"
+            $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+            $listener.Start()
+            try {$port=([Net.IPEndPoint]$listener.LocalEndpoint).Port} finally {$listener.Stop()}
+            $argsLine="-machine q35 -accel tcg -m 256M -smp 1 -drive $($flash.Code) -drive $($flash.Vars) -drive $($flash.Esp) -drive $($flash.Fixture) -device ide-hd,drive=zero_fixture,bus=ide.1 -drive $drive -device nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0 -vga std -device virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu -net none -serial file:$log -monitor none -qmp tcp:127.0.0.1:$($port),server=on,wait=off -display none -no-reboot -no-shutdown -cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9"
+            $proc=Start-Process -FilePath $Pair.Qemu -ArgumentList $argsLine -WorkingDirectory (Get-Location).Path -RedirectStandardError $err -RedirectStandardOutput $out -PassThru
+            "$($phase)_pid=$($proc.Id)" | Add-Content -LiteralPath $report
+            $processHandle=$proc.Handle
+            if ($null -eq $processHandle -or $processHandle -eq [IntPtr]::Zero -or $processHandle -eq [IntPtr](-1)){throw "Recovery $phase process handle unavailable"}
+            "$($phase)_process_handle=retained" | Add-Content -LiteralPath $report
+            $timer=[Diagnostics.Stopwatch]::StartNew();$ready=$false
+            while ($timer.Elapsed.TotalSeconds -lt $Timeout) {
+                if ($proc.HasExited){throw "Recovery $phase QEMU exited before boot"}
+                $data='';if (Test-Path -LiteralPath $log){try {$data=[string](Get-Content -LiteralPath $log -Raw -ErrorAction Stop)} catch {}}
+                if ($data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED'){throw "Recovery $phase boot failed"}
+                if ($data -match '(?m)^ZEROOS_KERNEL_READY\r?$'){$ready=$true;break}
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not $ready){throw "Recovery $phase boot timeout"}
+            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase
+            if ($phase -eq 'cut') {
+                if ($proc.HasExited){throw 'Cut QEMU exited before forced kill'}
+                $proc.Kill()
+                'cut_host_kill=1' | Add-Content -LiteralPath $report
+            } else {'recover_qmp_quit_ack=1' | Add-Content -LiteralPath $report}
+            $exited=$proc.WaitForExit(15000)
+            "$($phase)_wait_for_exit=$exited" | Add-Content -LiteralPath $report
+            if (-not $exited){throw "Recovery $phase exit timeout"}
+            $exitCode=$proc.ExitCode
+            if ($null -eq $exitCode){throw "Recovery $phase exit code unavailable"}
+            "$($phase)_exit_code=$exitCode" | Add-Content -LiteralPath $report
+            if (($phase -eq 'cut' -and $exitCode -eq 0) -or ($phase -eq 'recover' -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
+            $proc.Dispose();$proc=$null
+            if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
+            Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase
+            $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
+            $want=if ($phase -eq 'cut') {$partialHash} else {$expected.base_disk_sha256}
+            if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $want){throw "Recovery $phase full disk hash mismatch: $hash"}
+            @("$($phase)_disk_sha256=$hash","$($phase)_status=PASS") | Add-Content -LiteralPath $report
+            Write-Host "RECOVERY $phase PASS disk SHA256 $hash"
+        }
+        $ok=$true
+    } catch {('reason='+$_.Exception.Message) | Add-Content -LiteralPath $report;throw}
+    finally {
+        if ($null -ne $proc){if (-not $proc.HasExited){$proc.Kill();$proc.WaitForExit()};$proc.Dispose()}
+        try {
+            foreach ($fixture in @('read-test.img','nvme-test.img','nvme-ext2-test.img')) {
+                if ((Get-FileHash -LiteralPath "fixtures/$fixture" -Algorithm SHA256).Hash -ne $Pin.fixtures.$fixture){$ok=$false;throw "Recovery protected fixture changed: $fixture"}
+            }
+            if ((Get-FileHash -LiteralPath 'esp/EFI/BOOT/BOOTX64.EFI' -Algorithm SHA256).Hash -ne $EfiHash -or ($null -ne $flash -and (Get-FileHash -LiteralPath "$($flash.Folder)/esp/EFI/BOOT/BOOTX64.EFI" -Algorithm SHA256).Hash -ne $EfiHash)){$ok=$false;throw 'Recovery EFI changed'}
+        } catch {$ok=$false;('integrity_error='+$_.Exception.Message) | Add-Content -LiteralPath $report;throw}
+        finally {
+            if ($null -ne $flash){Remove-Item -LiteralPath $flash.Folder -Recurse -Force -ErrorAction SilentlyContinue}
+            @(('final_status='+$(if ($ok){'PASS'}else{'FAIL'})),('elapsed_seconds={0:F2}' -f $watch.Elapsed.TotalSeconds)) | Add-Content -LiteralPath $report
+        }
+    }
+}

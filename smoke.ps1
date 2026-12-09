@@ -50,6 +50,7 @@ $displayHelp = & $pair.Qemu -display help
 if ($LASTEXITCODE -ne 0 -or ($displayHelp -join "`n") -notmatch '(?m)^\s*sdl\s*$') { throw 'QEMU SDL backend unavailable; no fallback.' }
 # Remove only the new gate's prior evidence, including when FAST skips it.
 Remove-Item -LiteralPath 'logs/persistence-result.txt','logs/persistence-write.serial.log','logs/persistence-write.stderr.log','logs/persistence-write.stdout.log','logs/persistence-write.xstate.log','logs/persistence-read.serial.log','logs/persistence-read.stderr.log','logs/persistence-read.stdout.log','logs/persistence-read.xstate.log' -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath 'logs/recovery-result.txt','logs/recovery-cut.serial.log','logs/recovery-cut.stderr.log','logs/recovery-cut.stdout.log','logs/recovery-cut.xstate.log','logs/recovery-recover.serial.log','logs/recovery-recover.stderr.log','logs/recovery-recover.stdout.log','logs/recovery-recover.xstate.log' -ErrorAction SilentlyContinue
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
 function Test-PersistentNvme([string]$Data,[bool]$Normal) {
     $expected=if ($Normal) {@(0,1,1,1,1)} else {@(0,1,1,1,1,0,1,0)}
@@ -1056,6 +1057,13 @@ if ($effectiveMode -eq 'FULL' -and @($results | Where-Object { $_ -match ' FAIL 
 }
 "persistence=$persistenceStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "PERSISTENCE $persistenceStatus"
+$recoveryStatus='SKIPPED'
+if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
+    try { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout; $recoveryStatus='PASS' }
+    catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }
+}
+"recovery=$recoveryStatus" | Add-Content 'logs/test-mode.txt'
+Write-Host "RECOVERY $recoveryStatus"
 ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
 Write-Host ("SMOKE TOTAL: {0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds)
-if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }
+if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }

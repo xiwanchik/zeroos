@@ -904,6 +904,55 @@ fn life_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scrat
     Ok(0)
 }
 
+// Explicit, private adapter for the already validated disposable ext2 slot.
+// Do not turn the generic GPT Volume into a writable device.
+struct LifeRecoveryVolume<'a,Bk>{disk:&'a mut Device<Bk>}
+impl<Bk:Backend> Backend for LifeRecoveryVolume<'_,Bk>{
+    fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=2048;g}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        if count==0 || lba>=2048 || u64::from(count)>2048-lba{return Err(BlockError::Range);}
+        self.disk.read_blocks(NVME_EXT2_FIRST+lba,count,dst)
+    }
+}
+impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for LifeRecoveryVolume<'_,Bk>{
+    fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),BlockError>{
+        if count!=1 || !LIFE_WRITE_ORDER.contains(&lba){return Err(BlockError::Range);}
+        let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let at=lba as usize*512;
+        if src!=&raw[at..at+512]{return Err(BlockError::Range);}
+        self.disk.write_blocks(NVME_EXT2_FIRST+lba,1,src)
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{self.disk.flush()}
+}
+// A separate diagnostic cut-point, not an ordinary successful transaction.
+// The actual NVMe backend issues FUA for every one-sector write. Do not
+// issue the transaction Flush here; the host terminates the guest process
+// after the controller has stopped and DMA is disabled.
+#[inline(never)]
+pub(crate) fn fixture_recovery_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    compare_disk(disk,None)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
+    for &lba in &LIFE_WRITE_ORDER[..5]{
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==lba).ok_or(Error::Format)?;
+        disk.write_blocks(NVME_EXT2_FIRST+lba,1,&p.bytes).map_err(|_|Error::Io)?;
+    }
+    serial::line("ZEROOS_P3_EXT2_CUT_FUA WRITES=5 MASK=31");Ok(())
+}
+#[inline(never)]
+pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
+    let mut volume=Device::new(LifeRecoveryVolume{disk}).map_err(|_|Error::Io)?;
+    let before=life_recovery_mask(&mut volume,&stage)?;
+    // The external crash test must actually have interrupted this exact
+    // transaction. Never report recovery success for an unmodified disk.
+    if before!=31{return Err(Error::Format);}
+    if life_recover(&mut volume,&stage)?!=0{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=31 AFTER=0");Ok(())
+}
+
 // In-guest fault-injecting block backend: represents ONLY whole old/new
 // sectors of the exact fixture. No implementation on a hardware backend.
 struct LifeRecoveryDisk<'a>{

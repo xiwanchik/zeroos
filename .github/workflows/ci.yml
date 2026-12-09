@@ -123,6 +123,7 @@ jobs:
           if (Test-Path persistence.ps1) {
             if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Persistence not PASS' }
           }
+          if ((Get-Content logs/recovery-result.txt) -notcontains 'final_status=PASS') { throw 'Recovery not PASS' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

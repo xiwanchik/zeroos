@@ -1,6 +1,6 @@
 """Independent old/new sector recovery model. No real I/O or VM execution."""
 from pathlib import Path
-import hashlib,json,re
+import hashlib,json,re,gzip
 ROOT=Path(__file__).resolve().parents[1]
 SECTOR=512
 LBAS=(2,8,24,32,35,40,1024,1032,1040,2032,2040)
@@ -84,5 +84,35 @@ def main():
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(MARK)==1,path
     assert 'python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt' in (ROOT/'.github/workflows/ci.yml').read_text()
-    print('MODEL/STATIC ONLY: no torn-sector repair, real device fault injection or VM power cut')
+    # Independent host cut oracle and recovery harness source contracts.
+    raw=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
+    spec=json.loads((ROOT/'tests/ext2-persistence-expected.json').read_text())
+    assert len(raw)==spec['disk_size']==74727936 and sha(raw)==spec['base_disk_sha256']
+    start=spec['partition_start_lba']*512
+    assert raw[start:start+len(base)]==base
+    partial=bytearray(raw)
+    for lba in (2032,2040,24,32,35):
+        offset=lba*SECTOR;at=start+offset
+        partial[at:at+SECTOR]=final[offset:offset+SECTOR]
+    assert sha(partial) not in (sha(raw),spec['result_disk_sha256'])
+    assert classify(partial[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in (2032,2040,24,32,35))
+    assert partial[:start]==raw[:start] and partial[start+len(base):]==raw[start+len(base):]
+    print('PASS: independent full disk partial SHA256='+sha(partial))
+    cut=source.split('fn fixture_recovery_cut<',1)[1].split('fn fixture_recovery_rollback<',1)[0]
+    assert 'runtime_partition(disk,4)' in cut and 'compare_disk(disk,None)?' in cut and 'LIFE_WRITE_ORDER[..5]' in cut
+    assert 'disk.flush()' not in cut
+    roll=source.split('fn fixture_recovery_rollback<',1)[1].split('struct LifeRecoveryDisk',1)[0]
+    assert 'runtime_partition(disk,4)' in roll and 'before!=31' in roll and 'life_recover(&mut volume,&stage)?!=0' in roll
+    n=(ROOT/'src/nvme.rs').read_text();p=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text()
+    assert 'EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET' in n
+    assert 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in n
+    host=p.split('function Invoke-ZeroRecoveryTest',1)[1]
+    assert host.count('New-ZeroFlash -Pair $Pair')==1 and "foreach ($phase in @('cut','recover'))" in host
+    at=0
+    for token in ('Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase','$proc.Kill()','cut_host_kill=1','$proc.WaitForExit(15000)','$exitCode=$proc.ExitCode','Assert-ZeroRecoveryLog','Get-FileHash -LiteralPath $private'):
+        at=host.index(token,at)+len(token)
+    cut=q.split("elseif ($PersistencePhase -eq 'cut')",1)[1].split('} else {',1)[0]
+    assert 'CUT_READY' in cut and 'return # NO QMP quit.' in cut and "execute='quit'" not in cut
+    assert "($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS')" in smoke
+    print('MODEL/STATIC ONLY: actual forced VM termination and recovery require the Windows FULL run; no torn-sector repair')
 if __name__=='__main__':main()

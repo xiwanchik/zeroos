@@ -14,6 +14,8 @@ const EXT2_REOPEN_TARGET:u64=u64::MAX-2;
 const EXT2_LIFE_RESET_TARGET:u64=u64::MAX-3;
 const EXT2_LIFE_WRITE_TARGET:u64=u64::MAX-4;
 const EXT2_LIFE_REOPEN_TARGET:u64=u64::MAX-5;
+const EXT2_LIFE_CUT_TARGET:u64=u64::MAX-6;
+const EXT2_LIFE_ROLLBACK_TARGET:u64=u64::MAX-7;
 fn log(label: &str, value: u64) { serial::write(label); serial::number(value); serial::line(""); }
 unsafe fn load(base: u64, offset: u64) -> u32 { read_volatile((base + offset) as *const u32) }
 unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset) as *mut u32, v); }
@@ -153,7 +155,7 @@ impl WriteBackend for Nvme<'_> {
         if self.failed {return Err(Error::Io);}
         // Only the explicitly selected fixture sector is writable.
         let permitted=if self.write_target==EXT2_WRITE_TARGET || self.write_target==EXT2_LIFE_RESET_TARGET{crate::ext2::fixture_write_allowed(lba)}
-            else if self.write_target==EXT2_LIFE_WRITE_TARGET{crate::ext2::fixture_life_write_allowed(lba)}
+            else if matches!(self.write_target,EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET){crate::ext2::fixture_life_write_allowed(lba)}
             else {lba==self.write_target};
         if self.cache.is_some() || !permitted || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}
@@ -581,6 +583,8 @@ impl Runtime {
                         else if target==EXT2_LIFE_RESET_TARGET {log("ZEROOS_P3_EXT2_LIFE_RESET_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_WRITE_TARGET {log("ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_REOPEN_TARGET {log("ZEROOS_P3_EXT2_LIFE_REOPEN_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_LIFE_CUT_TARGET {log("ZEROOS_P3_EXT2_CUT_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_LIFE_ROLLBACK_TARGET {log("ZEROOS_P3_EXT2_ROLLBACK_DMA: ",backend.commands as u64);}
                         else {log("ZEROOS_P3_COHERENCE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
                             evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
@@ -618,6 +622,10 @@ impl Runtime {
             serial::line("ZEROOS_P3_EXT2_LIFE_RESET_STOP_OK");
         } else if target==EXT2_LIFE_WRITE_TARGET {
             serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK");
+        } else if target==EXT2_LIFE_CUT_TARGET {
+            serial::line("ZEROOS_P3_EXT2_CUT_STOP_OK");
+        } else if target==EXT2_LIFE_ROLLBACK_TARGET {
+            serial::line("ZEROOS_P3_EXT2_ROLLBACK_STOP_OK");
         } else if target==EXT2_LIFE_REOPEN_TARGET {
             serial::line("ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK");
         } else {
@@ -1064,6 +1072,18 @@ impl Runtime {
             .and_then(|_|self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_lifecycle(disk)));
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         serial::line("ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11");true
+    }
+    // Diagnostic-only cut and recovery sessions. Same sector allowlist as
+    // lifecycle commit, independent controller stop and DMA disable.
+    pub(crate) fn ext2_recovery_cut(&mut self)->bool {
+        let result=self.with_session(EXT2_LIFE_CUT_TARGET,false,false,|disk|crate::ext2::fixture_recovery_cut(disk));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        true
+    }
+    pub(crate) fn ext2_recovery_rollback(&mut self)->bool {
+        let result=self.with_session(EXT2_LIFE_ROLLBACK_TARGET,false,false,|disk|crate::ext2::fixture_recovery_rollback(disk));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        self.quiesce().is_ok()
     }
     // Explicit single-use CPL3 fixture transaction, not a generic write ABI.
     pub(crate) fn ext2_user_mutation(&mut self,payload:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str))->bool {
