@@ -349,6 +349,101 @@ pub(super) fn workspace_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<
     serial::write(" AFTER=");serial::number(after as u64);serial::write(" WRITES=");serial::number(writes as u64);
     serial::line(" FLUSHES=3");Ok(())
 }
+// Attach is restricted to the explicitly selected disposable namespace.
+// Recover an active record before admitting a user capability. A zero
+// header with nonzero body is ambiguous; reject rather than erase it.
+#[inline(never)]
+pub(super) fn workspace_attach<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut legacy=[0;1024];
+    disk.read_blocks(8128,2,&mut legacy).map_err(|_|Error::Io)?;
+    if legacy!=[0;1024]{return Err(Error::Format);}
+    let active={
+        let mut volume=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        let mut header=[0;512];get(&mut volume,PART,&mut header)?;
+        let active=if header==[0;512]{virgin(&mut volume)?;false}else{true};
+        let adapter=volume.into_inner();
+        if adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
+        active
+    };
+    if active{workspace_recover(disk,false)?;}
+    workspace_audit_clean(disk)?;
+    serial::write("ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=");serial::number(active as u64);serial::line("");
+    Ok(())
+}
+#[inline(never)]
+fn workspace_audit_clean<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut d)?;
+    fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
+    Ok(())
+}
+// Generic user-supplied operations, one exclusive bounded transaction.
+// The full overlay is audited before publishing the durable journal.
+#[inline(never)]
+pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,Error>{
+    intent_nvme_admit(disk)?;
+    let mut legacy=[0;1024];disk.read_blocks(8128,2,&mut legacy).map_err(|_|Error::Io)?;
+    if legacy!=[0;1024]{return Err(Error::Format);}
+    {
+        let mut volume=Device::new(Volume{disk,workspace:true,reject_only:true,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        virgin(&mut volume)?;
+    }
+    workspace_audit_clean(disk)?;
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let (stage,op_count)={
+        let mut stage=Scratch::with_source(crate::gpt::volume(disk,part).map_err(|_|Error::Io)?.into_inner(),STAGE_SECTORS)?;
+        let mut count=0usize;
+        for op in ops{
+            if count==crate::vfs::BATCH_OPS{return Err(Error::Unsupported);}
+            stage.apply_mutation(op)?;count+=1;
+        }
+        if count==0 || stage.aborted{return Err(Error::Unsupported);}
+        {
+            let mut view=Device::new(&mut stage).map_err(|_|Error::Io)?;
+            let mut fs=Ext2::mount(&mut view)?;
+            fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
+        }
+        let mut n=0;let mut old=[0;512];
+        for i in 0..stage.len{
+            let page=stage.pages[i];stage.source.read_raw(page.lba,1,&mut old).map_err(|_|Error::Io)?;
+            if page.bytes==old{continue;}
+            if page.lba>=PART{return Err(Error::Format);}
+            stage.pages[n]=page;n+=1;
+        }
+        if n==0{return Err(Error::Unsupported);}
+        (Scratch{source:DoubleFixture{fault:0},pages:stage.pages,len:n,limit:STAGE_SECTORS,aborted:false},count)
+    };
+    let mut volume=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    virgin(&mut volume)?;
+    serial::write("ZEROOS_P3_WORKSPACE_USER_STAGED OPS=");serial::number(op_count as u64);
+    serial::write(" RECORDS=");serial::number(stage.len as u64);serial::line("");
+    let h=prepare(&mut volume,&stage.pages[..stage.len])?;
+    if count(&h)!=stage.len || workspace_inspect(&mut volume)?!=(h,0){return Err(Error::Format);}
+    apply_prefix(&mut volume,&h,count(&h))?;flush(&mut volume)?;
+    let mask=full(count(&h));
+    if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
+    let v=volume.into_inner();
+    if v.writes!=2+5*count(&h) as u32 || v.flushes!=6{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=");serial::number(count(&h) as u64);serial::line("");
+    Ok(op_count)
+}
+#[inline(never)]
+pub(super) fn workspace_readback<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    // Read-only diagnostic oracle, not the general attach implementation.
+    workspace_audit_clean(disk)?;
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut d)?;let mut bytes=[0;404];
+    if fs.stat_file("work/saved.bin")!=Err(Error::Missing)
+        || fs.stat_file("work/other.bin")!=Ok(404)
+        || fs.read_range("work/other.bin",0,&mut bytes)!=Ok(404)
+        || bytes.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619))!=4046591636
+        || fs.read_range("hello.bin",4090,&mut bytes[..12])!=Ok(12) || bytes[..12]!=[0x5a;12]{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_WORKSPACE_USER_READBACK_OK");Ok(())
+}
 // Sector-accurate fault model: two actual changed sectors from the ext2
 // overwrite path, outside the old lifecycle allowlist. No physical writes.
 struct Ram<'a>{stage:&'a Scratch,mask:u32,journal:[[u8;512];5],bad:bool,writes:u32,flushes:u32}

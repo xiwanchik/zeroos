@@ -73,7 +73,7 @@ foreach ($phase in @('cut','recut','recover')) {
     }
 }
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
-# Independent private disks, balanced lanes of 8 cases each.
+# Independent private disks, recovery lanes of 10 and 11 cases.
 # Keep the original serial execution available for diagnosis.
 $lane1={
     param($pair,$pin,$efiHash,$Timeout)
@@ -97,17 +97,18 @@ $lane2={
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 3 -WorkspaceJournal
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal -RejectCorruption
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal -WorkspaceUser
 }
 
 $recoveryCases1=@('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-workspace-old','recovery-workspace')
-$recoveryCases2=@('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject','recovery-workspace-new','recovery-workspace-reject')
+$recoveryCases2=@('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject','recovery-workspace-new','recovery-workspace-reject','recovery-workspace-user')
 if ($QualificationShard -in @('Recovery1','Recovery2')){
     # One VM at a time on an isolated runner. Never count this as a full matrix.
     $lane=if ($QualificationShard -eq 'Recovery1'){$lane1}else{$lane2}
     $names=if ($QualificationShard -eq 'Recovery1'){$recoveryCases1}else{$recoveryCases2}
     foreach($case in $names){
         Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
-        foreach($phase in @('cut','recover','recut','reject')){foreach($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
+        foreach($phase in @('cut','recover','recut','reject','read')){foreach($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
     }
     'recovery_lanes=1' | Add-Content 'logs/test-mode.txt'
     & $lane $pair $pin $efiHash $Timeout
@@ -1159,7 +1160,7 @@ if ($QualificationShard -eq 'Matrix'){
     return
 }
 $recoveryStatus='SKIPPED'
-foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject')){
+foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject','recovery-workspace-user')){
     Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
     foreach ($phase in @('cut','recover','reject')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
 }
@@ -1200,7 +1201,7 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
             & $lane1 $pair $pin $efiHash $Timeout
             & $lane2 $pair $pin $efiHash $Timeout
         }
-        foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject')){
+        foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject','recovery-workspace-user')){
             if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery $case not PASS"}
         }
         ("recovery_wall={0:F2}s" -f $recoveryClock.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'

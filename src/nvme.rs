@@ -1121,6 +1121,22 @@ impl Runtime {
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         self.quiesce().is_ok()
     }
+    pub(crate) fn ext2_workspace_attach(&mut self)->bool{
+        if self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::fixture_workspace_attach(disk)).is_err(){
+            self.invalidate_cache();self.failed=true;return false;
+        }true
+    }
+    pub(crate) fn ext2_workspace_mutation<'a>(&mut self,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,crate::vfs::Error>{
+        let result=self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::fixture_workspace_commit(disk,ops));
+        if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){
+            self.invalidate_cache();self.failed=true;
+        }result
+    }
+    pub(crate) fn ext2_workspace_readback(&mut self)->bool{
+        if self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::fixture_workspace_readback(disk)).is_err(){
+            self.invalidate_cache();self.failed=true;return false;
+        }self.quiesce().is_ok()
+    }
     pub(crate) fn ext2_workspace_cut(&mut self,count:usize)->bool{
         if self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::fixture_workspace_cut(disk,count)).is_err(){
             self.invalidate_cache();self.failed=true;return false;

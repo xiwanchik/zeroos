@@ -7,6 +7,9 @@ mod lifecycle;
 mod sector_journal;
 pub(crate) fn fixture_sector_journal_write_allowed(lba:u64)->bool{sector_journal::allowed(lba)}
 pub(crate) fn fixture_workspace_write_allowed(lba:u64)->bool{sector_journal::workspace_allowed(lba)}
+pub(crate) fn fixture_workspace_attach<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{sector_journal::workspace_attach(disk)}
+pub(crate) fn fixture_workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,Error>{sector_journal::workspace_commit(disk,ops)}
+pub(crate) fn fixture_workspace_readback<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{sector_journal::workspace_readback(disk)}
 pub(crate) fn fixture_workspace_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{sector_journal::workspace_cut(disk,count)}
 pub(crate) fn fixture_workspace_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject:bool)->Result<(),Error>{sector_journal::workspace_recover(disk,reject)}
 pub(crate) fn fixture_sector_cold_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{sector_journal::cold_cut(disk,count)}

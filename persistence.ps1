@@ -521,7 +521,57 @@ function Assert-ZeroWorkspaceLog([string]$Data,[string]$Phase,[int]$CutWrites){
     }
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_').Count -ne $count){throw 'Extra workspace evidence'}
 }
-function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption,[switch]$SectorJournal,[switch]$WorkspaceJournal) {
+function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED'){throw 'Workspace user guest failure'}
+    $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
+    if ($Phase -eq 'read'){
+        $patterns+=@('ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=0','ZEROOS_P3_WORKSPACE_STOP_OK','ZEROOS_P3_WORKSPACE_USER_READBACK_OK','ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_EXT2_PERSIST_READ_OK')
+        if ($Data -match '(?m)^ZEROOS_P3_WORKSPACE_(CLASSIFIED|RECOVER |USER_STAGED|USER_COMMITTED)'){throw 'Clean reopen unexpectedly mutated disk'}
+    }else{
+        $patterns+=@('ZEROOS_P3_WORKSPACE_RECOVER BEFORE=1 AFTER=0 WRITES=8 FLUSHES=3','ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=1','ZEROOS_P3_WORKSPACE_STOP_OK','ZEROOS_P3_USER_MUTATION_BEGIN PID=[1-9][0-9]* FREE=[1-9][0-9]*','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=1','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=1','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=2','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=2','ZEROOS_P3_WORKSPACE_USER_READBACK_OK','ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
+        # Multiple STOP markers are expected after separate write sessions.
+        $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+        if ($rows.Count -ne 19){throw 'Workspace user request count'}
+        $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
+        if (-not $begin.Success){throw 'Workspace user admission'}
+        $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value
+        $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$'))|Where-Object {$_.Index -gt $rows[0].Index})
+        $exit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: 77\r?$'))|Where-Object {$_.Index -gt $rows[0].Index})
+        if ($blocks.Count -ne 16 -or $exit.Count -ne 1){throw 'Workspace user task evidence'}
+        $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0')
+        [UInt64]$last=0
+        for($i=0;$i -lt 16;$i++){
+            $value=if ([long]$want[$i] -lt 0){[string]([decimal][UInt64]::MaxValue+[decimal]1+[decimal]$want[$i])}else{$want[$i]}
+            $m=[regex]::Match($rows[$i+1].Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$value+'$'))
+            [UInt64]$token=0
+            if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $last -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw "Workspace user request $i"}
+            $last=$token
+        }
+        foreach($i in @(2,9)){
+            $count=if($i -eq 2){1}else{2}
+            $stage=[regex]::Match($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=$count\r?$"))
+            $commit=[regex]::Match($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=$count\r?$"))
+            if (-not $stage.Success -or -not $commit.Success -or $stage.Index -le $blocks[$i].Index -or $commit.Index -le $stage.Index -or $commit.Index -ge $rows[$i+1].Index){throw 'Workspace user durable ordering'}
+        }
+        $readback=[regex]::Match($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_READBACK_OK\r?$')
+        $finished=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
+        if ($rows[17].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[18].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[16].Index -or -not $readback.Success -or $readback.Index -le $exit[0].Index -or $readback.Index -ge $rows[17].Index -or -not $finished.Success -or $finished.Index -le $rows[18].Index){throw 'Workspace user cleanup/readback ordering'}
+        if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED ').Count -ne 2 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED ').Count -ne 2){throw 'Unexpected workspace commits'}
+        foreach($marker in @('CLASSIFIED','OLD_AUDIT_OK','NEW_AUDIT_OK','STOP_OK')){
+            if ([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_$marker\r?$")).Count -ne 3){throw "Workspace missing audit/stop $marker"}
+        }
+    }
+    $last=-1
+    foreach($pattern in $patterns){
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$'))|Where-Object {$_.Index -gt $last})
+        if ($pattern -eq 'ZEROOS_P3_WORKSPACE_STOP_OK' -and $Phase -ne 'read'){
+            if ($hits.Count -ne 3){throw 'Workspace user stop evidence'}
+        }elseif ($hits.Count -ne 1){throw "Workspace user invalid $Phase marker: $pattern"}
+        $last=$hits[0].Index
+    }
+}
+function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption,[switch]$SectorJournal,[switch]$WorkspaceJournal,[switch]$WorkspaceUser) {
+    if ($WorkspaceUser -and (-not $WorkspaceJournal -or $CutWrites -ne 1 -or $RejectCorruption)){throw 'Invalid workspace user case'}
     if ($WorkspaceJournal -and ($SectorJournal -or $BinaryIntent -or $RepeatCut -or $IntentCorruption -or $CutWrites -notin @(0,1,3) -or ($RejectCorruption -and $CutWrites -ne 1))){throw 'Invalid workspace case'}
     if ($SectorJournal -and ($BinaryIntent -or $RepeatCut -or $IntentCorruption -or $CutWrites -notin @(0,5,11) -or ($RejectCorruption -and $CutWrites -ne 5))){throw 'Invalid sector journal case'}
     if ($IntentCorruption -and (-not $BinaryIntent -or -not $RejectCorruption)){throw 'Invalid journal corruption mode'}
@@ -542,7 +592,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
         $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
     }
     if ($WorkspaceJournal){
-        $caseName=if ($RejectCorruption){'recovery-workspace-reject'}elseif ($CutWrites -eq 0){'recovery-workspace-old'}elseif ($CutWrites -eq 3){'recovery-workspace-new'}else{'recovery-workspace'}
+        $caseName=if ($WorkspaceUser){'recovery-workspace-user'}elseif ($RejectCorruption){'recovery-workspace-reject'}elseif ($CutWrites -eq 0){'recovery-workspace-old'}elseif ($CutWrites -eq 3){'recovery-workspace-new'}else{'recovery-workspace'}
         $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
         $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
     }
@@ -639,7 +689,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
         $bytes=$null
         if ($partialHash -eq $baseHash -or $partialHash -eq $resultHash){throw 'Partial oracle equals endpoint'}
         "expected_partial_sha256=$partialHash" | Add-Content -LiteralPath $report
-        $phases=if ($RepeatCut) {@('cut','recut','recover')} elseif ($RejectCorruption) {@('cut','reject')} else {@('cut','recover')}
+        $phases=if ($WorkspaceUser){@('cut','recover','read')}elseif ($RepeatCut) {@('cut','recut','recover')} elseif ($RejectCorruption) {@('cut','reject')} else {@('cut','recover')}
         foreach ($phase in $phases) {
             if ($phase -eq 'reject') {
                 if ($null -ne $proc -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -ne $partialHash){throw 'Reject input not exact interrupted image'}
@@ -677,7 +727,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready){throw "Recovery $phase boot timeout"}
-            if ($WorkspaceJournal){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -WorkspaceJournal}
+            if ($WorkspaceJournal){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -WorkspaceJournal -WorkspaceUser:$WorkspaceUser}
             elseif ($SectorJournal){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -SectorJournal}
             elseif ($BinaryIntent){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -BinaryIntent}
             else {Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites}
@@ -693,15 +743,16 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             $exitCode=$proc.ExitCode
             if ($null -eq $exitCode){throw "Recovery $phase exit code unavailable"}
             "$($phase)_exit_code=$exitCode" | Add-Content -LiteralPath $report
-            if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -in @('recover','reject') -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
+            if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -in @('recover','reject','read') -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
-            if ($WorkspaceJournal){Assert-ZeroWorkspaceLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites}
+            if ($WorkspaceUser -and $phase -ne 'cut'){Assert-ZeroWorkspaceUserLog ([string](Get-Content -LiteralPath $log -Raw)) $phase}
+            elseif ($WorkspaceJournal){Assert-ZeroWorkspaceLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites}
             elseif ($SectorJournal){Assert-ZeroSectorColdLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites}
             elseif ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites $IntentCorruption}
             else {Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut) ([bool]$RejectCorruption)}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
-            $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} elseif ($WorkspaceJournal){if ($CutWrites -eq 3){$resultHash}else{$baseHash}} elseif (($BinaryIntent -or $SectorJournal) -and $CutWrites -eq 11) {$expected.result_disk_sha256} else {$expected.base_disk_sha256}
+            $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} elseif ($WorkspaceUser){$resultHash} elseif ($WorkspaceJournal){if ($CutWrites -eq 3){$resultHash}else{$baseHash}} elseif (($BinaryIntent -or $SectorJournal) -and $CutWrites -eq 11) {$expected.result_disk_sha256} else {$expected.base_disk_sha256}
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $want){throw "Recovery $phase full disk hash mismatch: $hash"}
             @("$($phase)_disk_sha256=$hash","$($phase)_status=PASS") | Add-Content -LiteralPath $report
             Write-Host "RECOVERY $CutWrites $phase PASS disk SHA256 $hash"

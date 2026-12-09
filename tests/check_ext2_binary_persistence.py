@@ -407,11 +407,11 @@ def batch_contract():
     assert 'shard: [Matrix, Recovery1, Recovery2]' in ci and 'fail-fast: false' in ci
     assert 'needs: [windows-prepare, windows-shards]' in ci and 'ZEROOS_SERIAL_RECOVERY:' in ci
     assert 'Prepared artifact digest mismatch' in ci and 'Different prepared binary across FULL shards' in ci
-    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=20/20' in ci
+    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=21/21' in ci
     assert 'Duplicate recovery evidence' in ci and 'Recovery report count mismatch' in ci
     # Distinct exact case lists, matching the complete old recovery gate.
     groups=[re.findall(r"'(recovery[^']*)'",s.split('$recoveryCases'+str(i)+'=@(',1)[1].split(')',1)[0]) for i in (1,2)]
-    assert len(groups[0])==len(groups[1])==10 and len(set(groups[0]+groups[1]))==20
+    assert len(groups[0])==10 and len(groups[1])==11 and len(set(groups[0]+groups[1]))==21
     assert '30000+1000*[int]$lane' in ps and 'Get-ZeroRecoveryPort' in ps
     assert '[switch]$BatchPersistence' in q and 'persistbatchwrite' in (ROOT/'src/terminal.rs').read_text()
     print('PASS: independently rebuilt CPL3 batch client, actual request payload, full preflight and host coverage contracts (static)')
@@ -537,4 +537,32 @@ def workspace_contract():
     for i in (0,1,3):assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout {i} -WorkspaceJournal' in s
     assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal -RejectCorruption' in s
     print('PASS: independent expanded partition scope and prior-endpoint recovery model')
-if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract()
+def workspace_user_contract():
+    source=ROOT/'apps/file_mutation_workspace.S';code=(ROOT/'apps/file_mutation_workspace.bin').read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'workspace.o';out=Path(td)/'workspace.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
+        assert out.read_bytes()==code and len(code)==1128
+    requests=[tuple(map(int,row)) for row in re.findall(r'(?m)^ send (\d+),(\d+),(\d+),(-?\d+)$',source.read_text())]
+    assert len(requests)==16 and [r[3] for r in requests]==[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0]
+    assert bytes((k*37+19)&255 for k in range(4090,4102)).hex()=='355a7fa4c9ee13385d82a7cc'
+    j=(ROOT/'src/ext2_journal.rs').read_text();u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text()
+    attach=j.split('fn workspace_attach<',1)[1].split('fn workspace_audit_clean<',1)[0]
+    assert attach.index('intent_nvme_admit(disk)?')<attach.index('workspace_recover(disk,false)?')<attach.index('workspace_audit_clean(disk)?')
+    assert 'if legacy!=[0;1024]' in attach and 'virgin(&mut volume)?' in attach
+    assert 'if adapter.writes!=0 || adapter.flushes!=0' in attach
+    commit=j.split('fn workspace_commit<',1)[1].split('fn workspace_readback<',1)[0]
+    tokens=('intent_nvme_admit(disk)?','if legacy!=[0;1024]','reject_only:true','virgin(&mut volume)?','workspace_audit_clean(disk)?','stage.apply_mutation(op)?','fs.audit_ownership()?','stage.source.read_raw','virgin(&mut volume)?','prepare(&mut volume','workspace_inspect(&mut volume)?','apply_prefix','flush(&mut volume)?','recover(&mut volume)?')
+    pos=0
+    for token in tokens:pos=commit.index(token,pos)+len(token)
+    assert 'storage.ext2_workspace_mutation(batch.operations())' in u and 'plan.workspace=true' in u
+    assert 'usize::from(t.file_mutation.as_ref().is_some_and(|p|p.repeat_fd.is_some()))' in u
+    assert t.index('if !storage.ext2_workspace_attach(){')<t.index('tasks.spawn_file_mutation_workspace(frames)')
+    ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
+    assert "if ($WorkspaceUser){@('cut','recover','read')}" in ps
+    assert "Assert-Report $second 'recovery-workspace-user' @('cut','recover','read')" in ci
+    assert 'WorkspaceUser:$WorkspaceUser' in ps and 'Assert-ZeroWorkspaceUserLog' in ps
+    assert 'Wait-Guest \'ZEROOS_P3_EXT2_PERSIST_WRITE_OK\'' in q
+    print('PASS: independent workspace client rebuild, recovery-before-admission and live partition write contracts')
+if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract();workspace_user_contract()

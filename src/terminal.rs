@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -48,6 +48,8 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"persistworknew") { Command::PersistWorkNew }
     else if line.eq_ignore_ascii_case(b"persistworkrecover") { Command::PersistWorkRecover }
     else if line.eq_ignore_ascii_case(b"persistworkreject") { Command::PersistWorkReject }
+    else if line.eq_ignore_ascii_case(b"persistworkuser") { Command::PersistWorkUser }
+    else if line.eq_ignore_ascii_case(b"persistworkread") { Command::PersistWorkRead }
     else if line.eq_ignore_ascii_case(b"persistcut") { Command::PersistCut }
     else if line.eq_ignore_ascii_case(b"persistcutone") { Command::PersistCutOne }
     else if line.eq_ignore_ascii_case(b"persistcutten") { Command::PersistCutTen }
@@ -270,6 +272,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut file_pair:Option<(u64,u64,u64)>=None; // two PIDs, free frames
     let mut file_mutation:Option<(u64,u64)>=None; // dedicated persistence ELF
     let mut batch_persist=false;
+    let mut workspace_persist=false;
     // reader PID, actual UI acknowledgement, read/write request counts.
     // Diagnostic workload only; the two tasks still use ordinary CPL3
     // requests and the scheduler, never direct test-only disk access.
@@ -507,6 +510,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 // The batch API itself is path-general. The fixed oracle
                 // belongs only to this diagnostic cold-read qualification.
                 if batch_persist && !storage.ext2_binary_read_cold(){serial::line("EXT2_BATCH_REOPEN_SELF_TEST_FAILED");crate::halt();}
+                if workspace_persist && !storage.ext2_workspace_readback(){serial::line("WORKSPACE_USER_REOPEN_SELF_TEST_FAILED");crate::halt();}
                 let expected_tasks=if let Some((reader,ui,reads,writes))=mixed_reader {
                     if !ui || reads!=55 || writes!=17 || storage.quiesce_mixed_reader().is_err(){
                         serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();
@@ -799,6 +803,22 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             let reject=cmd==Command::PersistIntentReject;
                             if !storage.ext2_intent_rollback(reject){serial::line("EXT2_INTENT_ROLLBACK_SELF_TEST_FAILED");crate::halt();}
                             serial::line(if reject{"ZEROOS_P3_EXT2_INTENT_REJECT_READY"}else{"ZEROOS_P3_EXT2_INTENT_ROLLBACK_READY"});crate::halt();
+                        }
+                    }
+                    Command::PersistWorkUser | Command::PersistWorkRead => {
+                        if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some(){
+                            console.line("Workspace user capability requires diagnostic boot and idle storage/tasks.");
+                        }else if cmd==Command::PersistWorkRead{
+                            if !storage.ext2_workspace_attach() || !storage.ext2_workspace_readback(){serial::line("WORKSPACE_USER_READ_SELF_TEST_FAILED");crate::halt();}
+                            serial::line("ZEROOS_P3_EXT2_PERSIST_READ_OK");crate::halt();
+                        }else{
+                            if !storage.ext2_workspace_attach(){serial::line("WORKSPACE_USER_ATTACH_SELF_TEST_FAILED");crate::halt();}
+                            let free=frames.remaining();
+                            let Some(pid)=tasks.spawn_file_mutation_workspace(frames) else{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();};
+                            if frames.remaining()!=free-6{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();}
+                            workspace_persist=true;file_mutation=Some((pid,free));
+                            serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
+                            serial::write(" FREE=");serial::number(free);serial::line("");
                         }
                     }
                     Command::PersistWorkOld | Command::PersistWorkCut | Command::PersistWorkNew | Command::PersistWorkRecover | Command::PersistWorkReject => {
