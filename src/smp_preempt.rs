@@ -15,6 +15,7 @@ struct Lane {
     mode: AtomicU64,
     fx: UnsafeCell<[Fx; 3]>, stacks: UnsafeCell<[Stack; 2]>,
     verified: AtomicU64, owner: AtomicU64, error: AtomicU64,
+    first_stall: AtomicU64, // first zero-progress IRQ ordinal and worker (low byte)
 }
 // All non-atomic fields are touched only on the owning CPU, with IF=0 or in its IRQ.
 unsafe impl Sync for Lane {}
@@ -23,7 +24,7 @@ impl Lane {
         current: AtomicU64::new(0), count: AtomicU64::new(0), done: AtomicU64::new(0), failed: AtomicU64::new(0),
         work_a: AtomicU64::new(0), work_b: AtomicU64::new(0), saved: UnsafeCell::new([0;3]),
         last: UnsafeCell::new([0;3]), slices: UnsafeCell::new([0;3]), mode: AtomicU64::new(0), fx: UnsafeCell::new([const { Fx([0;512]) };3]),
-        stacks: UnsafeCell::new([const { Stack([0;STACK_BYTES]) };2]), verified: AtomicU64::new(0), owner: AtomicU64::new(0), error: AtomicU64::new(0),
+        stacks: UnsafeCell::new([const { Stack([0;STACK_BYTES]) };2]), verified: AtomicU64::new(0), owner: AtomicU64::new(0), error: AtomicU64::new(0), first_stall: AtomicU64::new(0),
     } }
 }
 const _: () = {
@@ -49,7 +50,10 @@ unsafe extern "efiapi" fn irq() {
         "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
         // xAPIC only. Find this CPU's lane without touching interrupted state.
         "mov rax, qword ptr [rip + {base}]", "mov edx, [rax + 0x20]", "shr edx, 24",
-        "mov dword ptr [rax + 0xb0], 0",
+        // Stop counting before the context switch, especially in periodic
+        // mode. Keep the hardware LVT mode intact. A free-running reload can
+        // otherwise expire while the handler owns the CPU rather than a worker.
+        "mov dword ptr [rax + 0x380], 0",
         "lea r15, [rip + {map}]", "mov r15, [r15 + rdx*8]", "test r15, r15", "jz 9f",
         "cmp qword ptr [r15 + {done}], 0", "jne 9f",
         "inc qword ptr [r15 + {count}]", "mov rbx, [r15 + {current}]",
@@ -59,6 +63,8 @@ unsafe extern "efiapi" fn irq() {
         "mov rdx, [r15 + {work_a}]", "cmp rbx, 1", "je 4f", "mov rdx, [r15 + {work_b}]",
         "4:", "lea rax, [r15 + {last}]", "cmp rdx, [rax + rbx*8]", "ja 6f",
         "lock or qword ptr [r15 + {failed}], 1",
+        "cmp qword ptr [r15 + {stall}], 0", "jne 6f",
+        "mov r8, [r15 + {count}]", "shl r8, 8", "or r8, rbx", "mov [r15 + {stall}], r8",
         "6:", "mov [rax + rbx*8], rdx", "lea rax, [r15 + {slices}]", "inc qword ptr [rax + rbx*8]",
         "5:", "mov rdx, [r15 + {mode}]", "test rdx, rdx", "jz 10f",
         // Mode 1: suspend both fresh workers after one slice each. Mode 2:
@@ -69,25 +75,28 @@ unsafe extern "efiapi" fn irq() {
         "13:", "mov ebx, 2", "jmp 8f",
         "10:", "cmp qword ptr [r15 + {count}], 9", "je 7f", "12:",
         "mov ebx, 3", "sub rbx, [r15 + {current}]", "cmp ebx, 3", "jne 8f", "mov ebx, 1", "jmp 8f",
-        "7:", "xor ebx, ebx", "test rdx, rdx", "jz 14f",
-        // Stop the unified test timer at the final IRQ, before publishing done.
-        "mov rax, qword ptr [rip + {base}]", "mov dword ptr [rax + 0x380], 0",
-        "14:", "mov qword ptr [r15 + {done}], 1",
+        // The timer is already stopped at IRQ entry, including final return.
+        "7:", "xor ebx, ebx", "mov qword ptr [r15 + {done}], 1",
         "8:", "mov [r15 + {current}], rbx",
         "lea rax, [r15 + {fx}]", "mov rcx, rbx", "shl rcx, 9", "fxrstor64 [rax + rcx]",
         "lea rax, [r15 + {saved}]", "mov rsp, [rax + rbx*8]",
-        // Weighted migration is one-shot. Rearm only after selecting and
-        // restoring the next worker, never for the final dispatcher return.
-        // Mode zero remains the independent periodic IRQ regression.
-        "cmp qword ptr [r15 + {mode}], 0", "je 9f", "test rbx, rbx", "jz 9f",
-        "mov eax, dword ptr [rip + {reload}]", "mov r10, qword ptr [rip + {base}]",
-        "mov dword ptr [r10 + 0x380], eax",
-        "9:", "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        // Acknowledge after saving/restoring the complete context. Give
+        // every selected worker a fresh calibrated interval; periodic LVT
+        // mode remains periodic, weighted modes remain one-shot. No rearm
+        // for the dispatcher, and no retry of a zero-progress slice.
+        "mov r10, qword ptr [rip + {base}]", "mov dword ptr [r10 + 0xb0], 0",
+        "test rbx, rbx", "jz 16f",
+        "mov eax, dword ptr [rip + {reload}]",
+        "mov dword ptr [r10 + 0x380], eax", "jmp 16f",
+        // Unmapped/completed lane: acknowledge the real IRQ but do not
+        // mutate the saved state or restart the local timer.
+        "9:", "mov r10, qword ptr [rip + {base}]", "mov dword ptr [r10 + 0xb0], 0",
+        "16:", "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
         base = sym timer::MMIO_BASE, map = sym BY_ID, reload = sym timer::CAL_RELOAD,
         done = const offset_of!(Lane, done), count = const offset_of!(Lane, count), current = const offset_of!(Lane, current),
         saved = const offset_of!(Lane, saved), fx = const offset_of!(Lane, fx), work_a = const offset_of!(Lane, work_a), work_b = const offset_of!(Lane, work_b),
-        mode = const offset_of!(Lane, mode), last = const offset_of!(Lane, last), failed = const offset_of!(Lane, failed), slices = const offset_of!(Lane, slices),
+        mode = const offset_of!(Lane, mode), last = const offset_of!(Lane, last), failed = const offset_of!(Lane, failed), slices = const offset_of!(Lane, slices), stall = const offset_of!(Lane, first_stall),
     );
 }
 macro_rules! worker {
@@ -178,8 +187,8 @@ pub unsafe fn run(index: usize, id: u8) -> bool {
     ok
 }
 // Failure-only observations of atomic fields; no cross-CPU saved-state read.
-pub(crate) fn preempt_error(index:usize)->[u64;7] {
-    LANES.get(index).map_or([0;7],|lane|[
+pub(crate) fn preempt_error(index:usize)->[u64;8] {
+    LANES.get(index).map_or([0;8],|lane|[
         lane.error.load(Ordering::Acquire),
         lane.count.load(Ordering::Acquire),
         lane.current.load(Ordering::Acquire),
@@ -187,6 +196,7 @@ pub(crate) fn preempt_error(index:usize)->[u64;7] {
         lane.failed.load(Ordering::Acquire),
         lane.work_a.load(Ordering::Acquire),
         lane.work_b.load(Ordering::Acquire),
+        lane.first_stall.load(Ordering::Acquire),
     ])
 }
 pub fn verify(index: usize, id: u8) -> Option<(u64,u64,u64)> {

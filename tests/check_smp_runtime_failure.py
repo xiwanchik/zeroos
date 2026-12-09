@@ -97,8 +97,8 @@ assert set(map(int,re.findall(r"detail\|=(\d+);",preempt)))=={1,2,4,8,16,32,64,1
 assert "SMP_PREEMPT_LANE_ERROR LANE=" in src
 print("AP phase/IRQ and SMP preempt failure reporting contracts; no VM claim")
 
-# Weighted migration has a fresh hardware one-shot for each selected worker.
-# Preserve the separate periodic IRQ regression and its original invariants.
+# Weighted migration uses hardware one-shot; the independent periodic LVT
+# remains periodic, but its countdown is rephased at every context switch.
 irq=preempt.split('unsafe extern "efiapi" fn irq() {',1)[1].split("\n}\n",1)[0]
 interval=preempt.split("unsafe fn interval(",1)[1].split("/// Prime all pairs",1)[0]
 periodic=preempt.split("pub unsafe fn run(index: usize, id: u8)",1)[1].split("pub(crate) fn preempt_error",1)[0]
@@ -108,8 +108,19 @@ assert "start_smp_preempt" not in interval
 rearm='"mov dword ptr [r10 + 0x380], eax"'
 assert irq.count(rearm)==1
 assert irq.index('"fxrstor64 [rax + rcx]"') < irq.index('"mov rsp, [rax + rbx*8]"') < irq.index(rearm) < irq.index('"pop r15"')
-assert '"cmp qword ptr [r15 + {mode}], 0", "je 9f", "test rbx, rbx", "jz 9f"' in irq
-assert '"mov dword ptr [rax + 0x380], 0"' in irq
+stop='"mov dword ptr [rax + 0x380], 0"'
+eoi='"mov dword ptr [r10 + 0xb0], 0"'
+assert irq.count(stop)==1 and irq.count(eoi)==2
+assert irq.index(stop)<irq.index('"inc qword ptr [r15 + {count}]"')<irq.index('"fxsave64 [rax + rcx]"')
+assert irq.index('"mov rsp, [rax + rbx*8]"')<irq.index(eoi)<irq.index('"test rbx, rbx", "jz 16f"')<irq.index(rearm)
+assert '"9:", "mov r10, qword ptr [rip + {base}]", "mov dword ptr [r10 + 0xb0], 0"' in irq
+assert '"mov dword ptr [rax + 0xb0], 0"' not in irq
+assert '"mov [r15 + {stall}], r8"' in irq and 'stall = const offset_of!(Lane, first_stall)' in irq
+assert '" STALL_IRQ="' in src and '" STALL_WORKER="' in src
+assert 'lane.first_stall.load(Ordering::Acquire)' in preempt
+timer=(root/"src/timer.rs").read_text()
+assert 'PERIODIC | VECTOR as u32' in timer.split('fn start_smp_preempt(',1)[1].split('fn start_ap_user_slice(',1)[0]
+assert 'PERIODIC | VECTOR as u32' in timer.split('fn start_preempt(',1)[1].split('fn start_user_slice(',1)[0]
 assert "reload = sym timer::CAL_RELOAD" in irq
 assert '"lock or qword ptr [r15 + {failed}], 1"' in irq
 assert '"lock or qword ptr [rax + {failed}], 2"' in preempt
@@ -117,7 +128,7 @@ assert "lane.failed.load(Ordering::Acquire)==0" in periodic and "lane.failed.loa
 assert "lane.count.load(Ordering::Acquire)==9" in periodic
 assert "let (irqs,slices)=if mode==1 {(3,[0,1,1])} else {(7,[0,4,2])};" in interval
 # Independent schedule model: initial dispatcher tick plus one IRQ per worker
-# slice, no rearm after final return, no rearm by unified code in mode zero.
+# slice and fresh reload per selected worker; no rearm after final return.
 def schedule(mode):
     current=0
     switches=[]
@@ -130,10 +141,21 @@ def schedule(mode):
         else:
             current=2 if current==1 else 1
         switches.append(current)
-        if mode and current:
+        if current:
             rearms+=1
     return switches,rearms
-assert schedule(0)==([1,2,1,2,1,2,1,2,0],0)
+assert schedule(0)==([1,2,1,2,1,2,1,2,0],8)
 assert schedule(1)==([1,2,0],2)
 assert schedule(2)==([1,1,2,1,1,2,0],6)
-print("Unified one-shot quantum contract and three schedule models; periodic test retained; no VM claim")
+# A periodic timer can queue another IRQ if a context switch outlasts
+# one interval. Pausing its countdown during the switch prevents that
+# source of premature expiry, without counting or retrying failed slices.
+def switch_model(handler_ticks, reload, paused):
+    assert reload>0 and handler_ticks>=0
+    return (0,reload) if paused else (handler_ticks//reload, reload-handler_ticks%reload)
+for handler in (0,1,9,10,11,100):
+    assert switch_model(handler,10,True)==(0,10)
+assert switch_model(11,10,False)==(1,9)
+assert '"lock or qword ptr [r15 + {failed}], 1"' in irq
+assert "lane.failed.load(Ordering::Acquire)==0" in periodic and "lane.failed.load(Ordering::Acquire)==0" in interval
+print("Rephased periodic and one-shot IRQ contracts; exact schedules, fatal no-progress, model only")
