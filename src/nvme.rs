@@ -1140,6 +1140,13 @@ impl Runtime {
     }
     // The binary path borrows exactly the same prevalidated diagnostic
     // partition and write target. Readback uses a separate read-only session.
+    pub(crate) fn ext2_batch_mutation(&mut self,batch:&crate::vfs::MutationBatch<'_>)->Result<usize,crate::vfs::Error>{
+        let result=self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_batch(disk,batch));
+        if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){
+            self.invalidate_cache();self.failed=true;
+        }
+        result
+    }
     pub(crate) fn ext2_binary_mutation(&mut self,payload:&[u8],initial_len:usize)->bool{
         if self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary(disk,payload,initial_len)).is_err(){
             self.invalidate_cache();self.failed=true;return false;

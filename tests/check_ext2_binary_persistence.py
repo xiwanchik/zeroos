@@ -364,4 +364,40 @@ def sector_record_model():
     assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption' in s
     assert 'Wait-Guest \'ZEROOS_P3_SECTOR_COLD_CUT_READY\'' in q
     print('PASS: independent generic sector journal endpoint, corruption, physical gap and DMA oracle')
-if __name__=='__main__':model_binary();static();cold_model();intent_model()
+def batch_contract():
+    source=ROOT/'apps/file_mutation_batch.S';code=(ROOT/'apps/file_mutation_batch.bin').read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'batch.o';out=Path(td)/'batch.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
+        assert out.read_bytes()==code and len(code)==869
+    assert [int(x) for x in re.findall(r'(?m)^ ask (-?\d+)$',source.read_text())]==[-14,-22,-22,-22,8,-1]
+    at=code.index(bytes((8,0,0,0,1,9,0,0)))
+    raw=code[at:];n,res=struct.unpack_from('<HH',raw);assert n==8 and res==0
+    at=4;rows=[]
+    for _ in range(n):
+        op,a,b,r1,size,r2,offset=struct.unpack_from('<BBBBHHQ',raw,at);at+=16
+        assert r1==r2==0 and 1<=a<=64 and b<=64 and size<=512
+        src=raw[at:at+a].decode();dst=raw[at+a:at+a+b].decode();data=raw[at+a+b:at+a+b+size];at+=a+b+size
+        rows.append((op,src,dst,offset,data))
+    assert at==len(raw) and rows==[
+        (1,'empty-dir','',0,b''),(7,'empty-dir','',0,b''),
+        (2,'draft-7.bin','',0,payload()[:193]),(3,'draft-7.bin','',193,payload()[193:]),
+        (4,'draft-7.bin','other-9.bin',0,b''),(6,'draft-7.bin','',0,b''),
+        (1,'work','',0,b''),(5,'other-9.bin','work/saved.bin',0,b'')]
+    u=(ROOT/'src/user.rs').read_text();v=(ROOT/'src/vfs.rs').read_text();e=(ROOT/'src/ext2.rs').read_text()
+    h=u.split('fn serve_batch_mutation(',1)[1].split('fn serve_mutation_request(',1)[0]
+    ordered(h,('file_stack_alias(space,word(16),len)','read_volatile','MutationBatch::parse(&bytes[..len as usize])','plan.consumed=true','storage.ext2_batch_mutation(&batch)','plan.committed=true'))
+    assert 'if plan.consumed {return -1;}' in u and 'if plan.batch{return serve_batch_mutation' in u
+    assert 'if at!=raw.len()' in v and 'valid_relative(a)' in v and 'offset.checked_add(data as u64)' in v
+    h=e.split('fn commit_fixture_batch<',1)[1].split('fn commit_fixture_binary<',1)[0]
+    ordered(h,('intent_nvme_admit(disk)?;compare_disk(disk,None)?','for op in batch.operations(){stage.apply_mutation(op)?;}','if stage.aborted','fixture_life_write_allowed(NVME_EXT2_FIRST+p.lba)','sector_journal::commit(disk,&stage)?'))
+    assert 'write_blocks' not in h
+    ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();s=(ROOT/'smoke.ps1').read_text()
+    assert 'Assert-ZeroBatchMutationLog $evidence $phase' in ps and 'Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout -Batch' in s and '-BatchPersistence' in ps
+    assert 'ZEROOS_P3_BATCH_STAGED OPS=8' in ps and 'ZEROOS_SERIAL_RECOVERY' in s and 'Start-Job -ArgumentList' in s
+    assert 'recovery_lanes=2' in s and 'recovery_lanes=1' in s and 'recovery_wall=' in s
+    assert '30000+1000*[int]$lane' in ps and 'Get-ZeroRecoveryPort' in ps
+    assert '[switch]$BatchPersistence' in q and 'persistbatchwrite' in (ROOT/'src/terminal.rs').read_text()
+    print('PASS: independently rebuilt CPL3 batch client, actual request payload, full preflight and host coverage contracts (static)')
+if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract()

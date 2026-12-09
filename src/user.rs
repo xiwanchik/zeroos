@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool,binary:bool}
+struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool,binary:bool,batch:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false}}
+    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false,batch:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -813,11 +813,31 @@ fn serve_binary_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u
     if op==9{plan.copy_initial_len=end;}
     plan.copy_len=end;plan.len+=1;0
 }
+fn serve_batch_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u8;64],storage:&mut crate::nvme::Runtime)->i64{
+    use crate::vfs::{Error as E,MutationBatch,BATCH_BYTES};
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    if word(0)!=17{return -38;}
+    let len=word(24);
+    if word(8)!=0 || word(32)!=0 || raw[40..].iter().any(|&b|b!=0) || !(4..=BATCH_BYTES as u64).contains(&len){return -22;}
+    let Some(source)=file_stack_alias(space,word(16),len) else{return -14;};
+    let mut bytes=[0u8;BATCH_BYTES];
+    for (i,b) in bytes[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((source+i as u64) as *const u8)};}
+    let Ok(batch)=MutationBatch::parse(&bytes[..len as usize]) else{return -22;};
+    // A validated batch is a one-shot capability. Even a failed commit
+    // cannot be retried on an uncertain medium by replaying the request.
+    plan.consumed=true;
+    match storage.ext2_batch_mutation(&batch){
+        Ok(n) if n==batch.len()=>{plan.committed=true;n as i64},
+        Err(E::Full)=>-28,Err(E::Missing)=>-2,Err(E::Path|E::Buffer)=>-22,
+        Err(E::ReadOnly)=>-30,Err(E::Unsupported)=>-95,_=>-5,
+    }
+}
 fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
     if plan.consumed {return -1;}
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
     let mut raw=[0u8;64];
     for (i,b) in raw.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    if plan.batch{return serve_batch_mutation(space,plan,&raw,storage);}
     if plan.binary{return serve_binary_mutation(space,plan,&raw,storage);}
     let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
     const PATH:&[u8]=b"/ext2/work/saved.bin";
@@ -1103,6 +1123,27 @@ impl TaskTable {
         let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_mutation_binary.elf"))?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         let mut plan=MutationPlan::new();plan.binary=true;
+        t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
+    }
+    // Explicitly admitted, independently assembled CPL3 batch client.
+    // Reuse the same validated ELF envelope as the small I/O fixture.
+    pub(crate) fn spawn_file_mutation_batch(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+        self.guard();
+        if self.slots.iter().any(Option::is_some){return None;}
+        const CODE:&[u8;869]=include_bytes!("../apps/file_mutation_batch.bin");
+        let template=crate::elf::HELLO;
+        if crate::elf::parse(template).is_none() || template.len()<4096
+            || u64::from_le_bytes(template[32..40].try_into().ok()?)!=64{return None;}
+        let mut raw=[0u8;4096+869];
+        raw[..4096].copy_from_slice(&template[..4096]);
+        raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+        raw[40..48].fill(0);raw[58..64].fill(0);
+        let size=(CODE.len() as u64).to_le_bytes();
+        raw[96..104].copy_from_slice(&size);raw[104..112].copy_from_slice(&size);
+        raw[4096..].copy_from_slice(CODE);
+        let pid=self.spawn_runtime_elf(frames,&raw)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        let mut plan=MutationPlan::new();plan.batch=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
     }
     // Add a distinct read-only task to the admitted binary writer. The

@@ -1094,6 +1094,15 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS'){
 }
 "binary_persistence=$binaryPersistenceStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "BINARY PERSISTENCE $binaryPersistenceStatus"
+$batchPersistenceStatus='SKIPPED'
+Remove-Item -LiteralPath 'logs/persistence-batch-result.txt' -ErrorAction SilentlyContinue
+foreach ($phase in @('write','read')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/persistence-batch-$phase.$suffix" -ErrorAction SilentlyContinue}}
+if ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -eq 'PASS'){
+    try {Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout -Batch;$batchPersistenceStatus='PASS'}
+    catch {$batchPersistenceStatus='FAIL';Write-Host ('BATCH PERSISTENCE FAIL: '+$_.Exception.Message)}
+}
+"batch_persistence=$batchPersistenceStatus" | Add-Content 'logs/test-mode.txt'
+Write-Host "BATCH PERSISTENCE $batchPersistenceStatus"
 $recoveryStatus='SKIPPED'
 foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')){
     Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
@@ -1101,19 +1110,63 @@ foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-
 }
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
-        foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -BinaryIntent
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -BinaryIntent
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption header
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption data
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -SectorJournal
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -SectorJournal
-        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
+        # Independent private disks, balanced lanes of 8 cases each.
+        # Keep the original serial execution available for diagnosis.
+        $lane1={
+            param($pair,$pin,$efiHash,$Timeout)
+            foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
+        }
+        $lane2={
+            param($pair,$pin,$efiHash,$Timeout)
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -BinaryIntent
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -BinaryIntent
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption header
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption data
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -SectorJournal
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -SectorJournal
+            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
+        }
+        $parallel=[Environment]::ProcessorCount -ge 4 -and -not $runEndurance -and $env:ZEROOS_SERIAL_RECOVERY -ne '1'
+        $recoveryClock=[Diagnostics.Stopwatch]::StartNew()
+        if ($parallel){
+            'recovery_lanes=2' | Add-Content 'logs/test-mode.txt'
+            $jobs=@()
+            try {
+                $pinText=$pin|ConvertTo-Json -Depth 10 -Compress
+                $index=0
+                foreach ($lane in @($lane1,$lane2)){
+                    $index++
+                    $jobs+=Start-Job -ArgumentList $PSScriptRoot,$pair,$pinText,$efiHash,$Timeout,$index,$lane.ToString() -ScriptBlock {
+                        param($root,$pair,$pinText,$efiHash,$Timeout,$index,$laneText)
+                        $ErrorActionPreference='Stop';Set-Location -LiteralPath $root
+                        $env:ZEROOS_RECOVERY_PORT_LANE=[string]$index
+                        . "$root/firmware.ps1";. "$root/qmp-input.ps1";. "$root/persistence.ps1"
+                        $pin=$pinText|ConvertFrom-Json
+                        & ([scriptblock]::Create($laneText)) $pair $pin $efiHash $Timeout
+                    }
+                }
+                $jobs | Wait-Job | Out-Null
+                foreach ($job in $jobs){Receive-Job -Job $job -ErrorAction Continue}
+                if (@($jobs|Where-Object {$_.State -ne 'Completed' -or $_.ChildJobs[0].Error.Count -ne 0}).Count -ne 0){throw 'Parallel recovery lane failed'}
+            }finally{
+                # Do not cancel another live lane on an ordinary case failure;
+                # it must complete its own QEMU/temporary-disk cleanup.
+                if ($jobs.Count){$jobs|Wait-Job|Out-Null;$jobs|Remove-Job -ErrorAction SilentlyContinue}
+            }
+        }else{
+            'recovery_lanes=1' | Add-Content 'logs/test-mode.txt'
+            & $lane1 $pair $pin $efiHash $Timeout
+            & $lane2 $pair $pin $efiHash $Timeout
+        }
+        foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')){
+            if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery $case not PASS"}
+        }
+        ("recovery_wall={0:F2}s" -f $recoveryClock.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
         $recoveryStatus='PASS'
     }
     catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }
@@ -1122,4 +1175,4 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
 Write-Host "RECOVERY $recoveryStatus"
 ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
 Write-Host ("SMOKE TOTAL: {0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds)
-if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }
+if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $batchPersistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }

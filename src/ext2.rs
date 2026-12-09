@@ -839,6 +839,30 @@ fn lifecycle_stage_binary(stage:&mut Scratch,payload:&[u8],initial_len:usize)->R
     stage.patch(2040*512,&actual)?;
     Ok(())
 }
+// General operation list, but still on the explicitly admitted diagnostic
+// fixture. The staged final differences must fit the current hardware
+// write authority before publishing even one journal record.
+#[inline(never)]
+pub(crate) fn commit_fixture_batch<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,batch:&crate::vfs::MutationBatch<'_>)->Result<usize,Error>{
+    intent_nvme_admit(disk)?;compare_disk(disk,None)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);
+    for op in batch.operations(){stage.apply_mutation(op)?;}
+    if stage.aborted{return Err(Error::Format);}
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut changed=0usize;
+    for p in &stage.pages[..stage.len]{
+        let at=p.lba as usize*512;
+        if p.bytes[..]!=raw[at..at+512]{
+            if !fixture_life_write_allowed(NVME_EXT2_FIRST+p.lba){return Err(Error::Unsupported);}
+            changed+=1;
+        }
+    }
+    if changed==0{return Err(Error::Unsupported);}
+    serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
+    serial::write("ZEROOS_P3_BATCH_STAGED OPS=");serial::number(batch.len() as u64);serial::line("");
+    sector_journal::commit(disk,&stage)?;
+    Ok(batch.len())
+}
 #[inline(never)]
 pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
     if !(2..=512).contains(&payload.len()) || initial_len==0 || initial_len>=payload.len(){return Err(Error::Unsupported);}

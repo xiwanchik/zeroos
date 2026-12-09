@@ -141,12 +141,39 @@ function Assert-ZeroMixedFileLog([string]$Data,[string]$Writer,[int]$Base,[int]$
     if ($exit.Count -ne 1 -or $reap.Count -ne 1 -or $returns[54].Index -ge $exit[0].Index -or $exit[0].Index -ge $indexes[4] -or $indexes[6] -ge $reap[0].Index -or $reap[0].Index -ge $Clean){throw 'Mixed cleanup/barrier'}
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_MIX_').Count -ne 7){throw 'Unexpected mixed evidence'}
 }
-function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[switch]$Binary) {
+function Assert-ZeroBatchMutationLog([string]$Data,[string]$Phase){
+    if ($Phase -eq 'read'){Assert-ZeroBinaryMutationLog $Data $Phase;return}
+    if ($Data -match '(?m)^ZEROOS_P3_MIX_|^ZEROOS_P3_EXT2_BINARY_STAGED'){throw 'Batch ran wrong protocol'}
+    $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+    if ($rows.Count -ne 9){throw 'Batch request evidence count'}
+    $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
+    if (-not $begin.Success){throw 'Batch admission'}
+    $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value
+    $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    $exit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: 77\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    $staged=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_BATCH_STAGED OPS=8\r?$'))
+    $cleared=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED\r?$'))
+    $stop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK\r?$'))
+    $cold=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_COLD_OK BYTES=404 FNV32=4046591636\r?$'))
+    if ($blocks.Count -ne 6 -or $exit.Count -ne 1 -or $staged.Count -ne 1 -or $cleared.Count -ne 1 -or $stop.Count -ne 1 -or $cold.Count -ne 1){throw 'Batch task/journal evidence'}
+    $want=@('18446744073709551602','18446744073709551594','18446744073709551594','18446744073709551594','8','18446744073709551615')
+    [UInt64]$last=0
+    for ($i=0;$i -lt 6;$i++){
+        $m=[regex]::Match($rows[$i+1].Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$want[$i]+'$'))
+        [UInt64]$token=0
+        if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $last -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw 'Batch token/result/block'}
+        $last=$token
+    }
+    if ($rows[4].Index -ge $staged[0].Index -or $blocks[4].Index -ge $staged[0].Index -or $staged[0].Index -ge $cleared[0].Index -or $cleared[0].Index -ge $stop[0].Index -or $stop[0].Index -ge $rows[5].Index){throw 'Batch commit ordering'}
+    if ($rows[7].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[8].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[6].Index -or $exit[0].Index -ge $cold[0].Index -or $cold[0].Index -ge $rows[7].Index){throw 'Batch cleanup/readback ordering'}
+}
+function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[switch]$Binary,[switch]$Batch) {
+    if ($Binary -and $Batch){throw 'Conflicting persistence modes'}
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
     $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
     $caseName='persistence'
-    if ($Binary){
-        $caseName='persistence-binary'
+    if ($Binary -or $Batch){
+        $caseName=if ($Batch){'persistence-batch'}else{'persistence-binary'}
         $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
         $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
     }
@@ -187,7 +214,8 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[s
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready) { throw "Persistence $phase boot timeout" }
-            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -BinaryPersistence:$Binary
+            if ($Batch){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -BatchPersistence}
+            else {Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -BinaryPersistence:$Binary}
             # Invoke-ZeroInputTest returns only after a successful QMP quit reply.
             "${phase}_qmp_quit_ack=1" | Add-Content -LiteralPath $report
             $exitWatch=[Diagnostics.Stopwatch]::StartNew()
@@ -204,9 +232,10 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[s
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Persistence $phase QEMU stderr is not empty" }
             $evidence=[string](Get-Content -LiteralPath $log -Raw)
-            if ($Binary){Assert-ZeroPersistenceLog $evidence $phase $spec -Journal}
+            if ($Binary -or $Batch){Assert-ZeroPersistenceLog $evidence $phase $spec -Journal}
             else {Assert-ZeroPersistenceLog $evidence $phase $spec}
-            if ($Binary){Assert-ZeroBinaryMutationLog $evidence $phase}else{Assert-ZeroUserMutationLog $evidence $phase}
+            if ($Batch){Assert-ZeroBatchMutationLog $evidence $phase}
+            elseif ($Binary){Assert-ZeroBinaryMutationLog $evidence $phase}else{Assert-ZeroUserMutationLog $evidence $phase}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $expected.result_disk_sha256) { throw "Persistence $phase full disk SHA256 mismatch: $hash" }
             @("${phase}_disk_sha256=$hash","${phase}_status=PASS") | Add-Content -LiteralPath $report
@@ -353,6 +382,20 @@ function Assert-ZeroSectorColdLog([string]$Data,[string]$Phase,[int]$CutWrites){
     }
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_SECTOR_COLD_').Count -ne $count){throw 'Extra cold journal evidence'}
 }
+# The two recovery workers have disjoint port ranges. All cases still
+# get separate GUID directories and retain their original per-phase logs.
+function Get-ZeroRecoveryPort {
+    $lane=$env:ZEROOS_RECOVERY_PORT_LANE
+    if ($lane -and $lane -notin @('1','2')){throw 'Invalid recovery port lane'}
+    $candidates=if ($lane){$first=30000+1000*[int]$lane; $first..($first+999)}else{@(0)}
+    foreach ($candidate in $candidates){
+        $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$candidate)
+        try {$listener.Start();return ([Net.IPEndPoint]$listener.LocalEndpoint).Port}
+        catch [Net.Sockets.SocketException] {if (-not $lane){throw}}
+        finally {$listener.Stop()}
+    }
+    throw 'No recovery port available'
+}
 function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption,[switch]$SectorJournal) {
     if ($SectorJournal -and ($BinaryIntent -or $RepeatCut -or $IntentCorruption -or $CutWrites -notin @(0,5,11) -or ($RejectCorruption -and $CutWrites -ne 5))){throw 'Invalid sector journal case'}
     if ($IntentCorruption -and (-not $BinaryIntent -or -not $RejectCorruption)){throw 'Invalid journal corruption mode'}
@@ -455,9 +498,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
                 (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false
             }
             $name="$caseName-$phase";$log="logs/$name.serial.log";$err="logs/$name.stderr.log";$out="logs/$name.stdout.log"
-            $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
-            $listener.Start()
-            try {$port=([Net.IPEndPoint]$listener.LocalEndpoint).Port} finally {$listener.Stop()}
+            $port=Get-ZeroRecoveryPort
             $argsLine="-machine q35 -accel tcg -m 256M -smp 1 -drive $($flash.Code) -drive $($flash.Vars) -drive $($flash.Esp) -drive $($flash.Fixture) -device ide-hd,drive=zero_fixture,bus=ide.1 -drive $drive -device nvme,drive=zero_nvme,serial=ZEROOSNVME,addr=05.0 -vga std -device virtio-gpu-pci,disable-legacy=on,addr=06.0,id=zero_gpu -net none -serial file:$log -monitor none -qmp tcp:127.0.0.1:$($port),server=on,wait=off -display none -no-reboot -no-shutdown -cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg name=opt/zeroos/boot-mode,string=diagnostic -debugcon file:logs/$name.xstate.log -global isa-debugcon.iobase=0xe9"
             $proc=Start-Process -FilePath $Pair.Qemu -ArgumentList $argsLine -WorkingDirectory (Get-Location).Path -RedirectStandardError $err -RedirectStandardOutput $out -PassThru
             "$($phase)_pid=$($proc.Id)" | Add-Content -LiteralPath $report

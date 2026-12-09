@@ -10,6 +10,7 @@ impl DirEntry {
 }
 // Relative paths are resolved inside a single admitted mutation transaction.
 // This is not permission to write through a read-only VFS mount.
+#[derive(Clone,Copy)]
 pub(crate) enum Mutation<'a> {
     Mkdir(&'a str),
     Create(&'a str,&'a [u8]),
@@ -18,6 +19,44 @@ pub(crate) enum Mutation<'a> {
     Rename(&'a str,&'a str),
     RemoveFile(&'a str),
     RemoveDir(&'a str),
+}
+// Versioned bounded userspace mutation batch (syscall 0x5b02, operation 17).
+// No borrowed user address reaches this parser: it sees a kernel-owned copy.
+pub(crate) const BATCH_BYTES:usize=2048;
+pub(crate) const BATCH_OPS:usize=16;
+pub(crate) struct MutationBatch<'a>{ops:[Option<Mutation<'a>>;BATCH_OPS],len:usize}
+impl<'a> MutationBatch<'a>{
+    pub(crate) fn parse(raw:&'a [u8])->Result<Self,Error>{
+        if raw.len()<4 || raw.len()>BATCH_BYTES || raw[2..4]!=[0;2]{return Err(Error::Path);}
+        let len=u16::from_le_bytes([raw[0],raw[1]]) as usize;
+        if !(1..=BATCH_OPS).contains(&len){return Err(Error::Path);}
+        let mut batch=Self{ops:[None;BATCH_OPS],len};let mut at=4;
+        for slot in &mut batch.ops[..len]{
+            let h=raw.get(at..at+16).ok_or(Error::Path)?;at+=16;
+            let (op,src,dst)=(h[0],h[1] as usize,h[2] as usize);
+            let data=u16::from_le_bytes([h[4],h[5]]) as usize;
+            let offset=u64::from_le_bytes(h[8..16].try_into().unwrap());
+            if h[3]!=0 || h[6..8]!=[0;2] || !(1..=64).contains(&src) || dst>64 || data>512{return Err(Error::Path);}
+            let body=raw.get(at..at+src+dst+data).ok_or(Error::Path)?;at+=body.len();
+            let a=core::str::from_utf8(&body[..src]).map_err(|_|Error::Path)?;
+            let b=core::str::from_utf8(&body[src..src+dst]).map_err(|_|Error::Path)?;
+            let bytes=&body[src+dst..];
+            if !valid_relative(a) || (dst!=0 && !valid_relative(b)) || (op!=3 && offset!=0){return Err(Error::Path);}
+            *slot=Some(match op{
+                1 if dst==0 && data==0=>Mutation::Mkdir(a),
+                2 if dst==0=>Mutation::Create(a,bytes),
+                3 if dst==0 && data!=0 && offset.checked_add(data as u64).is_some()=>Mutation::Write(a,offset,bytes),
+                4 if dst!=0 && data==0 && a!=b=>Mutation::Copy(a,b),
+                5 if dst!=0 && data==0 && a!=b=>Mutation::Rename(a,b),
+                6 if dst==0 && data==0=>Mutation::RemoveFile(a),
+                7 if dst==0 && data==0=>Mutation::RemoveDir(a),
+                _=>return Err(Error::Path),
+            });
+        }
+        if at!=raw.len(){return Err(Error::Path);}Ok(batch)
+    }
+    pub(crate) fn len(&self)->usize{self.len}
+    pub(crate) fn operations(&self)->impl Iterator<Item=Mutation<'a>>+'_ {self.ops[..self.len].iter().flatten().copied()}
 }
 pub trait Filesystem {
     fn nested_paths(&self)->bool{false}

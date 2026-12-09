@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -606,7 +606,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         if ($PersistencePhase) {
             Wait-Guest 'IDLE_TIMER_WAKE_OK'
             if ($PersistencePhase -eq 'write') {
-                if ($BinaryPersistence){
+                if ($BatchPersistence){
+                    Send-Keys @('p','e','r','s','i','s','t','b','a','t','c','h','w','r','i','t','e','ret')
+                } elseif ($BinaryPersistence){
                     Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','w','r','i','t','e','ret')
                     Wait-Guest 'ZEROOS_P3_MIX_WAIT_UI'
                     Send-Keys @('v','e','r','s','i','o','n','ret')
@@ -615,7 +617,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 else {Send-Keys @('p','e','r','s','i','s','t','w','r','i','t','e','ret')}
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
             } elseif ($PersistencePhase -eq 'read') {
-                if ($BinaryPersistence){Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','r','e','a','d','ret')}
+                if ($BinaryPersistence -or $BatchPersistence){Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','r','e','a','d','ret')}
                 else {Send-Keys @('p','e','r','s','i','s','t','r','e','a','d','ret')}
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_READ_OK'
             } elseif ($SectorJournal) {
