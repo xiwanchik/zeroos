@@ -274,7 +274,8 @@ jobs:
               }
             }
           }
-          foreach($case in @('persistence','persistence-binary','persistence-batch')){Assert-Report $matrix $case @('write','read')}
+          foreach($case in @('persistence','persistence-binary')){Assert-Report $matrix $case @('write','read')}
+          Assert-Report $matrix 'persistence-batch' @('write','update','read')
           $first="$prefix-Recovery1";$second="$prefix-Recovery2"
           foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {
             $phases=if ($case -eq 'recovery-repeat'){@('cut','recut','recover')}elseif ($case -eq 'recovery-reject'){@('cut','reject')}else{@('cut','recover')}

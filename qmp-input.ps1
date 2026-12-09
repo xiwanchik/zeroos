@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -615,6 +615,10 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                     Wait-Guest 'ZEROOS_P3_MIX_UI_VERSION_OK'
                 }
                 else {Send-Keys @('p','e','r','s','i','s','t','w','r','i','t','e','ret')}
+                Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
+            } elseif ($PersistencePhase -eq 'update') {
+                if (-not $BatchPersistence){throw 'Update requires batch capability'}
+                Send-Keys @('p','e','r','s','i','s','t','b','a','t','c','h','u','p','d','a','t','e','ret')
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
             } elseif ($PersistencePhase -eq 'read') {
                 if ($BinaryPersistence -or $BatchPersistence){Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','r','e','a','d','ret')}

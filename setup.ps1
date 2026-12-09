@@ -1,4 +1,5 @@
 ﻿# Windows x64 only. Installs missing tools with explicit user launch.
+param([switch]$RuntimeOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Use x64 PowerShell on x64 Windows.' }
@@ -12,6 +13,8 @@ function Refresh-ToolPath {
 }
 Refresh-ToolPath
 . "$PSScriptRoot/firmware.ps1"
+# A verified prepared EFI needs QEMU, not a second Rust installation.
+if (-not $RuntimeOnly) {
 if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
     $url = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-gnu/rustup-init.exe'
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('zeroos-rustup-' + [guid]::NewGuid().ToString())
@@ -48,6 +51,7 @@ foreach ($target in @('x86_64-unknown-uefi','x86_64-unknown-none')) {
         if ($LASTEXITCODE -ne 0) { throw "Rust target install failed: $target" }
     }
 }
+}
 if (-not (Find-ZeroQemu)) {
     # Fixed release and digest published by the Windows QEMU maintainer.
     # No WinGet, Microsoft Store or App Installer required.
@@ -73,10 +77,12 @@ if (-not (Find-ZeroQemu)) {
 }
 $qemu = Find-ZeroQemu
 if (-not $qemu) { throw 'QEMU not on PATH. Open a new PowerShell or add its installation directory.' }
-& rustc --version
-if ($LASTEXITCODE -ne 0) { throw 'rustc check failed' }
-& cargo --version
-if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }
+if (-not $RuntimeOnly){
+    & rustc --version
+    if ($LASTEXITCODE -ne 0) { throw 'rustc check failed' }
+    & cargo --version
+    if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }
+}else{Write-Host 'Prepared EFI runtime-only setup: Rust toolchain not required.'}
 Write-Host "QEMU setup executable: $qemu"
 Write-Host "QEMU setup SHA256: $((Get-FileHash -LiteralPath $qemu -Algorithm SHA256).Hash)"
 & $qemu --version

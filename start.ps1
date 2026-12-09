@@ -14,7 +14,7 @@ function Invoke-TimedStage([string]$Name,[scriptblock]$Action) {
     }
 }
 try {
-    if (-not $SkipSetup) { Invoke-TimedStage 'setup' { & "$PSScriptRoot/setup.ps1" } }
+    if (-not $SkipSetup) { Invoke-TimedStage 'setup' { & "$PSScriptRoot/setup.ps1" -RuntimeOnly:$PreparedEfi } }
     if ($PreparedEfi){
         if (-not (Test-Path 'esp/EFI/BOOT/BOOTX64.EFI') -or -not (Test-Path 'apps/native.elf')){throw 'Prepared artifact missing'}
         'build=shared_prepared_efi' | Add-Content 'logs/stage-timing.txt'

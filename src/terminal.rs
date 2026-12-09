@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -30,6 +30,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"persistwrite") { Command::PersistWrite }
     else if line.eq_ignore_ascii_case(b"persistbinarywrite") { Command::PersistBinaryWrite }
     else if line.eq_ignore_ascii_case(b"persistbatchwrite") { Command::PersistBatchWrite }
+    else if line.eq_ignore_ascii_case(b"persistbatchupdate") { Command::PersistBatchUpdate }
     else if line.eq_ignore_ascii_case(b"persistbinaryread") { Command::PersistBinaryRead }
     else if line.eq_ignore_ascii_case(b"persistread") { Command::PersistRead }
     else if line.eq_ignore_ascii_case(b"persistintentcut") { Command::PersistIntentCut }
@@ -806,6 +807,19 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             let reject=cmd==Command::PersistSectorReject;
                             if !storage.ext2_sector_cold_recover(reject){serial::line("SECTOR_COLD_RECOVERY_SELF_TEST_FAILED");crate::halt();}
                             serial::line(if reject{"ZEROOS_P3_SECTOR_COLD_REJECT_READY"}else{"ZEROOS_P3_SECTOR_COLD_RECOVER_READY"});crate::halt();
+                        }
+                    }
+                    Command::PersistBatchUpdate => {
+                        if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some(){
+                            console.line("Repeat persistence requires diagnostic boot and idle storage/tasks.");
+                        }else{
+                            if !storage.ext2_repeat_admit(){serial::line("EXT2_REPEAT_ADMIT_SELF_TEST_FAILED");crate::halt();}
+                            let free=frames.remaining();
+                            let Some(pid)=tasks.spawn_file_mutation_repeat(frames) else{serial::line("EXT2_REPEAT_SELF_TEST_FAILED");crate::halt();};
+                            if frames.remaining()!=free-6{serial::line("EXT2_REPEAT_SELF_TEST_FAILED");crate::halt();}
+                            batch_persist=true;file_mutation=Some((pid,free));
+                            serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
+                            serial::write(" FREE=");serial::number(free);serial::line("");
                         }
                     }
                     Command::PersistBatchWrite => {

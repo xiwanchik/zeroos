@@ -863,6 +863,57 @@ pub(crate) fn commit_fixture_batch<Bk:crate::block::WriteBackend>(disk:&mut Devi
     sector_journal::commit(disk,&stage)?;
     Ok(batch.len())
 }
+// Repeat transactions start from the actual current admitted disk, not
+// a regenerated baseline. The controller admits the first canonical
+// endpoint separately. Each subsequent transaction checks the protected
+// sectors and audits both current and staged filesystem metadata.
+#[inline(never)]
+pub(crate) fn commit_fixture_repeat<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,Error>{
+    intent_nvme_admit(disk)?;
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut buf=[0;1024];
+    for start in (0..2048u64).step_by(2){
+        disk.read_blocks(NVME_EXT2_FIRST+start,2,&mut buf).map_err(|_|Error::Io)?;
+        for (i,current) in buf.chunks_exact(512).enumerate(){
+            let lba=start+i as u64;let at=lba as usize*512;
+            if !fixture_life_write_allowed(NVME_EXT2_FIRST+lba) && current!=&raw[at..at+512]{return Err(Error::Format);}
+        }
+    }
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let (stage,count)={
+        let mut stage=Scratch::with_source(crate::gpt::volume(disk,part).map_err(|_|Error::Io)?.into_inner(),STAGE_SECTORS)?;
+        {
+            let mut view=Device::new(&mut stage).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut view)?;
+            fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        }
+        let mut count=0usize;
+        for op in ops{
+            if count==crate::vfs::BATCH_OPS{return Err(Error::Unsupported);}
+            stage.apply_mutation(op)?;count+=1;
+        }
+        if count==0 || stage.aborted{return Err(Error::Unsupported);}
+        {
+            let mut view=Device::new(&mut stage).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut view)?;
+            fs.audit_ownership()?;fs.audit_backup_metadata()?;
+        }
+        // Filter unchanged sectors before the journal may publish anything.
+        let mut n=0;let mut old=[0;512];
+        for i in 0..stage.len{
+            let page=stage.pages[i];
+            stage.source.read_raw(page.lba,1,&mut old).map_err(|_|Error::Io)?;
+            if page.bytes==old{continue;}
+            if !fixture_life_write_allowed(NVME_EXT2_FIRST+page.lba){return Err(Error::Unsupported);}
+            stage.pages[n]=page;n+=1;
+        }
+        if n==0{return Err(Error::Unsupported);}
+        // Detach the checked overlay, releasing its exclusive disk borrow.
+        // The journal consumes only these final sectors, not the dummy source.
+        (Scratch{source:DoubleFixture{fault:0},pages:stage.pages,len:n,limit:STAGE_SECTORS,aborted:false},count)
+    };
+    serial::write("ZEROOS_P3_REPEAT_STAGED OPS=");serial::number(count as u64);serial::write(" SECTORS=");serial::number(stage.len as u64);serial::line("");
+    sector_journal::commit(disk,&stage)?;
+    Ok(count)
+}
 #[inline(never)]
 pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
     if !(2..=512).contains(&payload.len()) || initial_len==0 || initial_len>=payload.len(){return Err(Error::Unsupported);}

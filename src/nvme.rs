@@ -1147,6 +1147,20 @@ impl Runtime {
         }
         result
     }
+    pub(crate) fn ext2_repeat_admit(&mut self)->bool{
+        // A separate read-only session admits only the canonical previously
+        // persisted diagnostic endpoint. Do not quiesce the controller yet.
+        let result=self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_binary_cold(disk));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        serial::line("ZEROOS_P3_REPEAT_ADMITTED");true
+    }
+    pub(crate) fn ext2_repeat_mutation<'a>(&mut self,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,crate::vfs::Error>{
+        let result=self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_repeat(disk,ops));
+        if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){
+            self.invalidate_cache();self.failed=true;
+        }
+        result
+    }
     pub(crate) fn ext2_binary_mutation(&mut self,payload:&[u8],initial_len:usize)->bool{
         if self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary(disk,payload,initial_len)).is_err(){
             self.invalidate_cache();self.failed=true;return false;

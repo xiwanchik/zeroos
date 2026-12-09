@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool,binary:bool,batch:bool}
+struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool,binary:bool,batch:bool,repeat:bool,repeat_seq:u64,repeat_next:u64,repeat_fd:Option<UserFile>,repeat_writes:u8,repeat_batches:u8}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false,batch:false}}
+    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false,batch:false,repeat:false,repeat_seq:1,repeat_next:1,repeat_fd:None,repeat_writes:0,repeat_batches:0}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -832,11 +832,90 @@ fn serve_batch_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u8
         Err(E::ReadOnly)=>-30,Err(E::Unsupported)=>-95,_=>-5,
     }
 }
+// Separate exclusive repeat capability. A namespace transaction is
+// forbidden while a writable descriptor is open, so path-based descriptors
+// cannot silently refer to a replacement inode. IDs never repeat in a task.
+// Data writes are individually durable and offsets advance only on success.
+fn serve_repeat_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u8;64],storage:&mut crate::nvme::Runtime)->i64{
+    use crate::vfs::{Error as E,Mutation,MutationBatch,BATCH_BYTES};
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    let (op,id,ptr,len)=(word(0),word(8),word(16),word(24));
+    if word(32)!=0 || raw[40..].iter().any(|&b|b!=0){return -22;}
+    let errno=|e|match e{
+        E::Full=>-28,E::Missing=>-2,E::Path|E::Buffer=>-22,E::Handle=>-9,
+        E::ReadOnly=>-30,E::Mount|E::Unsupported=>-95,_=>-5,
+    };
+    if op==17{
+        if plan.repeat_fd.is_some(){return -16;}
+        if id<plan.repeat_seq{return -1;}
+        if id!=plan.repeat_seq || !(4..=BATCH_BYTES as u64).contains(&len){return -22;}
+        let Some(source)=file_stack_alias(space,ptr,len) else{return -14;};
+        let mut bytes=[0u8;BATCH_BYTES];
+        for (i,b) in bytes[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((source+i as u64) as *const u8)};}
+        let Ok(batch)=MutationBatch::parse(&bytes[..len as usize]) else{return -22;};
+        let Some(next)=id.checked_add(1) else{return -22;};
+        // Consume a validated request even when its staging fails. A busy
+        // descriptor or malformed request never consumes the sequence.
+        plan.repeat_seq=next;
+        return match storage.ext2_repeat_mutation(batch.operations()){
+            Ok(n) if n==batch.len()=>{plan.committed=true;plan.repeat_batches=plan.repeat_batches.saturating_add(1);n as i64},
+            Err(e)=>errno(e),_=>-5,
+        };
+    }
+    if op==18{
+        if id!=0 || !(1..=40).contains(&len){return -22;}
+        if plan.repeat_fd.is_some(){return -24;}
+        let Some(source)=file_stack_alias(space,ptr,len) else{return -14;};
+        let mut name=[0u8;40];
+        for (i,b) in name[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((source+i as u64) as *const u8)};}
+        let Ok(path)=core::str::from_utf8(&name[..len as usize]) else{return -22;};
+        let Ok((mount,_))=crate::vfs::split_user(path) else{return -22;};
+        if mount!="ext2"{return -30;}
+        let size=match storage.user_file_at(path,false,0,&mut []){Ok(n)=>n,Err(e)=>return errno(e)};
+        let next=plan.repeat_next;
+        let Some(after)=next.checked_add(1).filter(|n|*n<=i64::MAX as u64) else{return -24;};
+        plan.repeat_fd=Some(UserFile{id:next,path:name,len:len as usize,size,offset:0});plan.repeat_next=after;
+        return next as i64;
+    }
+    if !matches!(op,19..=22){return -38;}
+    let Some(fd)=plan.repeat_fd.filter(|f|f.id==id) else{return -9;};
+    if op==20{
+        if len!=0 || ptr>fd.size{return -22;}
+        plan.repeat_fd.as_mut().unwrap().offset=ptr;return 0;
+    }
+    if op==21{
+        if ptr!=0 || len!=0{return -22;}
+        plan.repeat_fd=None;return 0;
+    }
+    if !(1..=512).contains(&len){return -22;}
+    let Some(alias)=file_stack_alias(space,ptr,len) else{return -14;};
+    let Ok(path)=core::str::from_utf8(&fd.path[..fd.len]) else{return -5;};
+    let Ok((_,relative))=crate::vfs::split_user(path) else{return -5;};
+    let mut data=[0u8;512];
+    if op==19{
+        let Some(end)=fd.offset.checked_add(len) else{return -22;};
+        for (i,b) in data[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+        return match storage.ext2_repeat_mutation(core::iter::once(Mutation::Write(relative,fd.offset,&data[..len as usize]))){
+            Ok(1)=>{let f=plan.repeat_fd.as_mut().unwrap();f.offset=end;f.size=f.size.max(end);plan.committed=true;plan.repeat_writes=plan.repeat_writes.saturating_add(1);len as i64},
+            Err(e)=>errno(e),_=>-5,
+        };
+    }
+    let count=fd.size.saturating_sub(fd.offset).min(len);
+    if count==0{return 0;}
+    match storage.user_file_at(path,true,fd.offset,&mut data[..count as usize]){
+        Ok(n) if n==count=>{
+            for (i,&b) in data[..n as usize].iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
+            plan.repeat_fd.as_mut().unwrap().offset=fd.offset+n;n as i64
+        },
+        Err(e)=>errno(e),_=>-5,
+    }
+}
 fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
     if plan.consumed {return -1;}
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
     let mut raw=[0u8;64];
     for (i,b) in raw.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    if plan.repeat{return serve_repeat_mutation(space,plan,&raw,storage);}
     if plan.batch{return serve_batch_mutation(space,plan,&raw,storage);}
     if plan.binary{return serve_binary_mutation(space,plan,&raw,storage);}
     let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
@@ -1146,6 +1225,25 @@ impl TaskTable {
         let mut plan=MutationPlan::new();plan.batch=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
     }
+    pub(crate) fn spawn_file_mutation_repeat(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+        self.guard();
+        if self.slots.iter().any(Option::is_some){return None;}
+        const CODE:&[u8;1572]=include_bytes!("../apps/file_mutation_repeat.bin");
+        let template=crate::elf::HELLO;
+        if crate::elf::parse(template).is_none() || template.len()<4096
+            || u64::from_le_bytes(template[32..40].try_into().ok()?)!=64{return None;}
+        let mut raw=[0u8;4096+1572];
+        raw[..4096].copy_from_slice(&template[..4096]);
+        raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
+        raw[40..48].fill(0);raw[58..64].fill(0);
+        let size=(CODE.len() as u64).to_le_bytes();
+        raw[96..104].copy_from_slice(&size);raw[104..112].copy_from_slice(&size);
+        raw[4096..].copy_from_slice(CODE);
+        let pid=self.spawn_runtime_elf(frames,&raw)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        let mut plan=MutationPlan::new();plan.repeat=true;
+        t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
+    }
     // Add a distinct read-only task to the admitted binary writer. The
     // writer remains the only holder of the mutation capability.
     pub(crate) fn spawn_mixed_file_reader(&mut self,frames:&mut crate::allocator::Frames,writer:u64)->Option<u64>{
@@ -1204,7 +1302,7 @@ impl TaskTable {
         self.guard();
         let Some(t)=self.slots.iter().flatten().find(|t|t.process.pid==pid && t.file_probe) else {return Some(false);};
         if t.owner.is_some() || !finished(t.process.state) {return None;}
-        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation.as_ref().map_or(true,|p|p.committed))
+        Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation.as_ref().map_or(true,|p|p.committed && (!p.repeat || (p.repeat_fd.is_none() && p.repeat_batches==2 && p.repeat_writes==2 && p.repeat_seq==4 && p.repeat_next==4))))
     }
     pub(crate) fn io_wait_request(&self)->Option<(u64,u64)> {
         self.guard();

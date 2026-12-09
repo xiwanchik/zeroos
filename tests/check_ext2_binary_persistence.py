@@ -393,7 +393,7 @@ def batch_contract():
     ordered(h,('file_stack_alias(space,word(16),len)','read_volatile','MutationBatch::parse(&bytes[..len as usize])','plan.consumed=true','storage.ext2_batch_mutation(&batch)','plan.committed=true'))
     assert 'if plan.consumed {return -1;}' in u and 'if plan.batch{return serve_batch_mutation' in u
     assert 'if at!=raw.len()' in v and 'valid_relative(a)' in v and 'offset.checked_add(data as u64)' in v
-    h=e.split('fn commit_fixture_batch<',1)[1].split('fn commit_fixture_binary<',1)[0]
+    h=e.split('fn commit_fixture_batch<',1)[1].split('fn commit_fixture_repeat',1)[0]
     ordered(h,('intent_nvme_admit(disk)?;compare_disk(disk,None)?','for op in batch.operations(){stage.apply_mutation(op)?;}','if stage.aborted','fixture_life_write_allowed(NVME_EXT2_FIRST+p.lba)','sector_journal::commit(disk,&stage)?'))
     assert 'write_blocks' not in h
     ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();s=(ROOT/'smoke.ps1').read_text()
@@ -415,4 +415,46 @@ def batch_contract():
     assert '30000+1000*[int]$lane' in ps and 'Get-ZeroRecoveryPort' in ps
     assert '[switch]$BatchPersistence' in q and 'persistbatchwrite' in (ROOT/'src/terminal.rs').read_text()
     print('PASS: independently rebuilt CPL3 batch client, actual request payload, full preflight and host coverage contracts (static)')
-if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract()
+def repeat_contract():
+    source=ROOT/'apps/file_mutation_repeat.S';code=(ROOT/'apps/file_mutation_repeat.bin').read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'repeat.o';out=Path(td)/'repeat.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
+        assert out.read_bytes()==code and len(code)==1572
+    requests=[tuple(map(int,row)) for row in re.findall(r'(?m)^ send (\d+),(\d+),(\d+),(-?\d+)$',source.read_text())]
+    assert len(requests)==23 and [r[3] for r in requests]==[-28,1,0,-1,1,-2,2,-16,-9,-14,-22,4,0,4,0,4,0,4,0,-9,1,3,0]
+    assert [(r[0],r[1]) for r in requests if r[0]==17]==[(17,1),(17,1),(17,2),(17,3),(17,3)]
+    def ordered(src,tokens):
+        pos=0
+        for token in tokens:pos=src.index(token,pos)+len(token)
+    u=(ROOT/'src/user.rs').read_text();e=(ROOT/'src/ext2.rs').read_text()
+    h=u.split('fn serve_repeat_mutation(',1)[1].split('fn serve_mutation_request(',1)[0]
+    ordered(h,('if plan.repeat_fd.is_some(){return -16;}','if id<plan.repeat_seq{return -1;}','MutationBatch::parse','plan.repeat_seq=next','storage.ext2_repeat_mutation(batch.operations())'))
+    ordered(h,('file_stack_alias(space,ptr,len)','Mutation::Write(relative,fd.offset','f.offset=end'))
+    assert 'ptr>fd.size' in h and 'plan.repeat_fd=None' in h and 'if mount!="ext2"' in h
+    h=e.split('fn commit_fixture_repeat',1)[1].split('fn commit_fixture_binary<',1)[0]
+    ordered(h,('intent_nvme_admit(disk)?','current!=&raw[at..at+512]','Scratch::with_source','fs.audit_ownership()?','stage.apply_mutation(op)?','fs.audit_ownership()?','stage.source.read_raw','if page.bytes==old','fixture_life_write_allowed(NVME_EXT2_FIRST+page.lba)','sector_journal::commit(disk,&stage)?'))
+    assert 'write_blocks' not in h
+    # Independent endpoint model: rename and overwrite affect exactly one
+    # directory/data sector each. Reversing both restores the pinned image.
+    base=BASE.read_bytes();old,_=model();result=bytearray(old);data=payload()
+    struct.pack_into('<I',result,4*4096+14*128+4,len(data))
+    result[255*4096:256*4096]=data.ljust(4096,b'\0')
+    original=bytes(result);at=254*4096+24
+    assert result[at+8:at+17]==b'saved.bin'
+    result[at+8:at+17]=b'other.bin'
+    assert [i for i in range(2048) if result[i*512:(i+1)*512]!=original[i*512:(i+1)*512]]==[2032]
+    renamed=bytes(result);result[255*4096:255*4096+4]=bytes.fromhex('11223344')
+    assert [i for i in range(2048) if result[i*512:(i+1)*512]!=renamed[i*512:(i+1)*512]]==[2040]
+    result[255*4096:255*4096+4]=data[:4];assert result==renamed
+    result[at+8:at+17]=b'saved.bin';assert result==original
+    ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
+    assert "Assert-Report $matrix 'persistence-batch' @('write','update','read')" in ci
+    assert "Assert-ZeroRepeatMutationLog $evidence $spec" in ps and "if ($phase -ne 'write')" in ps
+    assert 'Repeat exact sector readback' in ps and 'Repeat failed transaction stop evidence' in ps
+    assert "($PersistencePhase -eq 'update')" in q
+    assert '-RuntimeOnly:$PreparedEfi' in (ROOT/'start.ps1').read_text()
+    assert 'if (-not $RuntimeOnly)' in (ROOT/'setup.ps1').read_text()
+    print('PASS: independent repeat client, exact intermediate sector deltas, sequence/handle rules and three-boot integration (static)')
+if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract()

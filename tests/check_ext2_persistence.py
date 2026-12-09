@@ -81,7 +81,7 @@ def source_contract():
     assert 'EXT2_LIFE_WRITE_TARGET' not in read and 'EXT2_LIFE_REOPEN_TARGET,false,false' in read and 'self.quiesce().is_ok()' in read
     assert 'Command::PersistWrite | Command::PersistRead' in t and 'let write=cmd==Command::PersistWrite' in t
     for marker in WRITE+END+START:assert marker in p,marker
-    assert "foreach ($phase in @('write','read'))" in p and p.count('New-ZeroFlash -Pair $Pair')==1
+    assert "$phases=if ($Batch){@('write','update','read')}else{@('write','read')}" in p and 'foreach ($phase in $phases)' in p and p.count('New-ZeroFlash -Pair $Pair')==1
     assert "$flash.Nvme.Replace('snapshot=on','snapshot=off')" in p
     assert '$proc.WaitForExit(15000)' in p and 'Get-FileHash -LiteralPath $private' in p
     # Fix1: preserve the actual Process handle until exit, fail closed on all

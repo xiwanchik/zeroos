@@ -167,6 +167,53 @@ function Assert-ZeroBatchMutationLog([string]$Data,[string]$Phase){
     if ($rows[4].Index -ge $staged[0].Index -or $blocks[4].Index -ge $staged[0].Index -or $staged[0].Index -ge $cleared[0].Index -or $cleared[0].Index -ge $stop[0].Index -or $stop[0].Index -ge $rows[5].Index){throw 'Batch commit ordering'}
     if ($rows[7].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[8].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[6].Index -or $exit[0].Index -ge $cold[0].Index -or $cold[0].Index -ge $rows[7].Index){throw 'Batch cleanup/readback ordering'}
 }
+function Assert-ZeroRepeatMutationLog([string]$Data,$Spec){
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_MIX_|ZEROOS_P3_EXT2_BINARY_STAGED'){throw 'Repeat guest failure or wrong protocol'}
+    $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+    if ($rows.Count -ne 26){throw 'Repeat request evidence count'}
+    $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
+    if (-not $begin.Success){throw 'Repeat admission'}
+    $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value
+    $admit=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_REPEAT_ADMITTED\r?$'))
+    $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    $exit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: 77\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    $stage=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_REPEAT_STAGED OPS=1 SECTORS=1\r?$'))
+    $prepared=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED\r?$'))
+    $records=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_SECTOR_JOURNAL_RECORDS=1\r?$'))
+    $flush=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=1\r?$'))
+    $clear=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED\r?$'))
+    $stop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK\r?$'))
+    $dma=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: [1-9][0-9]{3,}\r?$'))
+    $cold=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_COLD_OK BYTES=404 FNV32=4046591636\r?$'))
+    $done=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$'))
+    if ($admit.Count -ne 1 -or $blocks.Count -ne 23 -or $exit.Count -ne 1 -or $cold.Count -ne 2 -or $done.Count -ne 1 -or $cold[0].Index -ge $admit[0].Index -or $admit[0].Index -ge $rows[0].Index){throw 'Repeat admission/task evidence'}
+    foreach($group in @($stage.Count,$prepared.Count,$records.Count,$flush.Count,$clear.Count)){if ($group -ne 4){throw 'Repeat durable transaction count'}}
+    # The ENOSPC transaction stops the controller but must not publish
+    # a journal. Four later successful sessions each commit exactly one sector.
+    if ($stop.Count -ne 5 -or $dma.Count -ne 5 -or $blocks[0].Index -ge $dma[0].Index -or $dma[0].Index -ge $stop[0].Index -or $stop[0].Index -ge $rows[1].Index){throw 'Repeat failed transaction stop evidence'}
+    $want=@('-28','1','0','-1','1','-2','2','-16','-9','-14','-22','4','0','4','0','4','0','4','0','-9','1','3','0')
+    [UInt64]$last=0
+    for ($i=0;$i -lt 23;$i++){
+        $value=if ([long]$want[$i] -lt 0){[string]([decimal][UInt64]::MaxValue+[decimal]1+[decimal]$want[$i])}else{$want[$i]}
+        $m=[regex]::Match($rows[$i+1].Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$value+'$'))
+        [UInt64]$token=0
+        if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $last -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw "Repeat request $i"}
+        $last=$token
+    }
+    $commits=@(4,11,15,20)
+    for($i=0;$i -lt 4;$i++){
+        $request=$commits[$i];$j=$i+1
+        $order=@($blocks[$request].Index,$stage[$i].Index,$prepared[$i].Index,$records[$i].Index,$flush[$i].Index,$clear[$i].Index,$dma[$j].Index,$stop[$j].Index,$rows[$request+1].Index)
+        for($k=1;$k -lt $order.Count;$k++){if ($order[$k] -le $order[$k-1]){throw 'Repeat transaction order'}}
+    }
+    if ($rows[24].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[25].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[23].Index -or $exit[0].Index -ge $cold[1].Index -or $cold[1].Index -ge $rows[24].Index -or $rows[25].Index -ge $done[0].Index){throw 'Repeat cleanup/readback ordering'}
+    # Independently pin every exported sector at admission and final reopen.
+    foreach($sector in $Spec.sectors){
+        $hits=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR LBA='+$sector.lba+' HEX='+$sector.hex+'\r?$')))
+        if ($hits.Count -ne 2 -or $hits[0].Index -ge $admit[0].Index -or $hits[1].Index -le $exit[0].Index -or $hits[1].Index -ge $cold[1].Index){throw 'Repeat exact sector readback'}
+    }
+    if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_DISK_SECTOR ').Count -ne 22){throw 'Repeat extra sector evidence'}
+}
 function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[switch]$Binary,[switch]$Batch) {
     if ($Binary -and $Batch){throw 'Conflicting persistence modes'}
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
@@ -189,9 +236,10 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[s
         # Only the private copy uses snapshot=off; normal FULL remains snapshot=on.
         if ($flash.Nvme -cne "if=none,id=zero_nvme,format=raw,snapshot=on,file=$private") { throw 'Unexpected private drive configuration' }
         $drive=$flash.Nvme.Replace('snapshot=on','snapshot=off')
-        foreach ($phase in @('write','read')) {
+        $phases=if ($Batch){@('write','update','read')}else{@('write','read')}
+        foreach ($phase in $phases) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
-            if ($phase -eq 'read') { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
+            if ($phase -ne 'write') { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
             $name="$caseName-$phase"; $log="logs/$name.serial.log"; $err="logs/$name.stderr.log"; $out="logs/$name.stdout.log"
             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
             $listener.Start()
@@ -232,10 +280,13 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[s
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Persistence $phase QEMU stderr is not empty" }
             $evidence=[string](Get-Content -LiteralPath $log -Raw)
-            if ($Binary -or $Batch){Assert-ZeroPersistenceLog $evidence $phase $spec -Journal}
-            else {Assert-ZeroPersistenceLog $evidence $phase $spec}
-            if ($Batch){Assert-ZeroBatchMutationLog $evidence $phase}
-            elseif ($Binary){Assert-ZeroBinaryMutationLog $evidence $phase}else{Assert-ZeroUserMutationLog $evidence $phase}
+            if ($phase -eq 'update'){Assert-ZeroRepeatMutationLog $evidence $spec}
+            else {
+                if ($Binary -or $Batch){Assert-ZeroPersistenceLog $evidence $phase $spec -Journal}
+                else {Assert-ZeroPersistenceLog $evidence $phase $spec}
+                if ($Batch){Assert-ZeroBatchMutationLog $evidence $phase}
+                elseif ($Binary){Assert-ZeroBinaryMutationLog $evidence $phase}else{Assert-ZeroUserMutationLog $evidence $phase}
+            }
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $expected.result_disk_sha256) { throw "Persistence $phase full disk SHA256 mismatch: $hash" }
             @("${phase}_disk_sha256=$hash","${phase}_status=PASS") | Add-Content -LiteralPath $report

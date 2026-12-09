@@ -1140,7 +1140,7 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS'){
 Write-Host "BINARY PERSISTENCE $binaryPersistenceStatus"
 $batchPersistenceStatus='SKIPPED'
 Remove-Item -LiteralPath 'logs/persistence-batch-result.txt' -ErrorAction SilentlyContinue
-foreach ($phase in @('write','read')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/persistence-batch-$phase.$suffix" -ErrorAction SilentlyContinue}}
+foreach ($phase in @('write','update','read')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/persistence-batch-$phase.$suffix" -ErrorAction SilentlyContinue}}
 if ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -eq 'PASS'){
     try {Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout -Batch;$batchPersistenceStatus='PASS'}
     catch {$batchPersistenceStatus='FAIL';Write-Host ('BATCH PERSISTENCE FAIL: '+$_.Exception.Message)}
