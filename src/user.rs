@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;14],len:usize,data:[u8;24],consumed:bool,committed:bool}
+struct MutationPlan {steps:[u8;14],len:usize,data:[u8;24],copy_data:[u8;512],copy_len:usize,consumed:bool,committed:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;14],len:0,data:[0;24],consumed:false,committed:false}}
+    const fn new()->Self{Self{steps:[0;14],len:0,data:[0;24],copy_data:[0;512],copy_len:0,consumed:false,committed:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -813,7 +813,17 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
             (9,b"work/draft.bin",0),(10,b"work/draft.bin",2)];
         let Some(&(expected,path,arg))=COMMANDS.get(plan.len) else{return -22;};
         if op!=expected || word(8)!=arg || word(32)!=path.len() as u64 || &raw[40..40+path.len()]!=path {return -22;}
-        if op==9 {
+        if op==9 && plan.len==7 {
+            // Copy source is independently supplied data, not the fixed
+            // persistence payload. Retain bytes, never a user pointer.
+            let count=word(24);
+            if !(1..=512).contains(&count){return -22;}
+            let Some(source)=file_stack_alias(space,word(16),count) else{return -14;};
+            for (i,b) in plan.copy_data[..count as usize].iter_mut().enumerate(){
+                *b=unsafe {read_volatile((source+i as u64) as *const u8)};
+            }
+            plan.copy_len=count as usize;
+        }else if op==9 {
             if word(24)!=PAYLOAD.len() as u64 {return -22;}
             let Some(source)=file_stack_alias(space,word(16),word(24)) else{return -14;};
             let mut data=[0u8;24];
@@ -828,10 +838,10 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
     let Some(source)=file_stack_alias(space,word(16),word(24)) else {return -14;};
     let mut payload=[0u8;24];
     for (i,b) in payload.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
-    if payload.as_slice()!=PAYLOAD || plan.len!=plan.steps.len() || plan.data!=payload {return -22;}
+    if payload.as_slice()!=PAYLOAD || plan.len!=plan.steps.len() || plan.data!=payload || !(1..=512).contains(&plan.copy_len) {return -22;}
     // Consume before any DMA, even on failure. Mark committed only after readback.
     plan.consumed=true;
-    if !storage.ext2_user_mutation(&plan.data,&plan.steps) {return -5;}
+    if !storage.ext2_user_mutation(&plan.data,&plan.steps,&plan.copy_data[..plan.copy_len]) {return -5;}
     plan.committed=true;PAYLOAD.len() as i64
 }
 fn finished(s: ProcessState) -> bool { matches!(s, ProcessState::Exited | ProcessState::Faulted | ProcessState::Cancelled) }

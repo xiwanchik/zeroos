@@ -783,10 +783,10 @@ fn lifecycle_stage(stage:&mut Scratch)->Result<(),Error>{
     lifecycle_stage_payload(stage,b"ZeroOS lifecycle payload")
 }
 fn lifecycle_stage_payload(stage:&mut Scratch,payload:&[u8])->Result<(),Error>{
-    lifecycle_stage_plan(stage,payload,&LIFE_USER_STEPS)
+    lifecycle_stage_plan(stage,payload,&LIFE_USER_STEPS,&[])
 }
-fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8])->Result<(),Error>{
-    stage.life_transaction_plan(payload,steps)?;
+fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8],copy_data:&[u8])->Result<(),Error>{
+    stage.life_transaction_plan(payload,steps,copy_data)?;
     let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
     let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
     if stage.pages[..stage.len].iter().filter(|p|changed(p)).count()!=LIFE_WRITE_ORDER.len()
@@ -800,16 +800,22 @@ pub(crate) fn commit_fixture_lifecycle<Bk:crate::block::WriteBackend>(disk:&mut 
 }
 #[inline(never)]
 pub(crate) fn commit_fixture_lifecycle_payload<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
-    commit_fixture_lifecycle_plan(disk,payload,&LIFE_USER_STEPS)
+    commit_fixture_lifecycle_plan(disk,payload,&LIFE_USER_STEPS,&[])
 }
 #[inline(never)]
-pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],steps:&[u8])->Result<(),Error>{
+pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],steps:&[u8],copy_data:&[u8])->Result<(),Error>{
     if payload!=b"ZeroOS lifecycle payload" {return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
-    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps)?;
-    if steps==LIFE_COPY_STEPS {serial::line("ZEROOS_P3_EXT2_COPY_OK BYTES=24 REJECTS=7 INDEPENDENT=1");}
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_plan(&mut stage,payload,steps,copy_data)?;
+    if steps==LIFE_COPY_STEPS {
+        // life_sequence compared every byte of both files to this retained
+        // snapshot, including destination readback after deleting the source.
+        let hash=copy_data.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
+        serial::write("ZEROOS_P3_EXT2_COPY_OK BYTES=");serial::number(copy_data.len() as u64);
+        serial::write(" FNV32=");serial::number(u64::from(hash));serial::line(" REJECTS=7 INDEPENDENT=1");
+    }
     // Reject writes outside the specific lifecycle allowlist before any DMA.
     let guard=[0u8;512];
     for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190]{

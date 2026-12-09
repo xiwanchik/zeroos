@@ -139,7 +139,7 @@ impl Scratch{
         if self.life_check()?!=plan{return Err(Error::Format);}Ok(())
     }
     fn life_payload(&mut self,path:&str,data:&[u8])->Result<(),Error>{
-        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;let mut out=[0u8;64];
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;let mut out=[0u8;512];
         if data.len()>out.len() || fs.stat_file(path)!=Ok(data.len() as u64) || fs.read_range(path,0,&mut out)!=Ok(data.len()) || out[..data.len()]!=*data{return Err(Error::Format);}Ok(())
     }
     fn life_missing(&mut self,path:&str)->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
@@ -150,13 +150,14 @@ impl Scratch{
         self.life_transaction_payload(b"ZeroOS lifecycle payload")
     }
     pub(super) fn life_transaction_payload(&mut self,data:&[u8])->Result<(),Error>{
-        self.life_transaction_plan(data,&LIFE_USER_STEPS)
+        self.life_transaction_plan(data,&LIFE_USER_STEPS,&[])
     }
-    pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
+    pub(super) fn life_transaction_plan(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8])->Result<(),Error>{
         if self.len!=0 || data!=b"ZeroOS lifecycle payload" || (steps!=LIFE_USER_STEPS && steps!=LIFE_COPY_STEPS) {return Err(Error::Unsupported);}
-        let r=self.life_sequence(data,steps);if r.is_err(){self.len=0;}r
+        if (steps==LIFE_USER_STEPS && !copy_data.is_empty()) || (steps==LIFE_COPY_STEPS && !(1..=512).contains(&copy_data.len())) {return Err(Error::Unsupported);}
+        let r=self.life_sequence(data,steps,copy_data);if r.is_err(){self.len=0;}r
     }
-    fn life_sequence(&mut self,data:&[u8],steps:&[u8])->Result<(),Error>{
+    fn life_sequence(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8])->Result<(),Error>{
         let mut commands=steps.iter().copied();
         let mut take=|op|if commands.next()==Some(op){Ok(())}else{Err(Error::Format)};
         let original=self.life_check()?;take(8)?;let dir=self.life_create(2,"work",true,&[])?;if dir!=14{return Err(Error::Format);}
@@ -176,8 +177,8 @@ impl Scratch{
         // Only the extended CPL3 plan exercises copy. Both free blocks are
         // available here; the old namespace sequence and final image stay intact.
         if steps==LIFE_COPY_STEPS {
-            take(9)?;let source=self.life_create(2,"copy-source.bin",false,data)?;
-            self.life_payload("copy-source.bin",data)?;
+            take(9)?;let source=self.life_create(2,"copy-source.bin",false,copy_data)?;
+            self.life_payload("copy-source.bin",copy_data)?;
             let before=self.life_check()?;let len=self.len;
             if self.life_copy("copy-missing.bin",2,"copy-target.bin")!=Err(Error::Missing)
                 || self.life_copy("games",2,"copy-target.bin")!=Err(Error::Unsupported)
@@ -186,16 +187,16 @@ impl Scratch{
                 || self.life_copy("copy-source.bin",2,"..")!=Err(Error::Path)
                 || self.life_copy("copy-source.bin",2,"copy-source.bin")!=Err(Error::Unsupported)
                 || self.len!=len || self.life_check()?!=before{return Err(Error::Format);}
-            self.life_payload("copy-source.bin",data)?;
+            self.life_payload("copy-source.bin",copy_data)?;
             take(14)?;let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
             if source!=14 || target!=15{return Err(Error::Format);}
-            self.life_payload("copy-source.bin",data)?;self.life_payload("copy-target.bin",data)?;
+            self.life_payload("copy-source.bin",copy_data)?;self.life_payload("copy-target.bin",copy_data)?;
             let full=self.life_check()?;let len=self.len;
             if full.blocks.iter().any(|&b|b)
                 || self.life_copy("copy-source.bin",2,"copy-extra.bin")!=Err(Error::Full)
                 || self.len!=len || self.life_check()?!=full{return Err(Error::Format);}
             take(11)?;self.life_unlink(2,"copy-source.bin",false)?;
-            self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?;
+            self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",copy_data)?;
             take(11)?;self.life_unlink(2,"copy-target.bin",false)?;
             self.life_missing("copy-target.bin")?;self.life_missing("copy-extra.bin")?;
             if self.life_check()?!=original{return Err(Error::Format);}

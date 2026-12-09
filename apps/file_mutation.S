@@ -20,12 +20,12 @@
 # Single-use, explicitly authorized fixture transaction. All valid syscall
 # arguments are copied into the private RW stack, not read from RX memory.
 _start:
-    sub rsp,256
+    sub rsp,768
     mov rbx,rsp
     lea r12,[rbx+128]
     mov rdi,rbx
     xor eax,eax
-    mov ecx,32
+    mov ecx,96
     cld
     rep stosq
     mov qword ptr [rbx],7
@@ -68,7 +68,7 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 13, empty, 0, 0, 0, 0
     stage 9, draft, 0, 24, -22, 14
-    # 10-27. Separate user requests queue the namespace operations.
+    # 10-30. Separate user requests queue the namespace operations.
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 1, 0, 0, 14
@@ -78,7 +78,26 @@ _start:
     stage 12, work, 0, 0, 0, 4
     # Copy is a distinct command; source bytes come from the staged file.
     stage 14, copy_source, 3, 0, -22, 15
-    stage 9, copy_source, 0, 24, 0, 15
+    stage 9, copy_source, 0, 0, -22, 15
+    stage 9, copy_source, 0, 513, -22, 15
+    lea r12,[rip+payload]
+    stage 9, copy_source, 0, 512, -14, 15
+    # Non-fixture binary payload; erase the user buffer after queuing.
+    lea r12,[rbx+192]
+    mov rdi,r12
+    mov ecx,512
+    mov al,11
+fill_copy:
+    stosb
+    add al,37
+    dec ecx
+    jnz fill_copy
+    stage 9, copy_source, 0, 512, 0, 15
+    mov rdi,r12
+    xor eax,eax
+    mov ecx,512
+    rep stosb
+    lea r12,[rbx+128]
     stage 14, copy_source, 2, 0, -22, 15
     stage 14, copy_source, 3, 24, -22, 15
     stage 14, copy_target, 3, 0, -22, 15
@@ -88,9 +107,9 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 2, 0, 0, 14
-    # 28. Commit uses the original exact fixture path and payload.
+    # 31. Commit uses the original exact fixture path and payload.
     stage 7, path, 0, 24, 24, 20
-    # 29. Capability consumed; no second disk write.
+    # 32. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77

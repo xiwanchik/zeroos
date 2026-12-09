@@ -6,8 +6,8 @@ from check_ext2_lifecycle import BASE, SPEC
 import json
 ROOT=Path(__file__).resolve().parents[1]
 PREFIX='ZEROOS_P3_USER_MUTATION_'
-COPY='ZEROOS_P3_EXT2_COPY_OK BYTES=24 REJECTS=7 INDEPENDENT=1'
-RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22,0,0,0,0,0,0,0,-22,0,-22,-22,-22,0,0,0,0,0,0,24,-1]
+COPY='ZEROOS_P3_EXT2_COPY_OK BYTES=512 FNV32=2258809285 REJECTS=7 INDEPENDENT=1'
+RESULTS=[-14,-22,-14,-22,-22,-22,0,0,-22,0,0,0,0,0,0,0,-22,-22,-22,-14,0,-22,-22,-22,0,0,0,0,0,0,24,-1]
 
 def valid(text,phase,results=RESULTS):
     commit=len(results)-2
@@ -57,21 +57,32 @@ def static():
     assert 'include_bytes!("../apps/file_mutation.elf")' in user
     assert 'if !matches!(op,0|1|3|4|5|6) {return -38;}' in user
     h=user.split('fn serve_mutation_request(',1)[1].split('fn finished(',1)[0]
-    order=['if plan.consumed','file_stack_alias(space,ptr,64)','if op!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','plan.consumed=true','storage.ext2_user_mutation(&plan.data,&plan.steps)','plan.committed=true']
+    order=['if plan.consumed','file_stack_alias(space,ptr,64)','if op!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','plan.consumed=true','storage.ext2_user_mutation(&plan.data,&plan.steps,&plan.copy_data[..plan.copy_len])','plan.committed=true']
     at=0
     for token in order:at=h.index(token,at)+len(token)
     assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user and 't.file_mutation.as_ref().map_or(true,|p|p.committed)' in user
     assert 'if !diagnostic || storage.async_active()' in terminal and 'tasks.spawn_file_mutation(frames)' in terminal
-    assert 'commit_fixture_lifecycle_plan(disk,payload,steps)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps)' in ext
-    assert 'stage.life_transaction_plan(payload,steps)' in ext and 'self.life_sequence(data,steps)' in life
+    assert 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps,copy_data)' in ext
+    assert 'stage.life_transaction_plan(payload,steps,copy_data)' in ext and 'self.life_sequence(data,steps,copy_data)' in life
     assert 'self.life_create(dir,"draft.bin",false,data)' in life
-    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 32' in ps and '$blocks.Count -ne 29' in ps
+    assert 'Assert-ZeroUserMutationLog $evidence $phase' in ps and '$all.Count -ne 35' in ps and '$blocks.Count -ne 32' in ps
     assert 'op==14' in h and '(14,b"copy-source.bin",3)' in h and 'steps:[u8;14]' in user
     assert 'LIFE_COPY_STEPS:[u8;14]=[8,9,10,11,9,11,12,9,14,11,11,8,9,10]' in ext
     copy=life.split('fn life_copy(',1)[1].split('fn life_rename(',1)[0]
     assert copy.index('fs.stat_file(source)?')<copy.index('fs.read_range(source,0,&mut bytes[..count])?')<copy.index('self.life_create(parent,destination,false,&bytes[..count])')
-    assert 'if source!=14 || target!=15' in life and 'self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?' in life
-    assert 'if steps==LIFE_COPY_STEPS {serial::line("'+COPY+'");}' in ext and COPY in ps
+    assert 'if source!=14 || target!=15' in life and 'self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",copy_data)?' in life
+    assert 'serial::write("ZEROOS_P3_EXT2_COPY_OK BYTES=")' in ext and COPY in ps
+    assert 'copy_data.iter().fold(2166136261u32' in ext
+    assert 'if !(1..=512).contains(&count)' in h and 'plan.copy_len=count as usize' in h
+    assert 'file_stack_alias(space,word(16),count)' in h and 'plan.copy_data[..count as usize].iter_mut()' in h
+    assert 'self.life_create(2,"copy-source.bin",false,copy_data)' in life
+    # Independent reference hash for the guest's non-fixture binary pattern.
+    pattern=bytes((i*37+11)&255 for i in range(512));fnv=2166136261
+    for byte in pattern:fnv=((fnv^byte)*16777619)&0xffffffff
+    assert len(set(pattern))==256 and fnv==2258809285 and f'FNV32={fnv}' in COPY
+    asm=(ROOT/'apps/file_mutation.S').read_text()
+    assert 'mov al,11\nfill_copy:\n    stosb\n    add al,37' in asm
+    assert 'stage 9, copy_source, 0, 512, 0, 15\n    mov rdi,r12\n    xor eax,eax\n    mov ecx,512\n    rep stosb' in asm
     print('PASS: capability, private stack copying, one-shot admission, actual payload propagation, host task evidence (static)')
 
 def model():
