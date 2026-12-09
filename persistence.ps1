@@ -232,7 +232,7 @@ function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites,[bo
     }
     if ([regex]::Matches($Data,('(?m)^ZEROOS_P3_EXT2_'+$prefix+'_')).Count -ne 4){throw "Recovery $Phase unexpected extra evidence"}
 }
-function Assert-ZeroIntentRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites=5) {
+function Assert-ZeroIntentRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites=5,[string]$IntentCorruption='') {
     if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)|ZEROOS_P3_EXT2_PERSIST_|ZEROOS_P3_EXT2_(CUT_|ROLLBACK_)'){throw 'Intent recovery guest failure or wrong path'}
     $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
     if ($CutWrites -notin @(0,5,11)){throw 'Unsupported intent boundary'}
@@ -241,7 +241,10 @@ function Assert-ZeroIntentRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrit
     $restoreWrites=if ($CutWrites -eq 5){7}else{2}
     $markers=if ($Phase -eq 'cut') {@('ZEROOS_P3_EXT2_INTENT_PREPARED BYTES=404',"ZEROOS_P3_EXT2_INTENT_CUT_FUA MASK=$mask WRITES=$($CutWrites+2) FLUSHES=2")} elseif ($Phase -eq 'recover') {@("ZEROOS_P3_EXT2_INTENT_ROLLBACK_OK BEFORE=$mask AFTER=$after WRITES=$restoreWrites FLUSHES=3")} elseif ($Phase -eq 'reject') {@('ZEROOS_P3_EXT2_INTENT_REJECT_OK WRITES=0 FLUSHES=0')} else {throw 'Unsupported intent phase'}
     $patterns+=$markers
-    $patterns+=@('ZEROOS_P3_EXT2_INTENT_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_INTENT_STOP_OK')
+    # The header/data rejection paths must stop before any ext2 scan,
+    # after exactly 67 GPT reads and one/two journal sector reads.
+    $dma=if ($Phase -ne 'reject' -or -not $IntentCorruption){'[1-9][0-9]{3,}'}elseif ($IntentCorruption -eq 'header'){'68'}elseif ($IntentCorruption -eq 'data'){'69'}else{throw 'Unsupported intent corruption evidence'}
+    $patterns+=@("ZEROOS_P3_EXT2_INTENT_DMA: $dma",'ZEROOS_P3_EXT2_INTENT_STOP_OK')
     if ($Phase -ne 'cut'){$patterns+='ZEROOS_P3_QUIESCE_STOP_OK'}
     $ready=if ($Phase -eq 'cut') {'CUT'} elseif ($Phase -eq 'reject') {'REJECT'} else {'ROLLBACK'}
     $patterns+="ZEROOS_P3_EXT2_INTENT_$($ready)_READY"
@@ -381,7 +384,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -in @('recover','reject') -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
-            if ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites}
+            if ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites $IntentCorruption}
             else {Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut) ([bool]$RejectCorruption)}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
             $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} elseif ($BinaryIntent -and $CutWrites -eq 11) {$expected.result_disk_sha256} else {$expected.base_disk_sha256}

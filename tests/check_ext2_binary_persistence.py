@@ -219,15 +219,20 @@ def intent_model():
     assert 'ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED' in ps and 'ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED' in ps
     # Compute independent endpoint and journal-only corruption image oracles.
     original=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
+    binary_expected=json.loads((ROOT/'tests/ext2-binary-persistence-expected.json').read_text())
+    complete=bytearray(original);complete[start:start+len(final)]=final
+    assert sha(complete)==binary_expected['result_disk_sha256']
+    assert sha(original)==binary_expected['base_disk_sha256']
     for count in (0,5,11):
         image=bytearray(original)
         image[8128*512:8130*512]=header+body
         for lba in order[:count]:
             image[start+lba*512:start+(lba+1)*512]=final[lba*512:(lba+1)*512]
-        assert sha(image) not in (expected['base_disk_sha256'],expected['result_disk_sha256'])
+        assert sha(image) not in (binary_expected['base_disk_sha256'],binary_expected['result_disk_sha256'])
         if count in (0,11):
             image[8128*512:8130*512]=bytes(1024)
-            assert sha(image)==(expected['base_disk_sha256'] if count==0 else expected['result_disk_sha256'])
+            assert image==(original if count==0 else complete)
+            assert sha(image)==(binary_expected['base_disk_sha256'] if count==0 else binary_expected['result_disk_sha256'])
         else:
             for sector in (8128,8129):
                 corrupt=bytearray(image);corrupt[sector*512]^=1
@@ -237,8 +242,12 @@ def intent_model():
                 assert sha(corrupt)!=sha(image)
     for count in (0,11):
         assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout {count} -BinaryIntent' in smoke
-    for part in ('header','data'):
+    for part,commands in (('header',68),('data',69)):
         assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption {part}' in smoke
+        assert f"$IntentCorruption -eq '{part}'){{'{commands}'}}" in ps
+    # 3 GPT sectors and 2 tables of 128 entries (32 sectors each).
+    # Bad header is rejected after one additional read, bad payload after two.
+    assert 3+2*(128//4)+1==68 and 3+2*(128//4)+2==69
     print('PASS: independent full disk binary intent cut, endpoint, user commit and corruption oracles')
     mark='ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1'
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
