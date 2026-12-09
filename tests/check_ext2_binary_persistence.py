@@ -365,6 +365,9 @@ def sector_record_model():
     assert 'Wait-Guest \'ZEROOS_P3_SECTOR_COLD_CUT_READY\'' in q
     print('PASS: independent generic sector journal endpoint, corruption, physical gap and DMA oracle')
 def batch_contract():
+    def ordered(src,tokens):
+        pos=0
+        for token in tokens:pos=src.index(token,pos)+len(token)
     source=ROOT/'apps/file_mutation_batch.S';code=(ROOT/'apps/file_mutation_batch.bin').read_bytes()
     with tempfile.TemporaryDirectory() as td:
         obj=Path(td)/'batch.o';out=Path(td)/'batch.bin'

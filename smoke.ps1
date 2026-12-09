@@ -1141,7 +1141,7 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
                 $index=0
                 foreach ($lane in @($lane1,$lane2)){
                     $index++
-                    $jobs+=Start-Job -ArgumentList $PSScriptRoot,$pair,$pinText,$efiHash,$Timeout,$index,$lane.ToString() -ScriptBlock {
+                    $jobs+=Start-Job -ArgumentList $PSScriptRoot,$pair,$pinText,$efiHash,$Timeout,$index,($lane.ToString()) -ScriptBlock {
                         param($root,$pair,$pinText,$efiHash,$Timeout,$index,$laneText)
                         $ErrorActionPreference='Stop';Set-Location -LiteralPath $root
                         $env:ZEROOS_RECOVERY_PORT_LANE=[string]$index
