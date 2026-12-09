@@ -159,7 +159,7 @@ impl WriteBackend for Nvme<'_> {
         let permitted=if self.write_target==EXT2_WRITE_TARGET || self.write_target==EXT2_LIFE_RESET_TARGET{crate::ext2::fixture_write_allowed(lba)}
             else if matches!(self.write_target,EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET){crate::ext2::fixture_life_write_allowed(lba)}
             else if self.write_target==EXT2_INTENT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}
-            else if self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}
+            else if self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_sector_journal_write_allowed(lba)}
             else {lba==self.write_target};
         if self.cache.is_some() || !permitted || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}

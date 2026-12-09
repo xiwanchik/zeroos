@@ -1,0 +1,236 @@
+//! Bounded sector undo journal; old/new bytes, not a compiled fixture recipe.
+//! One exclusive 1 MiB volume and 65 reserved sectors. Whole-sector crash
+//! model; CRC is corruption detection, not authentication or torn-sector repair.
+use super::*;
+const COUNT:usize=32;
+const PART:u64=2048;
+const END:u64=PART+1+2*COUNT as u64;
+const MAGIC:&[u8;8]=b"ZOSSECJ1";
+type Header=[u8;512];
+const CRC_TABLE:[u32;16]=[0,0x1db71064,0x3b6e20c8,0x26d930ac,0x76dc4190,0x6b6b51f4,0x4db26158,0x5005713c,0xedb88320,0xf00f9344,0xd6d6a3e8,0xcb61b38c,0x9b64c2b0,0x86d3d2d4,0xa00ae278,0xbdbdf21c];
+fn update(mut crc:u32,bytes:&[u8])->u32{
+    for &b in bytes{
+        crc^=u32::from(b);
+        crc=(crc>>4)^CRC_TABLE[(crc&15) as usize];
+        crc=(crc>>4)^CRC_TABLE[(crc&15) as usize];
+    }crc
+}
+fn crc(bytes:&[u8])->u32{!update(u32::MAX,bytes)}
+fn put(h:&mut Header,at:usize,n:u32){h[at..at+4].copy_from_slice(&n.to_le_bytes());}
+fn count(h:&Header)->usize{u16at(h,8) as usize}
+fn entry(h:&Header,i:usize)->(u64,u32,u32){
+    let at=20+i*12;(u64::from(u32at(h,at)),u32at(h,at+4),u32at(h,at+8))
+}
+fn full(n:usize)->u32{u32::MAX>>(32-n)}
+fn geometry<Bk:Backend>(disk:&Device<Bk>)->Result<(),Error>{
+    let g=disk.geometry();
+    if g.blocks!=END || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}Ok(())
+}
+fn get<Bk:Backend>(disk:&mut Device<Bk>,lba:u64,dst:&mut [u8])->Result<(),Error>{
+    disk.read_blocks(lba,(dst.len()/512) as u32,dst).map_err(|_|Error::Io)
+}
+fn put_sector<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,lba:u64,src:&[u8])->Result<(),Error>{
+    disk.write_blocks(lba,1,src).map_err(|_|Error::Io)
+}
+fn flush<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{disk.flush().map_err(|_|Error::Io)}
+fn parse(h:&Header)->Result<(),Error>{
+    let n=count(h);
+    if &h[..8]!=MAGIC || !(1..=COUNT).contains(&n) || h[10..12]!=[0;2]
+        || h[20+12*n..508].iter().any(|&b|b!=0) || u32at(h,508)!=crc(&h[..508]){return Err(Error::Format);}
+    for i in 0..n{
+        let lba=entry(h,i).0;
+        if lba>=PART || (i>0 && entry(h,i-1).0>=lba){return Err(Error::Format);}
+    }Ok(())
+}
+fn pair<Bk:Backend>(disk:&mut Device<Bk>,h:&Header,i:usize,buf:&mut [u8;1024])->Result<(),Error>{
+    get(disk,PART+1+2*i as u64,buf)?;
+    let (_,a,b)=entry(h,i);
+    if crc(&buf[..512])!=a || crc(&buf[512..])!=b || buf[..512]==buf[512..]{return Err(Error::Format);}Ok(())
+}
+// Validate every changed and unchanged sector before allowing rollback.
+// Reconstruct both complete endpoint checksums from actual disk + record.
+fn inspect<Bk:Backend>(disk:&mut Device<Bk>)->Result<Option<(Header,u32)>,Error>{
+    geometry(disk)?;
+    let mut h=[0;512];get(disk,PART,&mut h)?;
+    if h==[0;512]{return Ok(None);}
+    parse(&h)?;
+    let mut state=[u32::MAX;2];let mut i=0;let mut mask=0;let mut volume=[0;1024];let mut row=[0;1024];
+    for start in (0..PART).step_by(2){
+        get(disk,start,&mut volume)?;
+        for (k,current) in volume.chunks_exact(512).enumerate(){
+            let lba=start+k as u64;
+            if i<count(&h) && entry(&h,i).0==lba{
+                pair(disk,&h,i,&mut row)?;
+                if current==&row[512..]{mask|=1u32<<i;}
+                else if current!=&row[..512]{return Err(Error::Format);}
+                state[0]=update(state[0],&row[..512]);state[1]=update(state[1],&row[512..]);i+=1;
+            }else{state[0]=update(state[0],current);state[1]=update(state[1],current);}
+        }
+    }
+    if i!=count(&h) || !state[0]!=u32at(&h,12) || !state[1]!=u32at(&h,16){return Err(Error::Format);}
+    Ok(Some((h,mask)))
+}
+fn prepare<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,changes:&[StagedSector])->Result<Header,Error>{
+    geometry(disk)?;
+    if changes.is_empty() || changes.len()>COUNT{return Err(Error::Unsupported);}
+    for (i,p) in changes.iter().enumerate(){
+        if p.lba>=PART || changes[..i].iter().any(|q|q.lba==p.lba){return Err(Error::Format);}
+    }
+    let mut h=[0;512];get(disk,PART,&mut h)?;
+    if h!=[0;512]{return Err(Error::Format);}
+    h[..8].copy_from_slice(MAGIC);
+    let mut state=[u32::MAX;2];let mut i=0;let mut volume=[0;1024];
+    for start in (0..PART).step_by(2){
+        get(disk,start,&mut volume)?;
+        for (k,old) in volume.chunks_exact(512).enumerate(){
+            let lba=start+k as u64;
+            state[0]=update(state[0],old);
+            if let Some(p)=changes.iter().find(|p|p.lba==lba).filter(|p|p.bytes[..]!=*old){
+                let at=20+i*12;put(&mut h,at,lba as u32);put(&mut h,at+4,crc(old));put(&mut h,at+8,crc(&p.bytes));
+                put_sector(disk,PART+1+2*i as u64,old)?;
+                put_sector(disk,PART+2+2*i as u64,&p.bytes)?;
+                state[1]=update(state[1],&p.bytes);i+=1;
+            }else{state[1]=update(state[1],old);}
+        }
+    }
+    if i==0{return Err(Error::Unsupported);}
+    h[8..10].copy_from_slice(&(i as u16).to_le_bytes());
+    put(&mut h,12,!state[0]);put(&mut h,16,!state[1]);let check=crc(&h[..508]);put(&mut h,508,check);
+    // Data records must be durable before the active header is published.
+    flush(disk)?;put_sector(disk,PART,&h)?;flush(disk)?;
+    if inspect(disk)?!=Some((h,0)){return Err(Error::Format);}Ok(h)
+}
+fn apply_prefix<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,h:&Header,n:usize)->Result<(),Error>{
+    if n>count(h){return Err(Error::Format);}
+    let mut row=[0;1024];
+    for i in 0..n{pair(disk,h,i,&mut row)?;put_sector(disk,entry(h,i).0,&row[512..])?;}Ok(())
+}
+fn recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<Option<(u32,u32,usize)>,Error>{
+    let Some((h,before))=inspect(disk)? else{return Ok(None);};
+    let n=count(&h);let after=if before==full(n){before}else{0};
+    let mut row=[0;1024];
+    if before!=after{
+        for i in 0..n{
+            if before&(1u32<<i)!=0{pair(disk,&h,i,&mut row)?;put_sector(disk,entry(&h,i).0,&row[..512])?;}
+        }
+    }
+    flush(disk)?;
+    if inspect(disk)?!=Some((h,after)){return Err(Error::Format);}
+    // Invalidate only after a flushed and verified endpoint. Unpublished
+    // body bytes cannot authorize disk writes.
+    let zero=[0;512];put_sector(disk,PART,&zero)?;flush(disk)?;
+    for i in 0..2*n{put_sector(disk,PART+1+i as u64,&zero)?;}
+    flush(disk)?;
+    let mut header=[0xa5;512];get(disk,PART,&mut header)?;
+    if header!=zero{return Err(Error::Format);}
+    for i in 0..n{get(disk,PART+1+2*i as u64,&mut row)?;if row!=[0;1024]{return Err(Error::Format);}}
+    Ok(Some((before,after,n)))
+}
+// Physical integration is deliberately still restricted to the old eleven
+// filesystem sectors, plus a disjoint 65-sector GPT fixture gap.
+const GAP:u64=110976;
+pub(super) fn allowed(lba:u64)->bool{
+    fixture_life_write_allowed(lba) || (GAP..GAP+END-PART).contains(&lba)
+}
+struct Volume<'a,Bk>{disk:&'a mut Device<Bk>}
+impl<Bk:Backend> Backend for Volume<'_,Bk>{
+    fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=END;g}
+    fn read_raw(&mut self,lba:u64,n:u32,dst:&mut [u8])->Result<(),BlockError>{
+        let physical=if lba<PART && u64::from(n)<=PART-lba{NVME_EXT2_FIRST+lba}
+            else if lba>=PART && lba<END && u64::from(n)<=END-lba{GAP+lba-PART}
+            else{return Err(BlockError::Range);};
+        self.disk.read_blocks(physical,n,dst)
+    }
+}
+impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for Volume<'_,Bk>{
+    fn write_raw(&mut self,lba:u64,n:u32,src:&[u8])->Result<(),BlockError>{
+        let physical=if lba<PART{NVME_EXT2_FIRST+lba}else if lba<END{GAP+lba-PART}else{return Err(BlockError::Range);};
+        if n!=1 || !allowed(physical){return Err(BlockError::Range);}
+        self.disk.write_blocks(physical,n,src)
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{self.disk.flush()}
+}
+#[inline(never)]
+pub(super) fn commit<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<(),Error>{
+    if stage.aborted{return Err(Error::Format);}
+    // Caller has already verified the full fixture and both GPT tables.
+    // Require a virgin journal area; never overwrite an active/unknown record.
+    let mut volume=Device::new(Volume{disk}).map_err(|_|Error::Io)?;
+    let mut buf=[0;1024];
+    for lba in (PART..END).step_by(2){
+        let n=(END-lba).min(2) as usize*512;get(&mut volume,lba,&mut buf[..n])?;
+        if buf[..n].iter().any(|&b|b!=0){return Err(Error::Format);}
+    }
+    let h=prepare(&mut volume,&stage.pages[..stage.len])?;
+    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
+    serial::write("ZEROOS_P3_EXT2_SECTOR_JOURNAL_RECORDS=");serial::number(count(&h) as u64);serial::line("");
+    apply_prefix(&mut volume,&h,count(&h))?;flush(&mut volume)?;
+    serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11");
+    let mask=full(count(&h));
+    if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED");Ok(())
+}
+// Sector-accurate fault model: two actual changed sectors from the ext2
+// overwrite path, outside the old lifecycle allowlist. No physical writes.
+struct Ram<'a>{stage:&'a Scratch,mask:u32,journal:[[u8;512];5],bad:bool,writes:u32,flushes:u32}
+impl Backend for Ram<'_>{
+    fn geometry(&self)->Geometry{Geometry{blocks:END,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,n:u32,dst:&mut [u8])->Result<(),BlockError>{
+        if n==0 || n>2 || lba>=END || u64::from(n)>END-lba || dst.len()!=n as usize*512{return Err(BlockError::Range);}
+        let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+        for (i,out) in dst.chunks_exact_mut(512).enumerate(){
+            let at=lba+i as u64;
+            if at<PART{
+                out.copy_from_slice(&raw[at as usize*512..(at as usize+1)*512]);
+                if let Some((j,p))=self.stage.pages[..self.stage.len].iter().enumerate().find(|(_,p)|p.lba==at){
+                    if self.mask&(1u32<<j)!=0{out.copy_from_slice(&p.bytes);}
+                }
+                if self.bad && at==2047{out[0]^=1;}
+            }else if at<PART+5{out.copy_from_slice(&self.journal[(at-PART) as usize]);}
+            else{out.fill(0);}
+        }Ok(())
+    }
+}
+impl crate::block::WriteBackend for Ram<'_>{
+    fn write_raw(&mut self,lba:u64,n:u32,src:&[u8])->Result<(),BlockError>{
+        if n!=1 || src.len()!=512{return Err(BlockError::Range);}
+        if (PART..PART+5).contains(&lba){self.journal[(lba-PART) as usize].copy_from_slice(src);}
+        else if let Some((i,p))=self.stage.pages[..self.stage.len].iter().enumerate().find(|(_,p)|p.lba==lba){
+            let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let at=lba as usize*512;
+            if src==&raw[at..at+512]{self.mask&=!(1u32<<i);}
+            else if src==p.bytes{self.mask|=1u32<<i;}
+            else{return Err(BlockError::Range);}
+        }else{return Err(BlockError::Range);}
+        self.writes+=1;Ok(())
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{self.flushes+=1;Ok(())}
+}
+#[inline(never)]
+fn probe_inner(stage:&Scratch)->Result<(),Error>{
+    for cut in 0..=2{
+        let mut d=Device::new(Ram{stage,mask:0,journal:[[0;512];5],bad:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        let h=prepare(&mut d,&stage.pages[..stage.len])?;
+        if count(&h)!=2 || (0..2).any(|i|fixture_life_write_allowed(NVME_EXT2_FIRST+entry(&h,i).0)){return Err(Error::Format);}
+        apply_prefix(&mut d,&h,cut)?;
+        // Drop the prepared header from the caller: recovery reads the record.
+        let expected=(1u32<<cut)-1;
+        if recover(&mut d)?!=Some((expected,if cut==2{3}else{0},2)) || recover(&mut d)?.is_some(){return Err(Error::Format);}
+        let r=d.into_inner();if r.journal!=[[0;512];5] || (cut<2 && r.mask!=0){return Err(Error::Format);}
+    }
+    for fault in 0..3{
+        let mut d=Device::new(Ram{stage,mask:0,journal:[[0;512];5],bad:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        let h=prepare(&mut d,&stage.pages[..stage.len])?;apply_prefix(&mut d,&h,1)?;
+        let mut r=d.into_inner();match fault{0=>r.journal[0][0]^=1,1=>r.journal[1][0]^=1,_=>r.bad=true}
+        let (writes,flushes,mask,journal)=(r.writes,r.flushes,r.mask,r.journal);
+        let mut d=Device::new(r).map_err(|_|Error::Io)?;
+        if recover(&mut d)!=Err(Error::Format){return Err(Error::Format);}
+        let r=d.into_inner();if (r.writes,r.flushes,r.mask,r.journal)!=(writes,flushes,mask,journal){return Err(Error::Format);}
+    }Ok(())
+}
+#[inline(never)]
+pub(super) fn probe()->Result<(),Error>{
+    if crc(b"123456789")!=0xcbf43926{return Err(Error::Format);}
+    let mut stage=Scratch::new(STAGE_SECTORS);stage.stage_direct(11,4090,&[0x5a;12])?;
+    probe_inner(&stage)?;
+    serial::line("ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3");Ok(())
+}

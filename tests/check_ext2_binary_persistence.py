@@ -215,12 +215,21 @@ def intent_model():
     assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent' in smoke and 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption' in smoke
     # The actual CPL3 transaction publishes and clears a durable journal.
     user=e.split('fn commit_fixture_binary<',1)[1].split('fn commit_fixture_binary_stage<',1)[0]
-    ordered(user,('compare_disk(disk,None)?','fixture_binary_journal_prepare(disk,payload)?','ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED','commit_fixture_binary_stage(disk,payload,initial_len)?','fixture_binary_journal_finish(disk)?','ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED'))
-    finish=e.split('fn fixture_binary_journal_finish<',1)[1].split('fn fixture_binary_intent_cut<',1)[0]
-    assert 'binary_intent_recover(&mut volume)?' in finish and 'before==after && before!=0' in finish
-    assert 'adapter.writes!=2 || adapter.flushes!=3' in finish
-    assert 'self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}' in n
+    ordered(user,('compare_disk(disk,None)?','commit_fixture_binary_stage(disk,payload,initial_len)'))
+    stage=e.split('fn commit_fixture_binary_stage<',1)[1].split('fn reopen_fixture_binary<',1)[0]
+    ordered(stage,('lifecycle_stage_binary(&mut stage,payload,initial_len)?','sector_journal::commit(disk,&stage)'))
+    j=(ROOT/'src/ext2_journal.rs').read_text()
+    commit=j.split('fn commit<',1)[1].split('struct Ram',1)[0]
+    ordered(commit,('prepare(&mut volume,&stage.pages[..stage.len])?','ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED','apply_prefix(&mut volume,&h,count(&h))?','flush(&mut volume)?','ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH','recover(&mut volume)?!=Some((mask,mask,count(&h)))','ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED'))
+    prepare=j.split('fn prepare<',1)[1].split('fn apply_prefix<',1)[0]
+    ordered(prepare,('put_sector(disk,PART+1+2*i as u64,old)?','put_sector(disk,PART+2+2*i as u64,&p.bytes)?','flush(disk)?;put_sector(disk,PART,&h)?;flush(disk)?','inspect(disk)?!=Some((h,0))'))
+    recovery=j.split('fn recover<',1)[1].split('const GAP:',1)[0]
+    ordered(recovery,('inspect(disk)?','put_sector(disk,entry(&h,i).0,&row[..512])?','flush(disk)?','inspect(disk)?!=Some((h,after))','put_sector(disk,PART,&zero)?;flush(disk)?'))
+    assert 'self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_sector_journal_write_allowed(lba)}' in n
     assert 'ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED' in ps and 'ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED' in ps
+    # Independent byte-record format, full volume checksums, and reserved GPT gap.
+    assert original_gap_is_zero()
+    sector_record_model()
     # Compute independent endpoint and journal-only corruption image oracles.
     original=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
     binary_expected=json.loads((ROOT/'tests/ext2-binary-persistence-expected.json').read_text())
@@ -268,4 +277,58 @@ def intent_model():
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(mark)==1,path
     print(f'PASS: binary intent model {distinct} distinct old/new images, {invalid} single-byte journal corruptions; no NVMe execution')
+def original_gap_is_zero():
+    raw=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
+    first,last=110976,111040
+    assert raw[first*512:(last+1)*512]==bytes(65*512)
+    for at in (512,len(raw)-512):
+        table,count,size=struct.unpack_from('<QII',raw,at+72)
+        for i in range(count):
+            entry=raw[table*512+i*size:table*512+(i+1)*size]
+            if any(entry[:16]):
+                a,b=struct.unpack_from('<QQ',entry,32)
+                assert last<a or first>b
+    return True
+def sector_record_model():
+    base=BASE.read_bytes();final=canonical(payload())
+    changes=[(i,base[i*512:(i+1)*512],final[i*512:(i+1)*512]) for i in range(2048) if base[i*512:(i+1)*512]!=final[i*512:(i+1)*512]]
+    assert len(changes)==11
+    crc=zlib.crc32;header=bytearray(512);header[:8]=b'ZOSSECJ1'
+    struct.pack_into('<H2xII',header,8,len(changes),crc(base),crc(final))
+    for k,(i,a,b) in enumerate(changes):struct.pack_into('<III',header,20+k*12,i,crc(a),crc(b))
+    struct.pack_into('<I',header,508,crc(header[:508]))
+    body=b''.join(a+b for _,a,b in changes)
+    def recover_record(volume,h,data):
+        if h[:8]!=b'ZOSSECJ1' or crc(h[:508])!=struct.unpack_from('<I',h,508)[0]:return None
+        n=struct.unpack_from('<H',h,8)[0]
+        if not 1<=n<=32 or h[10:12]!=bytes(2) or any(h[20+12*n:508]) or len(data)!=1024*n:return None
+        old=bytearray(volume);new=bytearray(volume);previous=-1;mask=0
+        for k in range(n):
+            i,ac,bc=struct.unpack_from('<III',h,20+12*k);a,b=data[k*1024:k*1024+512],data[k*1024+512:(k+1)*1024]
+            if not previous<i<2048 or a==b or (crc(a),crc(b))!=(ac,bc):return None
+            previous=i;cur=volume[i*512:(i+1)*512]
+            if cur==b:mask|=1<<k
+            elif cur!=a:return None
+            old[i*512:(i+1)*512]=a;new[i*512:(i+1)*512]=b
+        if (crc(old),crc(new))!=struct.unpack_from('<II',h,12):return None
+        return bytes(new if mask==(1<<n)-1 else old)
+    for mask in (0,1,31,1023,2047):
+        image=bytearray(base)
+        for k,(i,a,b) in enumerate(changes):
+            if mask&(1<<k):image[i*512:(i+1)*512]=b
+        assert recover_record(image,header,body)==(final if mask==2047 else base)
+    for at in (0,8,20,508):
+        damaged=bytearray(header);damaged[at]^=1;assert recover_record(base,damaged,body) is None
+    damaged=bytearray(body);damaged[512]^=1;assert recover_record(base,header,damaged) is None
+    damaged=bytearray(base);damaged[2047*512]^=1;assert recover_record(damaged,header,body) is None
+    # DMA commands for exact 11-sector physical normal commit:
+    # GPT+base, virgin gap, prepare/readback, apply, recover/clear.
+    inspect=1+1024+11
+    prepare=1+1024+22+3+inspect
+    recover=inspect+1+inspect+1+1+22+1+1+11
+    assert 67+1024+33+prepare+23+recover==5343
+    assert 'ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: 5343' in (ROOT/'persistence.ps1').read_text()
+    for path in ('src/ext2_journal.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
+        assert (ROOT/path).read_text().count('ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3')==1,path
+    print('PASS: independent generic sector journal endpoint, corruption, physical gap and DMA oracle')
 if __name__=='__main__':model_binary();static();cold_model();intent_model()

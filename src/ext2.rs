@@ -3,6 +3,9 @@
 use crate::{block::{Backend,Device,Geometry,Error as BlockError},vfs::{Error,DirEntry,Filesystem,Vfs},serial};
 #[path="ext2_lifecycle.rs"]
 mod lifecycle;
+#[path="ext2_journal.rs"]
+mod sector_journal;
+pub(crate) fn fixture_sector_journal_write_allowed(lba:u64)->bool{sector_journal::allowed(lba)}
 const B:u64=4096;
 const MAX_FILE_BLOCKS:usize=12+1024;
 const MAX_LOGICAL_BLOCKS:usize=MAX_FILE_BLOCKS+1024*1024;
@@ -840,14 +843,8 @@ pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Dev
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
-    // User data is already copied into kernel-owned memory. Publish its
-    // durable intent before any filesystem sector can be written.
-    fixture_binary_journal_prepare(disk,payload)?;
-    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
-    commit_fixture_binary_stage(disk,payload,initial_len)?;
-    fixture_binary_journal_finish(disk)?;
-    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED");
-    Ok(())
+    // User data is copied into kernel memory. Stage before journal publication.
+    commit_fixture_binary_stage(disk,payload,initial_len)
 }
 #[inline(never)]
 fn commit_fixture_binary_stage<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
@@ -855,7 +852,12 @@ fn commit_fixture_binary_stage<Bk:crate::block::WriteBackend>(disk:&mut Device<B
     let hash=payload.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
     serial::write("ZEROOS_P3_EXT2_BINARY_STAGED FROM=");serial::number(initial_len as u64);
     serial::write(" TO=");serial::number(payload.len() as u64);serial::write(" FNV32=");serial::number(u64::from(hash));serial::line("");
-    write_lifecycle_stage(disk,&stage)
+    // Retain the previous negative hardware scope checks.
+    let guard=[0;512];
+    for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190,8128,110975,111041]{
+        if disk.write_blocks(lba,1,&guard)!=Err(BlockError::Range){return Err(Error::Io);}
+    }
+    sector_journal::commit(disk,&stage)
 }
 #[inline(never)]
 pub(crate) fn reopen_fixture_binary<Bk:Backend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
@@ -1281,30 +1283,6 @@ fn intent_nvme_admit<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     Ok(())
 }
-// Separate stack frames: the 32-sector stage used by the user writer
-// must not coexist with another large stage in the journal routines.
-#[inline(never)]
-fn fixture_binary_journal_prepare<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
-    let mut volume=Device::new(IntentNvmeVolume{disk,cut:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
-    let mut empty=[0xa5u8;1024];
-    volume.read_blocks(BINARY_INTENT_HEADER,2,&mut empty).map_err(|_|Error::Io)?;
-    if empty!=[0;1024]{return Err(Error::Format);}
-    binary_intent_prepare(&mut volume,payload)?;
-    let adapter=volume.into_inner();
-    if adapter.writes!=2 || adapter.flushes!=2{return Err(Error::Format);}
-    Ok(())
-}
-#[inline(never)]
-fn fixture_binary_journal_finish<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
-    // Reuse the cold recovery verifier and journal clearing protocol.
-    // Success requires the complete-new endpoint and no rollback writes.
-    let mut volume=Device::new(IntentNvmeVolume{disk,cut:false,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
-    let result=binary_intent_recover(&mut volume)?;
-    let adapter=volume.into_inner();
-    if !matches!(result,Some((before,after)) if before==after && before!=0)
-        || adapter.writes!=2 || adapter.flushes!=3{return Err(Error::Format);}
-    Ok(())
-}
 #[inline(never)]
 pub(crate) fn fixture_binary_intent_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{
     if !matches!(count,0|5|11){return Err(Error::Unsupported);}
@@ -1564,7 +1542,7 @@ fn double_test()->Result<(),Error>{
     serial::line("ZEROOS_P3_EXT2_METADATA_OK CASES=6");
     allocation_probe(&mut fs)?;
     serial::line("ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
-    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;lifecycle::namespace_probe()?;Ok(())
+    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;lifecycle::namespace_probe()?;sector_journal::probe()?;Ok(())
 }
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{

@@ -85,7 +85,7 @@ def main():
     # All previous recovery probes remain mandatory and propagate errors;
     # the new generic namespace probe is appended before success.
     double=source.split('fn double_test()',1)[1].split('pub(crate) fn self_test()',1)[0]
-    assert 'lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;lifecycle::namespace_probe()?;Ok(())' in double
+    assert 'lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;lifecycle::namespace_probe()?;sector_journal::probe()?;Ok(())' in double
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(MARK)==1,path
     assert 'python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt' in (ROOT/'.github/workflows/ci.yml').read_text()
