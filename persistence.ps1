@@ -526,12 +526,12 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
     $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
     if ($Phase -eq 'read'){
         $patterns+=@('ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=0','ZEROOS_P3_WORKSPACE_STOP_OK','ZEROOS_P3_WORKSPACE_USER_READBACK_OK','ZEROOS_P3_EXT2_LIFE_REOPEN_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_EXT2_PERSIST_READ_OK')
-        if ($Data -match '(?m)^ZEROOS_P3_WORKSPACE_(CLASSIFIED|RECOVER |USER_STAGED|USER_COMMITTED)'){throw 'Clean reopen unexpectedly mutated disk'}
+        if ($Data -match '(?m)^ZEROOS_P3_WORKSPACE_(CLASSIFIED|RECOVER |USER_STAGED|USER_COMMITTED|USER_ENDPOINT|USER_ABORT)'){throw 'Clean reopen unexpectedly mutated disk'}
     }else{
         $patterns+=@('ZEROOS_P3_WORKSPACE_RECOVER BEFORE=1 AFTER=0 WRITES=8 FLUSHES=3','ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=1','ZEROOS_P3_WORKSPACE_STOP_OK','ZEROOS_P3_USER_MUTATION_BEGIN PID=[1-9][0-9]* FREE=[1-9][0-9]*','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=1','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=1','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=2','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=2','ZEROOS_P3_WORKSPACE_USER_READBACK_OK','ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
         # Multiple STOP markers are expected after separate write sessions.
         $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
-        $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0','1','1','1','1','1','0','-2','-95','-22','-95','-14','-22','-22','-28','-1','1','-2','-2')
+        $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0','1','1','1','1','1','0','-2','-95','-22','-95','-14','-22','-22','-28','-1','1','-2','-2','5','1','1','10','-2','1')
         $requests=$want.Count
         if ($rows.Count -ne ($requests+3)){throw 'Workspace user request count'}
         $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
@@ -557,7 +557,7 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
         $peerBlocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$peerPid+'\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
         $peerExit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$peerPid+' STATUS: 77\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
         $peerReap=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_USER_FILE_REAP PID='+$peerPid+' HANDLES=0\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
-        $peerDone=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_WORKSPACE_PEER_DONE PID='+$peerPid+' READS=10 WRITES=34\r?$')))
+        $peerDone=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_WORKSPACE_PEER_DONE PID='+$peerPid+' READS=10 WRITES=40\r?$')))
         $waitUi=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_WAIT_UI\r?$'))
         $ackUi=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_UI_VERSION_OK\r?$'))
         if ($peerRows.Count -ne 10 -or $peerBlocks.Count -ne 10 -or $peerExit.Count -ne 1 -or $peerReap.Count -ne 1 -or $peerDone.Count -ne 1 -or $waitUi.Count -ne 1 -or $ackUi.Count -ne 1){throw 'Workspace peer evidence count'}
@@ -569,11 +569,24 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
             $peerToken=$nextPeerToken
         }
         if ($rows[1].Index -ge $peerRows[0].Index -or $peerRows[0].Index -ge $waitUi[0].Index -or $waitUi[0].Index -ge $ackUi[0].Index -or $ackUi[0].Index -ge $rows[2].Index -or $rows[3].Index -ge $peerRows[2].Index -or $peerRows[2].Index -ge $rows[4].Index -or $rows[10].Index -ge $peerRows[9].Index -or $peerRows[9].Index -ge $rows[11].Index -or $peerRows[9].Index -ge $peerExit[0].Index -or $peerExit[0].Index -ge $peerDone[0].Index -or $exit[0].Index -ge $peerDone[0].Index -or $peerDone[0].Index -ge $peerReap[0].Index -or $peerReap[0].Index -ge $rows[($requests+2)].Index){throw 'Workspace peer UI/durable overlap/cleanup ordering'}
-        foreach($i in @(2,9)){
-            $count=if($i -eq 2){1}else{2}
-            $stage=[regex]::Match($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=$count\r?$"))
-            $commit=[regex]::Match($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=$count\r?$"))
-            if (-not $stage.Success -or -not $commit.Success -or $stage.Index -le $blocks[$i].Index -or $commit.Index -le $stage.Index -or $commit.Index -ge $rows[$i+1].Index){throw 'Workspace user durable ordering'}
+        # All four transaction windows require their exact independent
+        # partition CRCs, record counts, syscall association and controller stop.
+        # CRC pairs are independently reconstructed from the pinned ext2 model
+        # by check_ext2_binary_persistence.py, never from guest output.
+        $durable=@(
+            @{request=2;ops=1;count=1;old=1190436635;new=3068511927},
+            @{request=9;ops=1;count=2;old=3068511927;new=502446179},
+            @{request=34;ops=5;count=8;old=502446179;new=229986314},
+            @{request=37;ops=10;count=8;old=229986314;new=502446179}
+        )
+        foreach($tx in $durable){
+            $i=[int]$tx.request;$count=[int]$tx.count;$ops=[int]$tx.ops
+            $lo=$blocks[$i].Index;$hi=$rows[$i+1].Index
+            $stage=@([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED OPS=$ops RECORDS=$count\r?$"))|Where-Object {$_.Index -gt $lo -and $_.Index -lt $hi})
+            $endpoint=@([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_ENDPOINT OLD=$($tx.old) NEW=$($tx.new)\r?$"))|Where-Object {$_.Index -gt $lo -and $_.Index -lt $hi})
+            $commit=@([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=$count\r?$"))|Where-Object {$_.Index -gt $lo -and $_.Index -lt $hi})
+            $stop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_STOP_OK\r?$')|Where-Object {$_.Index -gt $lo -and $_.Index -lt $hi})
+            if ($stage.Count -ne 1 -or $endpoint.Count -ne 1 -or $commit.Count -ne 1 -or $stop.Count -ne 1 -or $stage[0].Index -ge $endpoint[0].Index -or $endpoint[0].Index -ge $commit[0].Index -or $commit[0].Index -ge $stop[0].Index){throw 'Workspace user durable ordering'}
         }
         $abort=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_ABORT OPS=1 ERRNO=28\r?$'))
         $abortStop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_STOP_OK\r?$')|Where-Object {$_.Index -gt $blocks[29].Index -and $_.Index -lt $rows[30].Index})
@@ -581,17 +594,17 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
         $readback=[regex]::Match($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_READBACK_OK\r?$')
         $finished=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
         if ($rows[($requests+1)].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[($requests+2)].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[$requests].Index -or -not $readback.Success -or $readback.Index -le $exit[0].Index -or $readback.Index -ge $rows[($requests+1)].Index -or -not $finished.Success -or $finished.Index -le $rows[($requests+2)].Index){throw 'Workspace user cleanup/readback ordering'}
-        if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED ').Count -ne 2 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED ').Count -ne 2){throw 'Unexpected workspace commits'}
+        if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED ').Count -ne 4 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED ').Count -ne 4 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_ENDPOINT ').Count -ne 4){throw 'Unexpected workspace commits'}
         foreach($marker in @('CLASSIFIED','OLD_AUDIT_OK','NEW_AUDIT_OK')){
-            if ([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_$marker\r?$")).Count -ne 3){throw "Workspace missing audit/stop $marker"}
+            if ([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_$marker\r?$")).Count -ne 5){throw "Workspace missing audit/stop $marker"}
         }
-        if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_STOP_OK\r?$').Count -ne 4){throw 'Workspace stop count including rejected transaction'}
+        if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_STOP_OK\r?$').Count -ne 6){throw 'Workspace stop count including rejected transaction'}
     }
     [int]$lastMarkerIndex=-1
     foreach($pattern in $patterns){
         $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$'))|Where-Object {$_.Index -gt $lastMarkerIndex})
         if ($pattern -eq 'ZEROOS_P3_WORKSPACE_STOP_OK' -and $Phase -ne 'read'){
-            if ($hits.Count -ne 4){throw 'Workspace user stop evidence'}
+            if ($hits.Count -ne 6){throw 'Workspace user stop evidence'}
         }elseif ($hits.Count -ne 1){throw "Workspace user invalid $Phase marker: $pattern"}
         $lastMarkerIndex=$hits[0].Index
     }

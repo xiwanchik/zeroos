@@ -2,20 +2,17 @@
 .text
 .globl _start
 .macro send op,arg,n,want
- mov qword ptr [rbx],\op
- mov qword ptr [rbx+8],\arg
- mov [rbx+16],r12
- mov qword ptr [rbx+24],\n
+ mov edi,\op
+ mov esi,\arg
+ mov ecx,\n
  mov r13,\want
- call request
+ call send_request
 .endm
 .macro load label
- lea r12,[rbx+128]
- mov rdi,r12
  lea rsi,[rip+\label]
  lea rcx,[rip+\label\()_end]
  sub rcx,rsi
- rep movsb
+ call load_data
 .endm
 .macro check_meta size,kind,n,label
  cmp qword ptr [r12],\size
@@ -153,6 +150,26 @@ _start:
  load denied_path
  send 23,0,21,-2
  check_unchanged
+ # Two durable namespace transactions: reuse the two occupied blocks,
+ # create a nested directory and empty file, then rebuild the original
+ # file with real growth, nonempty copy, delete and cross-directory move.
+ load nested_batch
+ send 17,3,120,5
+ load nested_path
+ send 23,0,12,1
+ check_meta 4096,2,1,nested_name
+ load nested_path
+ send 24,0,12,1
+ check_meta 0,1,1,empty_leaf
+ load rebuild_batch
+ send 17,4,626,10
+ load nested_path
+ mov qword ptr [r12+72],-1
+ send 23,0,12,-2
+ check_unchanged
+ load new_path
+ send 23,0,20,1
+ check_meta 404,1,9,new_name
  mov edx,77
  jmp done
 fail:
@@ -161,6 +178,16 @@ done:
  mov eax,60
  int 0x80
  ud2
+load_data:
+ lea r12,[rbx+128]
+ mov rdi,r12
+ rep movsb
+ ret
+send_request:
+ mov [rbx],rdi
+ mov [rbx+8],rsi
+ mov [rbx+16],r12
+ mov [rbx+24],rcx
 request:
  mov rdx,rbx
  mov eax,0x5b02
@@ -207,3 +234,85 @@ reject_batch:
 reject_batch_end:
 denied_path: .ascii "/ext2/work/denied.bin"
 denied_path_end:
+nested_batch:
+ .short 5,0
+ .byte 6,14,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work/other.bin"
+ .byte 7,4,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work"
+ .byte 1,4,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work"
+ .byte 1,6,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work/s"
+ .byte 2,8,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work/s/x"
+nested_batch_end:
+ .equ NESTED_BYTES,120
+rebuild_batch:
+ .short 10,0
+ .byte 5,8,8,0
+ .short 0,0
+ .quad 0
+ .ascii "work/s/xwork/s/y"
+ .byte 6,8,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work/s/y"
+ .byte 7,6,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work/s"
+ .byte 7,4,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work"
+ .byte 2,1,0,0
+ .short 193,0
+ .quad 0
+ .ascii "a"
+ .set value,7
+ .rept 193
+ .byte value & 255
+ .set value,value+29
+ .endr
+ .byte 3,1,0,0
+ .short 211,0
+ .quad 193
+ .ascii "a"
+ .set value,203
+ .rept 211
+ .byte value & 255
+ .set value,value+17
+ .endr
+ .byte 4,1,1,0
+ .short 0,0
+ .quad 0
+ .ascii "ab"
+ .byte 6,1,0,0
+ .short 0,0
+ .quad 0
+ .ascii "a"
+ .byte 1,4,0,0
+ .short 0,0
+ .quad 0
+ .ascii "work"
+ .byte 5,1,14,0
+ .short 0,0
+ .quad 0
+ .ascii "bwork/other.bin"
+rebuild_batch_end:
+ .equ REBUILD_BYTES,626
+nested_path: .ascii "/ext2/work/s"
+nested_path_end:
+nested_name: .ascii "s"
+empty_leaf: .ascii "x"

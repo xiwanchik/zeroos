@@ -435,6 +435,10 @@ pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Devic
     if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
     let v=volume.into_inner();
     if v.writes!=2+5*count(&h) as u32 || v.flushes!=6{return Err(Error::Format);}
+    // Report the audited header endpoints only after the actual durable
+    // recovery/clear protocol and exact write/flush accounting succeed.
+    serial::write("ZEROOS_P3_WORKSPACE_USER_ENDPOINT OLD=");serial::number(u32at(&h,12) as u64);
+    serial::write(" NEW=");serial::number(u32at(&h,16) as u64);serial::line("");
     serial::write("ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=");serial::number(count(&h) as u64);serial::line("");
     Ok(op_count)
 }

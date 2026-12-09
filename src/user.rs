@@ -1363,7 +1363,7 @@ impl TaskTable {
         if t.owner.is_some() || !finished(t.process.state) {return None;}
         if let Some(p)=t.file_mutation.as_ref().filter(|p|p.workspace){
             return Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && p.committed
-                && p.repeat_fd.is_none() && p.repeat_batches==1 && p.repeat_writes==1 && p.repeat_seq==3 && p.repeat_next==4);
+                && p.repeat_fd.is_none() && p.repeat_batches==3 && p.repeat_writes==1 && p.repeat_seq==5 && p.repeat_next==4);
         }
         Some(t.process.state==ProcessState::Exited && t.exit_status==Some(77) && t.file_mutation.as_ref().map_or(true,|p|p.committed && (!p.repeat || (p.repeat_fd.is_none() && p.repeat_batches==2 && p.repeat_writes==2 && p.repeat_seq==4 && p.repeat_next==4))))
     }

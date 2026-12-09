@@ -482,7 +482,41 @@ def workspace_contract():
     changes=[i for i in range(2048) if prior[i*512:(i+1)*512]!=new[i*512:(i+1)*512]]
     legacy={i for i in range(2048) if base[i*512:(i+1)*512]!=prior[i*512:(i+1)*512]}
     assert len(changes)==3 and len(set(changes)-legacy)==2 and 2032 in changes
-    for endpoint in (prior,new):
+    # Construct the independently expected *intermediate* namespace, not
+    # a replay of Rust's mutation routines. The two allocated blocks remain
+    # occupied; inode 15 becomes a directory, inode 16 an empty file.
+    mid=bytearray(new);B=4096
+    def p16(o,v):struct.pack_into('<H',mid,o,v)
+    def p32(o,v):struct.pack_into('<I',mid,o,v)
+    def inode(n):return 4*B+(n-1)*128
+    assert struct.unpack_from('<I',new,1024+8)[0]==0
+    assert struct.unpack_from('<I',new,1024+16)[0]==43
+    assert not any(mid[inode(16):inode(16)+128])
+    for sb in (1024,128*B):p32(sb+16,42)
+    for gd in (B,129*B):
+        p16(gd+14,struct.unpack_from('<H',new,gd+14)[0]-1)
+        p16(gd+16,struct.unpack_from('<H',new,gd+16)[0]+1)
+    assert not mid[3*B+1]&128
+    mid[3*B+1]|=128
+    p16(inode(14)+26,3)
+    for n,mode,size,links,block in ((15,0x41ed,B,2,255),(16,0x81a4,0,1,0)):
+        at=inode(n);mid[at:at+128]=bytes(128)
+        p16(at,mode);p32(at+4,size)
+        for off in (8,12,16):p32(at+off,1700000000)
+        p16(at+26,links);p32(at+28,8 if block else 0);p32(at+40,block)
+    def ent(at,n,length,kind,name):
+        mid[at:at+length]=bytes(length)
+        struct.pack_into('<IHBB',mid,at,n,length,len(name),kind)
+        mid[at+8:at+8+len(name)]=name
+    ent(254*B+24,15,4072,2,b's')
+    ent(255*B,15,12,2,b'.')
+    ent(255*B+12,14,12,2,b'..')
+    ent(255*B+24,16,4072,1,b'x')
+    delta=[i for i in range(2048) if mid[i*512:(i+1)*512]!=new[i*512:(i+1)*512]]
+    assert delta==[2,8,24,35,1024,1032,2032,2040]
+    renamed=bytearray(prior);renamed[254*B+32:254*B+41]=b'other.bin'
+    assert [zlib.crc32(x) for x in (prior,renamed,new,mid,new)]==[1190436635,3068511927,502446179,229986314,502446179]
+    for endpoint in (prior,new,mid):
         # Independent ext2 superblock oracle: nonempty create must fail ENOSPC.
         assert struct.unpack_from('<I',endpoint,1024+12)[0]==0
         with tempfile.TemporaryDirectory() as td:
@@ -552,15 +586,15 @@ def workspace_user_contract():
         obj=Path(td)/'workspace.o';out=Path(td)/'workspace.bin'
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
         subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
-        assert out.read_bytes()==code and len(code)==3029
+        assert out.read_bytes()==code and len(code)==3791
     requests=[tuple(map(int,row)) for row in re.findall(r'(?m)^ send (\d+),(\d+),(\d+),(-?\d+)$',source.read_text())]
-    expected_returns=[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0,1,1,1,1,1,0,-2,-95,-22,-95,-14,-22,-22,-28,-1,1,-2,-2]
-    assert len(requests)==34 and [r[3] for r in requests]==expected_returns
+    expected_returns=[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0,1,1,1,1,1,0,-2,-95,-22,-95,-14,-22,-22,-28,-1,1,-2,-2,5,1,1,10,-2,1]
+    assert len(requests)==40 and [r[3] for r in requests]==expected_returns
     assert requests[16:29]==[(23,0,5,1),(23,0,10,1),(23,0,15,1),(23,0,20,1),(24,0,10,1),(24,1,10,0),(23,0,20,-2),(24,0,15,-95),(23,0,13,-22),(23,0,10,-95),(23,0,5,-14),(23,1,5,-22),(23,0,71,-22)]
     assert 'check_meta 4096,2,0,empty_name' in source.read_text()
     assert 'check_meta 4096,2,4,dir_name' in source.read_text()
     assert 'check_meta 5000,1,9,file_name' in source.read_text()
-    assert source.read_text().count('check_meta 404,1,9,new_name')==3
+    assert source.read_text().count('check_meta 404,1,9,new_name')==4
     assert 'repe cmpsb' in source.read_text() and 'repe scasb' in source.read_text()
     assert bytes((k*37+19)&255 for k in range(4090,4102)).hex()=='355a7fa4c9ee13385d82a7cc'
     j=(ROOT/'src/ext2_journal.rs').read_text();u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text()
@@ -616,9 +650,24 @@ def workspace_user_contract():
     metadata=u.split('fn serve_ext2_metadata(',1)[1].split('fn serve_file_request(',1)[0]
     assert 'if !plan.workspace{return -38;}' in u
     assert 'return serve_ext2_metadata(space,&raw[..64],storage)' in u and 'return serve_ext2_metadata(space,raw,storage)' in u
-    assert requests[29:]==[(17,2,80,-28),(17,2,80,-1),(23,0,20,1),(23,0,20,-2),(23,0,21,-2)]
+    assert requests[29:34]==[(17,2,80,-28),(17,2,80,-1),(23,0,20,1),(23,0,20,-2),(23,0,21,-2)]
     rejected=struct.pack('<HH',2,0)+struct.pack('<BBBBHHQ',5,14,14,0,0,0,0)+b'work/other.binwork/saved.bin'+struct.pack('<BBBBHHQ',2,15,0,0,1,0,0)+b'work/denied.bin\x7f'
     assert len(rejected)==80 and code.count(rejected)==1
+    assert requests[34:]==[(17,3,120,5),(23,0,12,1),(24,0,12,1),(17,4,626,10),(23,0,12,-2),(23,0,20,1)]
+    def batch(ops):
+        return struct.pack('<HH',len(ops),0)+b''.join(struct.pack('<BBBBHHQ',op,len(a),len(b),0,len(data),0,off)+a+b+data for op,a,b,off,data in ops)
+    def row(op,a,b=b'',off=0,data=b''):
+        return op,a,b,off,data
+    nested=batch([row(6,b'work/other.bin'),row(7,b'work'),row(1,b'work'),row(1,b'work/s'),row(2,b'work/s/x')])
+    rebuilt=batch([row(5,b'work/s/x',b'work/s/y'),row(6,b'work/s/y'),row(7,b'work/s'),row(7,b'work'),row(2,b'a',data=payload()[:193]),row(3,b'a',off=193,data=payload()[193:]),row(4,b'a',b'b'),row(6,b'a'),row(1,b'work'),row(5,b'b',b'work/other.bin')])
+    assert len(nested)==120 and code.count(nested)==1
+    assert len(rebuilt)==626 and code.count(rebuilt)==1
+    assert 'check_meta 4096,2,1,nested_name' in source.read_text()
+    assert 'check_meta 0,1,1,empty_leaf' in source.read_text()
+    assert 'p.repeat_batches==3 && p.repeat_writes==1 && p.repeat_seq==5' in u
+    assert 'READS=10 WRITES=40' in t and 'READS=10 WRITES=40' in parser
+    assert [tuple(map(int,m)) for m in re.findall(r'@\{request=(\d+);ops=(\d+);count=(\d+);old=(\d+);new=(\d+)\}',parser)]==[(2,1,1,1190436635,3068511927),(9,1,2,3068511927,502446179),(34,5,8,502446179,229986314),(37,10,8,229986314,502446179)]
+    assert commit.index('v.flushes!=6')<commit.index('ZEROOS_P3_WORKSPACE_USER_ENDPOINT')<commit.index('ZEROOS_P3_WORKSPACE_USER_COMMITTED')
     assert 'if !stage.aborted || stage.len!=0' in commit and 'ZEROOS_P3_WORKSPACE_USER_ABORT OPS=' in commit
     assert 'Workspace atomic ENOSPC abort ordering' in parser and 'Workspace stop count including rejected transaction' in parser
     assert 'mov qword ptr [rbx+8],4090' in peer_source.read_text() and 'mov al,0x5a' in peer_source.read_text()

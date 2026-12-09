@@ -512,7 +512,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             let Some((writer,_))=file_mutation else{crate::halt();};
             if *reads>=1 && *writes>=1 && !*ui{false}
             else {
-                let serviced=if *writes<34 && (*writes<=*reads || *reads==10){
+                let serviced=if *writes<40 && (*writes<=*reads || *reads==10){
                     if tasks.service_file_probe_for(storage,Some(writer)){*writes+=1;true}else{false}
                 }else if *reads<10{
                     if tasks.service_file_probe_for(storage,Some(*reader)){*reads+=1;true}else{false}
@@ -542,8 +542,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     serial::write("ZEROOS_P3_MIX_DONE READER=");serial::number(reader);serial::line(" READS=55 WRITES=17");
                     2
                 }else if let Some((reader,ui,reads,writes))=workspace_peer{
-                    if !ui || reads!=10 || writes!=34{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();}
-                    serial::write("ZEROOS_P3_WORKSPACE_PEER_DONE PID=");serial::number(reader);serial::line(" READS=10 WRITES=34");
+                    if !ui || reads!=10 || writes!=40{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();}
+                    serial::write("ZEROOS_P3_WORKSPACE_PEER_DONE PID=");serial::number(reader);serial::line(" READS=10 WRITES=40");
                     2
                 }else{1};
                 if tasks.reap(frames)!=expected_tasks || frames.remaining()!=free || tasks.list().next().is_some() {
