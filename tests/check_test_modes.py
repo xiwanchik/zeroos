@@ -51,8 +51,49 @@ def digest(path,blob):
 manifest=json.loads((r/'tests/smart-baseline.json').read_text())
 actual={path:digest(path,(r/path).read_bytes()) for path in paths}
 # The accepted 0.30.6 baseline remains immutable; this candidate requires FULL.
-assert set(actual)-set(manifest)=={"apps/tasktable_c.S","apps/tasktable_c_ap.elf","apps/tasktable_c_bsp.elf","src/tasktable_migration.rs","src/tasktable_pair.rs","src/xstate_probe.rs","src/input.rs","apps/file_probe.S","apps/file_probe.elf","apps/file_mutation.S","apps/file_mutation.elf","apps/file_mutation_binary.S","apps/file_mutation_binary.elf","apps/file_mutation_batch.S","apps/file_mutation_batch.bin","apps/file_mutation_repeat.S","apps/file_mutation_repeat.bin","apps/file_mutation_workspace.S","apps/file_mutation_workspace.bin","src/ext2.rs","src/ext2_lifecycle.rs","src/ext2_journal.rs","fixtures/ext2-admission.img","fixtures/nvme-ext2-test.img","fixtures/ext2-indirect.img","fixtures/ext2-groups.img","fixtures/ext2-nested.img","fixtures/ext2-nvme-nested.img","fixtures/ext2-nvme-bulk.img","fixtures/ext2-nvme-sparse.img","fixtures/ext2-nvme-double.img"}
-assert not set(manifest)-set(actual)
+# Explicit reviewed additions; do not rebase the immutable SMART baseline.
+expected_added = {
+    "apps/tasktable_c.S",
+    "apps/tasktable_c_ap.elf",
+    "apps/tasktable_c_bsp.elf",
+    "src/tasktable_migration.rs",
+    "src/tasktable_pair.rs",
+    "src/xstate_probe.rs",
+    "src/input.rs",
+    "apps/file_probe.S",
+    "apps/file_probe.elf",
+    "apps/file_mutation.S",
+    "apps/file_mutation.elf",
+    "apps/file_mutation_binary.S",
+    "apps/file_mutation_binary.elf",
+    "apps/file_mutation_batch.S",
+    "apps/file_mutation_batch.bin",
+    "apps/file_mutation_repeat.S",
+    "apps/file_mutation_repeat.bin",
+    "apps/file_mutation_workspace.S",
+    "apps/file_mutation_workspace.bin",
+    "src/ext2.rs",
+    "src/ext2_lifecycle.rs",
+    "src/ext2_journal.rs",
+    "fixtures/ext2-admission.img",
+    "fixtures/nvme-ext2-test.img",
+    "fixtures/ext2-indirect.img",
+    "fixtures/ext2-groups.img",
+    "fixtures/ext2-nested.img",
+    "fixtures/ext2-nvme-nested.img",
+    "fixtures/ext2-nvme-bulk.img",
+    "fixtures/ext2-nvme-sparse.img",
+    "fixtures/ext2-nvme-double.img",
+    "apps/workspace_reader.S",
+    "apps/workspace_reader.bin",
+}
+added = set(actual) - set(manifest)
+missing = set(manifest) - set(actual)
+assert added == expected_added, f"Core additions differ: unexpected={sorted(added-expected_added)}, absent={sorted(expected_added-added)}"
+assert not missing, f"Missing SMART baseline files: {sorted(missing)}"
+# Both reader artifacts are core inputs, never a SMART exception.
+for path in ("apps/workspace_reader.S", "apps/workspace_reader.bin"):
+    assert path in added and path not in allowed and path not in manifest
 assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp_preempt.rs","src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s

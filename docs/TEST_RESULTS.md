@@ -1,3 +1,11 @@
+# Native admission candidate — inventory gate correction (2026-12-09)
+
+CI 48387461715 for 8cb6fcd23af68e105fa9f68213a2bdec0dea1afd: Rust/UEFI build and Windows EFI preparation passed; independent ext2 models and reader assembly reconstruction passed, but tests/check_test_modes.py:54 failed because the exact expected-added inventory omitted apps/workspace_reader.S and apps/workspace_reader.bin. The subsequent raw-fixture step was not reached. Fix: explicitly record both additions and improve missing/unexpected inventory diagnostics, preserving the immutable SMART baseline and FULL escalation. Preflight compared the pinned Git tree plus the prepared fixture against the baseline; no missing baseline files or other unexpected additions. Original Windows shards were still running when inspected; no FULL or phase closure claimed for this candidate.
+
+[Failed independent job](https://github.com/xiwanchik/zeroos/actions/runs/48387461715/job/148601727805). Requalification pending the corrected SHA; no test scope or kernel behavior changed by this correction.
+
+---
+
 # Workspace generic native admission candidate — P3 (2026-12-09)
 
 Workspace metadata qualification: source c94ced35fb906115b4fabd9cae115b14533ad515, [CI 48382348398](https://github.com/xiwanchik/zeroos/actions/runs/48382348398) all seven jobs success. Actual aggregate job output: FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 21 recovery cases. Aggregate artifact 16325221684 GitHub-reported SHA256 adabc8c055f6471bfb844bce7ef355f2d9f813c3fdb0b42ef2df9f2d4d7dbfe5; aggregate logs confirm downloaded shard digests. Recovery2 actual log confirms partial image EB89DA079E581002FF41020E9011A94D79CC55F16A612A691015AF9A8DE5C4BA and both recovered/read images 98D06FD36AC2D1F4EE68DBA690B0F132421DF5776E75ED68025F90D46C0698FB. Metadata 29-call host gate passed. No independent ZIP replay in this iteration.
