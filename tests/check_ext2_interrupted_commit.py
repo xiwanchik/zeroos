@@ -80,7 +80,7 @@ def main():
     assert 'limit>mask.count_ones()' in restore and 'disk.write_blocks(lba,1,&raw[at..at+512])' in restore and 'remaining&=!(1u16<<bit)' in restore and 'if restored==limit{break;}' in restore
     recovery=source.split('fn life_recover<',1)[1].split('struct LifeRecoveryVolume',1)[0]
     at=0
-    for token in ('life_recovery_mask(disk,stage)?','mask==0 || mask==LIFE_RECOVERY_FULL','life_restore_sectors(disk,mask,mask.count_ones())?','disk.flush()','life_recovery_mask(disk,stage)?!=0'):
+    for token in ('life_recovery_mask(disk,stage)?','mask==0 || mask==LIFE_RECOVERY_FULL','life_finish_recovery(disk,stage,mask)','life_restore_sectors(disk,mask,mask.count_ones())?','disk.flush()','life_recovery_mask(disk,stage)?!=0'):
         at=recovery.index(token,at)+len(token)
     assert 'lifecycle::probe()?;life_recovery_probe()?;Ok(())' in source
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
@@ -95,22 +95,26 @@ def main():
     cut_order=(2032,2040,24,32,35,1040,8,1032,2,1024,40)
     assert tuple(map(int,order[1].split(',')))==cut_order
     hashes=set()
-    for count in (1,5,10):
+    for count in (1,3,5,10):
+        cut_lbas=(cut_order[0],cut_order[2],cut_order[9]) if count==3 else cut_order[:count]
         partial=bytearray(raw)
-        for lba in cut_order[:count]:
+        for lba in cut_lbas:
             offset=lba*SECTOR;at=start+offset
             partial[at:at+SECTOR]=final[offset:offset+SECTOR]
         digest=sha(partial)
         assert digest not in (sha(raw),spec['result_disk_sha256']) and digest not in hashes
         hashes.add(digest)
-        assert classify(partial[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in cut_order[:count])
+        assert classify(partial[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in cut_lbas)
         assert partial[:start]==raw[:start] and partial[start+len(base):]==raw[start+len(base):]
         print(f'PASS: independent full disk cut {count} SHA256={digest}')
     cut=source.split('fn fixture_recovery_cut<',1)[1].split('fn fixture_recovery_rollback<',1)[0]
-    assert 'runtime_partition(disk,4)' in cut and 'compare_disk(disk,None)?' in cut and 'LIFE_WRITE_ORDER[..count]' in cut and '!matches!(count,1|5|10)' in cut
+    assert 'runtime_partition(disk,4)' in cut and 'compare_disk(disk,None)?' in cut and 'let mask=match count{1=>1u16,3=>517,5=>31,10=>1023,_=>return Err(Error::Unsupported)}' in cut and 'mask&(1u16<<bit)==0' in cut
     assert 'disk.flush()' not in cut
-    roll=source.split('fn fixture_recovery_rollback<',1)[1].split('struct LifeRecoveryDisk',1)[0]
-    assert 'runtime_partition(disk,4)' in roll and '!matches!(before,1|31|1023|28)' in roll and 'life_recover(&mut volume,&stage)?!=0' in roll
+    roll=source.split('fn fixture_recovery_rollback<',1)[1].split('fn fixture_recovery_recut<',1)[0]
+    assert 'runtime_partition(disk,4)' in roll and 'before==0 || before>=LIFE_RECOVERY_FULL' in roll
+    assert roll.count('life_recovery_mask(&mut volume,&stage)')==1 # actual rollback (scope below) plus recut separately
+    assert 'life_finish_recovery(&mut volume,&stage,before)?!=0' in roll
+    assert 'classification!=Err(Error::Format) || adapter.writes!=0 || adapter.flushes!=0' in roll
     # Independent intermediate oracle: sectors 0,1 restored, 2..4 remain new.
     recut_image=bytearray(raw)
     for lba in cut_order[2:5]:
@@ -121,6 +125,15 @@ def main():
     assert classify(recut_image[start:start+len(base)],base,final)==sum(1<<LBAS.index(n) for n in cut_order[2:5])
     assert rollback(recut_image[start:start+len(base)],base,final)==base
     print('PASS: independent repeated-cut full disk SHA256='+recut_digest)
+    corrupt=bytearray(raw)
+    for lba in cut_order[:5]:
+        offset=lba*SECTOR;at=start+offset
+        corrupt[at:at+SECTOR]=final[offset:offset+SECTOR]
+    corrupt[start+2047*SECTOR]^=1
+    assert classify(corrupt[start:start+len(base)],base,final) is None
+    assert rollback(corrupt[start:start+len(base)],base,final) is None
+    assert sha(corrupt) not in hashes and sha(corrupt)!=recut_digest
+    print('PASS: independent unknown-sector image SHA256='+sha(corrupt))
     recut=source.split('fn fixture_recovery_recut<',1)[1].split('struct LifeRecoveryDisk',1)[0]
     assert 'before!=31' in recut and 'life_restore_sectors(&mut volume,before,2)?!=28' in recut and 'life_recovery_mask(&mut volume,&stage)?!=28' in recut
     assert 'flush()' not in recut
@@ -128,23 +141,27 @@ def main():
     assert 'EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET' in n
     assert 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in n
     host=p.split('function Invoke-ZeroRecoveryTest',1)[1]
-    assert host.count('New-ZeroFlash -Pair $Pair')==1 and "$phases=if ($RepeatCut) {@('cut','recut','recover')} else {@('cut','recover')}" in host and 'foreach ($phase in $phases)' in host
+    assert host.count('New-ZeroFlash -Pair $Pair')==1 and "$phases=if ($RepeatCut) {@('cut','recut','recover')} elseif ($RejectCorruption) {@('cut','reject')} else {@('cut','recover')}" in host and 'foreach ($phase in $phases)' in host
     at=0
     for token in ('Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase','$proc.Kill()','cut_host_kill=1','$proc.WaitForExit(15000)','$exitCode=$proc.ExitCode','Assert-ZeroRecoveryLog','Get-FileHash -LiteralPath $private'):
         at=host.index(token,at)+len(token)
     cut=q.split("elseif ($PersistencePhase -eq 'cut')",1)[1].split('} else {',1)[0]
     assert 'CUT_READY' in cut and 'return # NO QMP quit.' in cut and "execute='quit'" not in cut
     assert "($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS')" in smoke
-    assert 'foreach ($cut in @(1,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }' in smoke
+    assert 'foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }' in smoke
     assert '$cutOrder=@(2032,2040,24,32,35,1040,8,1032,2,1024,40)' in host and '$cutOrder[0..($CutWrites-1)]' in host
     assert '$mask=(1 -shl $CutWrites)-1' in p and 'WRITES=$CutWrites MASK=$mask' in p and 'BEFORE=$mask AFTER=0' in p
     assert '-PersistencePhase $phase -RecoveryCutWrites $CutWrites' in host
     assert "$keys+=@('o','n','e')" in q and "$keys+=@('t','e','n')" in q
-    assert "foreach ($case in @('recovery-1','recovery','recovery-10','recovery-repeat'))" in (ROOT/'.github/workflows/ci.yml').read_text()
+    assert "foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject'))" in (ROOT/'.github/workflows/ci.yml').read_text()
     assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut' in smoke
     assert 'recut_host_kill=1' in host and 'expected_recut_sha256=$recutHash' in host and "elseif ($phase -eq 'recut') {$recutHash}" in host
     assert 'if ($RepeatCut){$mask=28}' in p and 'ROLLBACK_CUT_FUA BEFORE=31 AFTER=28 WRITES=2' in p
     recut_q=q.split("elseif ($PersistencePhase -eq 'recut')",1)[1].split('} else {',1)[0]
     assert 'ROLLBACK_CUT_READY' in recut_q and 'return # NO QMP quit.' in recut_q and "execute='quit'" not in recut_q
-    print('MODEL/STATIC ONLY: actual forced VM termination and recovery require the Windows FULL run; no torn-sector repair')
+    assert '$mask=517' in p and '$cutOrder[0],$cutOrder[2],$cutOrder[9]' in host
+    assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption' in smoke
+    assert 'host_corruption_lba=2047' in host and '$handle.Flush($true)' in host and "elseif ($phase -eq 'reject') {$rejectHash}" in host
+    assert 'ROLLBACK_REJECT_OK WRITES=0 FLUSHES=0' in p and 'ROLLBACK_REJECT_READY' in q
+    print('MODEL/STATIC ONLY: actual forced VM termination, corruption rejection and recovery require Windows FULL; no torn-sector repair')
 if __name__=='__main__':main()

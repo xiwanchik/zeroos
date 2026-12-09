@@ -51,7 +51,7 @@ if ($LASTEXITCODE -ne 0 -or ($displayHelp -join "`n") -notmatch '(?m)^\s*sdl\s*$
 # Remove only the new gate's prior evidence, including when FAST skips it.
 Remove-Item -LiteralPath 'logs/persistence-result.txt','logs/persistence-write.serial.log','logs/persistence-write.stderr.log','logs/persistence-write.stdout.log','logs/persistence-write.xstate.log','logs/persistence-read.serial.log','logs/persistence-read.stderr.log','logs/persistence-read.stdout.log','logs/persistence-read.xstate.log' -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath 'logs/recovery-result.txt','logs/recovery-cut.serial.log','logs/recovery-cut.stderr.log','logs/recovery-cut.stdout.log','logs/recovery-cut.xstate.log','logs/recovery-recover.serial.log','logs/recovery-recover.stderr.log','logs/recovery-recover.stdout.log','logs/recovery-recover.xstate.log' -ErrorAction SilentlyContinue
-foreach ($cut in @(1,10)) {
+foreach ($cut in @(1,3,10)) {
     Remove-Item -LiteralPath "logs/recovery-$cut-result.txt" -ErrorAction SilentlyContinue
     foreach ($phase in @('cut','recover')) {
         foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')) {
@@ -59,7 +59,12 @@ foreach ($cut in @(1,10)) {
         }
     }
 }
-Remove-Item -LiteralPath 'logs/recovery-repeat-result.txt' -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath 'logs/recovery-repeat-result.txt','logs/recovery-reject-result.txt' -ErrorAction SilentlyContinue
+foreach ($phase in @('cut','reject')) {
+    foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')) {
+        Remove-Item -LiteralPath "logs/recovery-reject-$phase.$suffix" -ErrorAction SilentlyContinue
+    }
+}
 foreach ($phase in @('cut','recut','recover')) {
     foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')) {
         Remove-Item -LiteralPath "logs/recovery-repeat-$phase.$suffix" -ErrorAction SilentlyContinue
@@ -1074,8 +1079,9 @@ Write-Host "PERSISTENCE $persistenceStatus"
 $recoveryStatus='SKIPPED'
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
-        foreach ($cut in @(1,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
+        foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
         Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
+        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
         $recoveryStatus='PASS'
     }
     catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }

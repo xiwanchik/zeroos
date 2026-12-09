@@ -909,6 +909,12 @@ fn life_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scrat
     // complete-new endpoints are preserved; unknown bytes fail closed.
     let mask=life_recovery_mask(disk,stage)?;
     if mask==0 || mask==LIFE_RECOVERY_FULL{return Ok(mask);}
+    life_finish_recovery(disk,stage,mask)
+}
+// Only call immediately after classification in the same exclusive session.
+// No intervening mutation or cached read is admitted. Share the same full
+// post-flush verification between the fault backend and actual NVMe.
+fn life_finish_recovery<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch,mask:u16)->Result<u16,Error>{
     if life_restore_sectors(disk,mask,mask.count_ones())?!=0{return Err(Error::Format);}
     disk.flush().map_err(|_|Error::Io)?;
     if life_recovery_mask(disk,stage)?!=0{return Err(Error::Format);}
@@ -917,7 +923,7 @@ fn life_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scrat
 
 // Explicit, private adapter for the already validated disposable ext2 slot.
 // Do not turn the generic GPT Volume into a writable device.
-struct LifeRecoveryVolume<'a,Bk>{disk:&'a mut Device<Bk>}
+struct LifeRecoveryVolume<'a,Bk>{disk:&'a mut Device<Bk>,writes:u16,flushes:u16}
 impl<Bk:Backend> Backend for LifeRecoveryVolume<'_,Bk>{
     fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=2048;g}
     fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
@@ -930,9 +936,10 @@ impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for LifeRecoveryV
         if count!=1 || !LIFE_WRITE_ORDER.contains(&lba){return Err(BlockError::Range);}
         let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let at=lba as usize*512;
         if src!=&raw[at..at+512]{return Err(BlockError::Range);}
+        self.writes+=1;
         self.disk.write_blocks(NVME_EXT2_FIRST+lba,1,src)
     }
-    fn flush_raw(&mut self)->Result<(),BlockError>{self.disk.flush()}
+    fn flush_raw(&mut self)->Result<(),BlockError>{self.flushes+=1;self.disk.flush()}
 }
 // A separate diagnostic cut-point, not an ordinary successful transaction.
 // The actual NVMe backend issues FUA for every one-sector write. Do not
@@ -940,29 +947,41 @@ impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for LifeRecoveryV
 // after the controller has stopped and DMA is disabled.
 #[inline(never)]
 pub(crate) fn fixture_recovery_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{
-    if !matches!(count,1|5|10){return Err(Error::Unsupported);}
+    let mask=match count{1=>1u16,3=>517,5=>31,10=>1023,_=>return Err(Error::Unsupported)};
     if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
-    for &lba in &LIFE_WRITE_ORDER[..count]{
+    for (bit,&lba) in LIFE_WRITE_ORDER.iter().enumerate(){
+        if mask&(1u16<<bit)==0{continue;}
         let p=stage.pages[..stage.len].iter().find(|p|p.lba==lba).ok_or(Error::Format)?;
         disk.write_blocks(NVME_EXT2_FIRST+lba,1,&p.bytes).map_err(|_|Error::Io)?;
     }
     serial::write("ZEROOS_P3_EXT2_CUT_FUA WRITES=");serial::number(count as u64);
-    serial::write(" MASK=");serial::number((1u64<<count)-1);serial::line("");Ok(())
+    serial::write(" MASK=");serial::number(u64::from(mask));serial::line("");Ok(())
 }
 #[inline(never)]
-pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject_probe:bool)->Result<(),Error>{
     if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
-    let mut volume=Device::new(LifeRecoveryVolume{disk}).map_err(|_|Error::Io)?;
-    let before=life_recovery_mask(&mut volume,&stage)?;
-    // The external crash test must actually have interrupted this exact
-    // transaction. Never report recovery success for an unmodified disk.
-    if !matches!(before,1|31|1023|28){return Err(Error::Format);}
-    if life_recover(&mut volume,&stage)?!=0{return Err(Error::Format);}
+    let mut volume=Device::new(LifeRecoveryVolume{disk,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let classification=life_recovery_mask(&mut volume,&stage);
+    // Negative diagnostic: only the shared classifier's Format rejection
+    // is success. A transport/GPT/staging error or valid image is not.
+    if reject_probe {
+        let adapter=volume.into_inner();
+        if classification!=Err(Error::Format) || adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
+        serial::line("ZEROOS_P3_EXT2_ROLLBACK_REJECT_OK WRITES=0 FLUSHES=0");return Ok(());
+    }
+    let before=classification?;
+    // Accept any recognized partial state of this exact fixture, not just
+    // the previously tested masks. Neither intact endpoint is an interrupted
+    // transaction. Unknown bytes were rejected before any writes.
+    if before==0 || before>=LIFE_RECOVERY_FULL{return Err(Error::Format);}
+    if life_finish_recovery(&mut volume,&stage,before)?!=0{return Err(Error::Format);}
+    let adapter=volume.into_inner();
+    if u32::from(adapter.writes)!=before.count_ones() || adapter.flushes!=1{return Err(Error::Format);}
     serial::write("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=");serial::number(u64::from(before));serial::line(" AFTER=0");Ok(())
 }
 
@@ -974,7 +993,7 @@ pub(crate) fn fixture_recovery_recut<Bk:crate::block::WriteBackend>(disk:&mut De
     if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
-    let mut volume=Device::new(LifeRecoveryVolume{disk}).map_err(|_|Error::Io)?;
+    let mut volume=Device::new(LifeRecoveryVolume{disk,writes:0,flushes:0}).map_err(|_|Error::Io)?;
     let before=life_recovery_mask(&mut volume,&stage)?;
     if before!=31{return Err(Error::Format);}
     if life_restore_sectors(&mut volume,before,2)?!=28 || life_recovery_mask(&mut volume,&stage)?!=28{return Err(Error::Format);}

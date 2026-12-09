@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover","recut")][string]$PersistencePhase,[int]$RecoveryCutWrites=5) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -615,6 +615,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 $keys=@('p','e','r','s','i','s','t','c','u','t')
                 switch ($RecoveryCutWrites) {
                     1 {$keys+=@('o','n','e')}
+                    3 {$keys+=@('s','p','a','r','s','e')}
                     5 {}
                     10 {$keys+=@('t','e','n')}
                     default {throw 'Unsupported recovery cut count'}
@@ -628,6 +629,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Wait-Guest 'ZEROOS_P3_EXT2_ROLLBACK_CUT_READY'
                 End-Stage 'recovery_recut'
                 return # NO QMP quit. The retained host Process is killed again.
+            } elseif ($PersistencePhase -eq 'reject') {
+                Send-Keys @('p','e','r','s','i','s','t','r','e','j','e','c','t','ret')
+                Wait-Guest 'ZEROOS_P3_EXT2_ROLLBACK_REJECT_READY'
             } else {
                 Send-Keys @('p','e','r','s','i','s','t','r','e','c','o','v','e','r','ret')
                 Wait-Guest 'ZEROOS_P3_EXT2_ROLLBACK_READY'
