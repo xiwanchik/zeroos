@@ -641,6 +641,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 }elseif ($PersistencePhase -eq 'recover'){
                     if ($WorkspaceUser){
                         Send-Keys @('p','e','r','s','i','s','t','w','o','r','k','u','s','e','r','ret')
+                        Wait-Guest 'ZEROOS_P3_WORKSPACE_WAIT_UI'
+                        Send-Keys @('v','e','r','s','i','o','n','ret')
+                        Wait-Guest 'ZEROOS_P3_WORKSPACE_UI_VERSION_OK'
                         Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
                     }else{
                         Send-Keys @('p','e','r','s','i','s','t','w','o','r','k','r','e','c','o','v','e','r','ret')

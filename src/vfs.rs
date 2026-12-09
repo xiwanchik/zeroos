@@ -279,12 +279,18 @@ const fn lifecycle_elf<const N:usize>(code:&[u8])->[u8;N] {
 }
 static WAIT_ELF:[u8;4182]=lifecycle_elf(&WAIT_CODE);
 static FAULT_ELF:[u8;4098]=lifecycle_elf(&FAULT_CODE);
-const BOOT_APPS: [(&str, &[u8]); 5] = [
+// Both are normal ELF envelopes exposed by the read-only boot application
+// filesystem; permission to issue file syscalls is a separate task property.
+static WORKSPACE_ELF:[u8;4096+2493]=lifecycle_elf(include_bytes!("../apps/file_mutation_workspace.bin"));
+static WORKSPACE_READER_ELF:[u8;4096+243]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
+const BOOT_APPS: [(&str, &[u8]); 7] = [
     ("wait.elf", &WAIT_ELF),
     ("fault.elf", &FAULT_ELF),
     ("hello.elf", crate::elf::HELLO),
     ("a.elf", include_bytes!("../apps/worker_a.elf")),
     ("b.elf", include_bytes!("../apps/worker_b.elf")),
+    ("workspace.elf", &WORKSPACE_ELF),
+    ("workspace-reader.elf", &WORKSPACE_READER_ELF),
 ];
 impl Filesystem for BootApps {
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error> {

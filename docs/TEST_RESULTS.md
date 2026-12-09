@@ -1,3 +1,11 @@
+# Workspace generic native admission candidate — P3 (2026-12-09)
+
+Workspace metadata qualification: source c94ced35fb906115b4fabd9cae115b14533ad515, [CI 48382348398](https://github.com/xiwanchik/zeroos/actions/runs/48382348398) all seven jobs success. Actual aggregate job output: FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 21 recovery cases. Aggregate artifact 16325221684 GitHub-reported SHA256 adabc8c055f6471bfb844bce7ef355f2d9f813c3fdb0b42ef2df9f2d4d7dbfe5; aggregate logs confirm downloaded shard digests. Recovery2 actual log confirms partial image EB89DA079E581002FF41020E9011A94D79CC55F16A612A691015AF9A8DE5C4BA and both recovered/read images 98D06FD36AC2D1F4EE68DBA690B0F132421DF5776E75ED68025F90D46C0698FB. Metadata 29-call host gate passed. No independent ZIP replay in this iteration.
+
+Candidate: same existing recovery triplet with two admitted native ELF applications; 29 original writer calls plus five reader calls, actual terminal input barrier, independent byte checks, ownership and permission rejection, strict PID/return/ordering/cleanup and full-disk oracle checks. Peer assembly compiled locally (243 bytes, exact Git blob cd34bc7916d3eed28663ba44ce1611f6c44bfc4a). No new CI results or measured speedup yet.
+
+---
+
 # Workspace metadata candidate — P3 (2026-12-09)
 
 - Baseline documentation-only commit d6dd7e5f1e25c1e191a354bca53bb00c2337eef8: [CI 48379265823](https://github.com/xiwanchik/zeroos/actions/runs/48379265823), all seven jobs success. Aggregate artifact 16322659013, GitHub-reported SHA256 01407678975f90165ca420ddd4fe4d0468c512f83a45747bcf51b2e68b3bb0b0; archive not independently downloaded/replayed in this iteration.

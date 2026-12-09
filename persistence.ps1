@@ -548,6 +548,27 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
             if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $lastToken -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw "Workspace user request $i"}
             $lastToken=$token
         }
+        # Separate PID, actual read returns, exact barrier and durable overlap.
+        $peer=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_PEER_BEGIN PID=([1-9][0-9]*)\r?$'))
+        if ($peer.Count -ne 1 -or $peer[0].Index -le $rows[0].Index -or $peer[0].Index -ge $rows[1].Index){throw 'Workspace peer admission'}
+        $peerPid=$peer[0].Groups[1].Value
+        if ($peerPid -eq $pidText){throw 'Workspace peer identity'}
+        $peerRows=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_USER_FILE_RET PID='+$peerPid+' TOKEN=([1-9][0-9]*) RESULT=([0-9]+)\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
+        $peerBlocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$peerPid+'\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
+        $peerExit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$peerPid+' STATUS: 77\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
+        $peerReap=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_USER_FILE_REAP PID='+$peerPid+' HANDLES=0\r?$'))|Where-Object {$_.Index -gt $peer[0].Index})
+        $peerDone=@([regex]::Matches($Data,('(?m)^ZEROOS_P3_WORKSPACE_PEER_DONE PID='+$peerPid+' READS=5 WRITES=29\r?$')))
+        $waitUi=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_WAIT_UI\r?$'))
+        $ackUi=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_UI_VERSION_OK\r?$'))
+        if ($peerRows.Count -ne 5 -or $peerBlocks.Count -ne 5 -or $peerExit.Count -ne 1 -or $peerReap.Count -ne 1 -or $peerDone.Count -ne 1 -or $waitUi.Count -ne 1 -or $ackUi.Count -ne 1){throw 'Workspace peer evidence count'}
+        $peerWant=@('5000','18446744073709551600','16','18446744073709551578','5000')
+        [UInt64]$peerToken=0
+        for($k=0;$k -lt 5;$k++){
+            [UInt64]$nextPeerToken=0
+            if ($peerRows[$k].Groups[2].Value -cne $peerWant[$k] -or -not [UInt64]::TryParse($peerRows[$k].Groups[1].Value,[ref]$nextPeerToken) -or $nextPeerToken -le $peerToken -or $peerBlocks[$k].Index -ge $peerRows[$k].Index -or ($k -gt 0 -and $peerBlocks[$k].Index -le $peerRows[$k-1].Index)){throw "Workspace peer request $k"}
+            $peerToken=$nextPeerToken
+        }
+        if ($rows[1].Index -ge $peerRows[0].Index -or $peerRows[0].Index -ge $waitUi[0].Index -or $waitUi[0].Index -ge $ackUi[0].Index -or $ackUi[0].Index -ge $rows[2].Index -or $rows[3].Index -ge $peerRows[2].Index -or $peerRows[2].Index -ge $rows[4].Index -or $peerRows[4].Index -ge $peerExit[0].Index -or $peerExit[0].Index -ge $peerDone[0].Index -or $exit[0].Index -ge $peerDone[0].Index -or $peerDone[0].Index -ge $peerReap[0].Index -or $peerReap[0].Index -ge $rows[($requests+2)].Index){throw 'Workspace peer UI/durable overlap/cleanup ordering'}
         foreach($i in @(2,9)){
             $count=if($i -eq 2){1}else{2}
             $stage=[regex]::Match($Data,("(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=$count\r?$"))

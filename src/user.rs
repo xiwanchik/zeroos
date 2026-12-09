@@ -716,7 +716,7 @@ fn file_stack_alias(space:&paging::UserSpace,ptr:u64,len:u64)->Option<u64> {
     if space.stack_phys==0 || offset.checked_add(len)?>4096 {return None;}
     space.stack_phys.checked_add(offset)
 }
-fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
+fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,storage:&mut crate::nvme::Runtime,workspace_writer:bool)->i64 {
     use crate::vfs::Error as E;
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
     let mut raw=[0u8;80];
@@ -758,6 +758,10 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
     let Ok((mount,_))=crate::vfs::split_user(path) else {return -22;};
     if !matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat"|"ext2") {return -95;}
     if op==3 {
+        // These legacy descriptors are pathname-based, not inode-pinned.
+        // A live workspace writer may rename/delete/recreate the path. Do
+        // not create a misleading handle; direct path reads remain available.
+        if workspace_writer && mount=="ext2"{return -16;}
         let Some(slot)=files.slots.iter().position(Option::is_none) else {return -24;};
         let id=files.next;
         let Some(next)=id.checked_add(1).filter(|n|*n<=i64::MAX as u64) else {return -24;};
@@ -1272,24 +1276,23 @@ impl TaskTable {
         let mut plan=MutationPlan::new();plan.repeat=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
     }
-    pub(crate) fn spawn_file_mutation_workspace(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+    // File capabilities are explicit, BSP-only and never inherited from
+    // ordinary EXEC. The caller must complete workspace recovery/admission
+    // before invoking the writer path. Empty table guarantees no old
+    // pathname-based reader descriptors or another write capability.
+    pub(crate) fn spawn_workspace_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
         self.guard();
         if self.slots.iter().any(Option::is_some){return None;}
-        const CODE:&[u8;2493]=include_bytes!("../apps/file_mutation_workspace.bin");
-        let template=crate::elf::HELLO;
-        if crate::elf::parse(template).is_none() || template.len()<4096
-            || u64::from_le_bytes(template[32..40].try_into().ok()?)!=64{return None;}
-        let mut raw=[0u8;4096+2493];
-        raw[..4096].copy_from_slice(&template[..4096]);
-        raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
-        raw[40..48].fill(0);raw[58..64].fill(0);
-        let size=(CODE.len() as u64).to_le_bytes();
-        raw[96..104].copy_from_slice(&size);raw[104..112].copy_from_slice(&size);
-        raw[4096..].copy_from_slice(CODE);
-        let pid=self.spawn_runtime_elf(frames,&raw)?;
+        let pid=self.spawn_runtime_elf(frames,raw)?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         let mut plan=MutationPlan::new();plan.repeat=true;plan.workspace=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
+    }
+    pub(crate) fn spawn_readonly_file_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
+        self.guard();
+        let pid=self.spawn_runtime_elf(frames,raw)?;
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.file_probe=true;
+        Some(pid)
     }
     // Add a distinct read-only task to the admitted binary writer. The
     // writer remains the only holder of the mutation capability.
@@ -1328,6 +1331,7 @@ impl TaskTable {
     }
     pub(crate) fn service_file_probe_for(&mut self,storage:&mut crate::nvme::Runtime,pid:Option<u64>)->bool {
         self.guard();
+        let workspace_writer=self.slots.iter().flatten().any(|t|t.file_mutation.as_ref().is_some_and(|p|p.workspace));
         let Some(t)=self.slots.iter_mut().flatten().find(|t| pid.is_none_or(|id|t.process.pid==id) && t.file_probe && !t.ap_runtime
             && t.owner.is_none() && t.process.state==ProcessState::Blocked
             && matches!(t.blocked,Some(Block::FileRead(_)))) else {return false;};
@@ -1337,7 +1341,7 @@ impl TaskTable {
         serial::line("");
         let result=if let Some(committed)=t.file_mutation.as_mut() {
             serve_mutation_request(&t.process.space,committed,c.frame[12],storage)
-        } else {serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage)};
+        } else {serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage,workspace_writer)};
         c.frame[14]=result as u64;
         t.blocked=None;t.process.state=ProcessState::Ready;
         t.ready_since=unsafe {crate::timer::tsc()};
@@ -1514,7 +1518,7 @@ impl TaskTable {
                 if t.io_probe && !t.ap_runtime && arg==0 {Some(Block::IoRead(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
             } else if reason==6 {
-                // Experimental BSP-only file capability; ordinary ELF receives ENOSYS.
+                // Explicit BSP-only file capability; unadmitted ELF receives ENOSYS.
                 if t.file_probe && !t.ap_runtime {Some(Block::FileRead(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
             } else {resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])};

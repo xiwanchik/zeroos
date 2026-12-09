@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, ExecFile, ExecWorkspace, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -83,6 +83,8 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"spawnp") { Command::SpawnTimed }
     else if line.eq_ignore_ascii_case(b"spawns") { Command::SpawnSleep }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"spawnw ") { Command::SpawnWait }
+    else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execf ") { Command::ExecFile }
+    else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execw ") { Command::ExecWorkspace }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"execap ") { Command::ExecAp }
     else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execb ") { Command::ExecBsp }
     else if line.len()>5 && line[..5].eq_ignore_ascii_case(b"exec ") { Command::Exec }
@@ -179,7 +181,10 @@ pub fn self_test() -> bool {
         || command(b"gpu3dlive") != Command::Gpu3dLive || command(b"gpu3dspin") != Command::Gpu3dSpin || command(b"gpu3d") != Command::Gpu3d || command(b"gpubench") != Command::GpuBench || command(b"gpu") != Command::Gpu || command(b"gpustop") != Command::GpuStop || command(b"gfx") != Command::Graphics || command(b"settings") != Command::Settings || command(b"run other.elf") != Command::Unknown { return false; }
     if command(b"spawn") != Command::Spawn || command(b"spawnr") != Command::SpawnResume || command(b"spawnp") != Command::SpawnTimed || command(b"ps") != Command::Ps
         || command(b"dispatch") != Command::Dispatch || command(b"kill 1000") != Command::Kill
-        || command(b"reap") != Command::Reap || command(b"kill") != Command::Unknown { return false; }
+        || command(b"reap") != Command::Reap || command(b"kill") != Command::Unknown
+        || command(b"execf /apps/workspace-reader.elf") != Command::ExecFile
+        || command(b"execw /apps/workspace.elf") != Command::ExecWorkspace
+        || command(b"execw") != Command::Unknown || command(b"execf") != Command::Unknown { return false; }
     serial::line("TERMINAL_COMMAND_SELF_TEST_OK");
     serial::line("TERMINAL_SELF_TEST_OK");
     true
@@ -273,6 +278,9 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut file_mutation:Option<(u64,u64)>=None; // dedicated persistence ELF
     let mut batch_persist=false;
     let mut workspace_persist=false;
+    // Qualification-only barrier: distinct ordinary admitted reader,
+    // UI acknowledgement, reader and writer serviced request counts.
+    let mut workspace_peer:Option<(u64,bool,u8,u8)>=None;
     // reader PID, actual UI acknowledgement, read/write request counts.
     // Diagnostic workload only; the two tasks still use ordinary CPL3
     // requests and the scheduler, never direct test-only disk access.
@@ -500,11 +508,27 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     true
                 }else{false}
             }else{false}
-        }else if (file_probe.is_some() || file_pair.is_some()) || file_mutation.is_some(){tasks.service_file_probe(storage)}else{false};
+        }else if let Some((reader,ui,reads,writes))=workspace_peer.as_mut(){
+            let Some((writer,_))=file_mutation else{crate::halt();};
+            if *reads>=1 && *writes>=1 && !*ui{false}
+            else {
+                let serviced=if *writes<29 && (*writes<=*reads || *reads==5){
+                    if tasks.service_file_probe_for(storage,Some(writer)){*writes+=1;true}else{false}
+                }else if *reads<5{
+                    if tasks.service_file_probe_for(storage,Some(*reader)){*reads+=1;true}else{false}
+                }else{false};
+                if serviced && *reads==1 && *writes==1{serial::line("ZEROOS_P3_WORKSPACE_WAIT_UI");}
+                serviced
+            }
+        }else{
+            // Regular admitted file clients share the same controller path;
+            // diagnostic command state is not a prerequisite for servicing.
+            tasks.service_file_probe(storage)
+        };
         let scheduled=scheduled || file_serviced;
         if let Some((pid,free))=file_mutation {
             let writer_done=tasks.file_probe_done(pid);
-            let reader_done=mixed_reader.map_or(Some(true),|(reader,_,_,_)|tasks.file_probe_done(reader));
+            let reader_done=mixed_reader.or(workspace_peer).map_or(Some(true),|(reader,_,_,_)|tasks.file_probe_done(reader));
             if writer_done==Some(false) || reader_done==Some(false){serial::line("EXT2_USER_MUTATION_SELF_TEST_FAILED");crate::halt();}
             if writer_done==Some(true) && reader_done==Some(true) {
                 // The batch API itself is path-general. The fixed oracle
@@ -516,6 +540,10 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();
                     }
                     serial::write("ZEROOS_P3_MIX_DONE READER=");serial::number(reader);serial::line(" READS=55 WRITES=17");
+                    2
+                }else if let Some((reader,ui,reads,writes))=workspace_peer{
+                    if !ui || reads!=5 || writes!=29{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();}
+                    serial::write("ZEROOS_P3_WORKSPACE_PEER_DONE PID=");serial::number(reader);serial::line(" READS=5 WRITES=29");
                     2
                 }else{1};
                 if tasks.reap(frames)!=expected_tasks || frames.remaining()!=free || tasks.list().next().is_some() {
@@ -759,13 +787,16 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECF path - admit read-only BSP file client"); console.line("EXECW /apps/name - diagnostic workspace writer"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => {
                         console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI");
                         if let Some((_,ui,reads,writes))=mixed_reader.as_mut(){
                             if !*ui && *reads==1 && *writes==1{
                                 *ui=true;serial::line("ZEROOS_P3_MIX_UI_VERSION_OK");
                             }
+                        }
+                        if let Some((_,ui,reads,writes))=workspace_peer.as_mut(){
+                            if !*ui && *reads==1 && *writes==1{*ui=true;serial::line("ZEROOS_P3_WORKSPACE_UI_VERSION_OK");}
                         }
                     },
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
@@ -814,11 +845,16 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else{
                             if !storage.ext2_workspace_attach(){serial::line("WORKSPACE_USER_ATTACH_SELF_TEST_FAILED");crate::halt();}
                             let free=frames.remaining();
-                            let Some(pid)=tasks.spawn_file_mutation_workspace(frames) else{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();};
-                            if frames.remaining()!=free-6{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();}
-                            workspace_persist=true;file_mutation=Some((pid,free));
+                            // Same boot-app VFS and generic ELF admission as EXECW/EXECF.
+                            let Ok(n)=crate::vfs::read_boot_app("/apps/workspace.elf",&mut read_buffer) else{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();};
+                            let Some(pid)=tasks.spawn_workspace_elf(frames,&read_buffer[..n]) else{serial::line("WORKSPACE_USER_SELF_TEST_FAILED");crate::halt();};
+                            let Ok(n)=crate::vfs::read_boot_app("/apps/workspace-reader.elf",&mut read_buffer) else{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();};
+                            let Some(reader)=tasks.spawn_readonly_file_elf(frames,&read_buffer[..n]) else{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();};
+                            if pid==reader || frames.remaining()!=free-12{serial::line("WORKSPACE_PEER_SELF_TEST_FAILED");crate::halt();}
+                            workspace_persist=true;file_mutation=Some((pid,free));workspace_peer=Some((reader,false,0,0));
                             serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
                             serial::write(" FREE=");serial::number(free);serial::line("");
+                            serial::write("ZEROOS_P3_WORKSPACE_PEER_BEGIN PID=");serial::number(reader);serial::line("");
                         }
                     }
                     Command::PersistWorkOld | Command::PersistWorkCut | Command::PersistWorkNew | Command::PersistWorkRecover | Command::PersistWorkReject => {
@@ -1080,6 +1116,26 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }) {
                             console.write("TASK ELF SPAWN: "); console.number(pid); console.line("");
                         } else { console.line("TASK ELF SPAWN: INVALID OR FULL"); }
+                    }
+                    cmd @ (Command::ExecFile | Command::ExecWorkspace) => {
+                        let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
+                        let path=line.get(6..).unwrap_or("");
+                        if file_probe.is_some() || file_pair.is_some() || file_mutation.is_some() || storage.async_active() || smp_probe.active() {
+                            console.line("FILE ELF: BUSY");
+                        }else if cmd==Command::ExecWorkspace && (!diagnostic || !path.starts_with("/apps/") || tasks.ap_runtime_busy() || tasks.list().next().is_some()){
+                            console.line("WORKSPACE ELF: requires diagnostic boot, boot app and empty task table");
+                        }else{
+                            let read=if path.starts_with("/apps/"){crate::vfs::read_boot_app(path,&mut read_buffer)}
+                                else{storage.read(path,&mut read_buffer)};
+                            if let Some(pid)=read.ok().and_then(|n|{
+                                if cmd==Command::ExecWorkspace{
+                                    if !storage.ext2_workspace_attach(){return None;}
+                                    tasks.spawn_workspace_elf(frames,&read_buffer[..n])
+                                }else{tasks.spawn_readonly_file_elf(frames,&read_buffer[..n])}
+                            }){
+                                console.write("FILE ELF SPAWN: ");console.number(pid);console.line("");
+                            }else{console.line("FILE ELF: INVALID OR ADMISSION FAILED");}
+                        }
                     }
                     Command::ExecAp => {
                         if !crate::smp::has_runtime_ap() {serial::line("");serial::line("ZEROOS_P2_AP_ELF_UNAVAILABLE");}

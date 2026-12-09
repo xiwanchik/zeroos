@@ -572,7 +572,26 @@ def workspace_user_contract():
     for token in tokens:pos=commit.index(token,pos)+len(token)
     assert 'storage.ext2_workspace_mutation(batch.operations())' in u and 'plan.workspace=true' in u
     assert 'usize::from(t.file_mutation.as_ref().is_some_and(|p|p.repeat_fd.is_some()))' in u
-    assert t.index('if !storage.ext2_workspace_attach(){')<t.index('tasks.spawn_file_mutation_workspace(frames)')
+    assert t.index('if !storage.ext2_workspace_attach(){')<t.index('tasks.spawn_workspace_elf(frames,&read_buffer[..n])')
+    assert 'crate::vfs::read_boot_app("/apps/workspace.elf",&mut read_buffer)' in t
+    assert 'crate::vfs::read_boot_app("/apps/workspace-reader.elf",&mut read_buffer)' in t
+    admit=u.split('fn spawn_workspace_elf(',1)[1].split('fn spawn_readonly_file_elf(',1)[0]
+    assert admit.index('self.slots.iter().any(Option::is_some)')<admit.index('self.spawn_runtime_elf(frames,raw)')
+    assert 'plan.workspace=true' in admit
+    ro=u.split('fn spawn_readonly_file_elf(',1)[1].split('// Add a distinct',1)[0]
+    assert 'self.spawn_runtime_elf(frames,raw)' in ro and 'file_probe=true' in ro and 'file_mutation=' not in ro
+    assert 'if workspace_writer && mount=="ext2"{return -16;}' in u
+    assert 'Command::ExecFile | Command::ExecWorkspace' in t and 'tasks.spawn_readonly_file_elf(frames,&read_buffer[..n])' in t
+    assert 'tasks.service_file_probe(storage)' in t
+    peer_source=ROOT/'apps/workspace_reader.S';peer_code=(ROOT/'apps/workspace_reader.bin').read_bytes()
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'peer.o';out=Path(td)/'peer.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(peer_source),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
+        assert out.read_bytes()==peer_code and len(peer_code)==243
+    assert 'imul eax,ecx,37' in peer_source.read_text() and 'add eax,19' in peer_source.read_text()
+    assert [int(x) for x in re.findall(r'(?m)^    mov r13d?,(-?\d+)$',peer_source.read_text())]==[5000,-16,16,-38,5000]
+    assert 'lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"))' in (ROOT/'src/vfs.rs').read_text()
     ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
     assert "if ($WorkspaceUser){@('cut','recover','read')}" in ps
     assert "Assert-Report $second 'recovery-workspace-user' @('cut','recover','read')" in ci
@@ -584,6 +603,9 @@ def workspace_user_contract():
     assert '[int]$lastMarkerIndex=-1' in parser and '$_.Index -gt $lastMarkerIndex}' in parser and '$lastMarkerIndex=$hits[0].Index' in parser
     assert not re.search(r'\$last\b',parser,re.I)
     assert 'Workspace user durable ordering' in parser and 'Workspace user cleanup/readback ordering' in parser and 'Unexpected workspace commits' in parser
+    assert 'Workspace peer UI/durable overlap/cleanup ordering' in parser
+    assert '$peerRows.Count -ne 5' in parser and '$peerBlocks.Count -ne 5' in parser
+    assert "Wait-Guest 'ZEROOS_P3_WORKSPACE_WAIT_UI'" in q and "Wait-Guest 'ZEROOS_P3_WORKSPACE_UI_VERSION_OK'" in q
     assert 'Clean reopen unexpectedly mutated disk' in parser
     host_returns=re.search(r"\$want=@\(([^\n]+)\)",parser)
     assert host_returns and [int(x) for x in re.findall(r"'(-?\d+)'",host_returns.group(1))]==expected_returns

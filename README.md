@@ -23,7 +23,7 @@ ZeroOS is an experimental operating system written in Rust, designed for respons
 | Phase | Focus | Status |
 | --- | --- | --- |
 | P0–P2 | Boot, memory, processes, SMP and interrupts | Closed in the bounded QEMU qualification scope |
-| P3 | Storage, VFS and durable filesystem operations | Active — P3.20 qualified; typed workspace metadata candidate pending |
+| P3 | Storage, VFS and durable filesystem operations | Active — typed workspace metadata qualified; admitted ELF / mixed I/O candidate pending |
 | P4 | Native userland and SDK | Next, after P3 gates close |
 | P6 Alpha | Desktop, compositor and native apps | First desktop product milestone |
 | P5 | Network, USB and sound | After Desktop Alpha |
@@ -31,9 +31,9 @@ ZeroOS is an experimental operating system written in Rust, designed for respons
 
 ### Latest verified development milestone — 2026-12-09
 
-P3.20 passed all seven CI jobs: six QEMU profiles, three persistence reports, and 21 crash/recovery reports. [Exact tested source](https://github.com/xiwanchik/zeroos/commit/60d30207f8d3ab8c6ad5b525856b8359a8449142) · [FULL qualification](https://github.com/xiwanchik/zeroos/actions/runs/48369378338).
+Typed workspace metadata passed all seven CI jobs: six QEMU profiles, three persistence reports, and 21 crash/recovery reports. [Exact tested source](https://github.com/xiwanchik/zeroos/commit/c94ced35fb906115b4fabd9cae115b14533ad515) · [FULL qualification](https://github.com/xiwanchik/zeroos/actions/runs/48382348398).
 
-Implemented in the development branch: NVMe and asynchronous read paths, scoped file descriptors and 64-bit reads, bounded ext2 namespace transactions, repeat durable writes, journal recovery, and user-originated writes across block boundaries. Write admission is restricted to a dedicated diagnostic virtual partition; it is **not** unrestricted application or physical-device support. P3 remains open until the original roadmap gates are satisfied together. The active candidate adds typed stat and nested directory enumeration to the existing isolated workspace capability; see the [ABI contract](docs/WORKSPACE_METADATA_ABI.md). It is not yet a qualified feature.
+Implemented in the development branch: NVMe and asynchronous read paths, scoped file descriptors and 64-bit reads, bounded ext2 namespace transactions, repeat durable writes, journal recovery, and user-originated writes across block boundaries. Write admission is restricted to a dedicated diagnostic virtual partition; it is **not** unrestricted application or physical-device support. P3 remains open until the original roadmap gates are satisfied together. Typed stat and nested directory enumeration are qualified in the isolated workspace capability. The active candidate adds explicit ordinary ELF file admission and a concurrently serviced read-only peer; see the [ABI contract](docs/WORKSPACE_METADATA_ABI.md). This admission and overlap extension is pending qualification.
 
 > **Branch:** `develop` contains active candidates. A milestone listed above refers to the linked tested commit, not automatically to every subsequent change. The default `main` branch is older and has not yet been reconciled; do not treat it as the latest development source.
 

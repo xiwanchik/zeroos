@@ -1,6 +1,6 @@
-# Active phase — P3 final storage/VFS gates (P3.20 qualified)
+# Active phase — P3 final storage/VFS gates (workspace metadata qualified)
 
-P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Owner-approved MASTER_ROADMAP rev. 1.2 (2026-12-08): after P3 and P4, qualify P6-alpha before P5, then finish P6 and P7–P12. All existing gates remain mandatory. Current candidate: typed ext2 workspace stat and nested directory enumeration; actual FULL pending. Remaining gates and latest qualified SHA are maintained in STATUS.md. Below is historical roadmap content, not current priorities.
+P2 CLOSED on 8cdc173 (FULL 6/6, three 30-minute normal profiles, GUI and input latency). See docs/MASTER_ROADMAP.md for controlling phase order, docs/STATUS.md for current evidence. Owner-approved MASTER_ROADMAP rev. 1.2 (2026-12-08): after P3 and P4, qualify P6-alpha before P5, then finish P6 and P7–P12. All existing gates remain mandatory. Current candidate: general explicit BSP ELF file admission and concurrent read-only peer with durable workspace writer; actual FULL pending. Remaining gates and latest qualified SHA are maintained in STATUS.md. Below is historical roadmap content, not current priorities.
 
 ---
 

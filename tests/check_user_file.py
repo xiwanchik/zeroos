@@ -20,7 +20,7 @@ assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in u
 assert 'file_stack_alias(space,ptr,64)' in u and 'file_stack_alias(space,dst,len)' in u
 assert 'file_stack_alias(space,ptr,40+path_len)' in u and 'path_len>40' in u
 assert 'matches!(mount,"nvme"|"fat32"|"ntfs"|"exfat"|"ext2")' in u
-assert '((file_probe.is_some() || file_pair.is_some()) || file_mutation.is_some()) && !storage.async_active()' in t
+assert 'let file_serviced=if storage.async_active() || smp_probe.active(){false}' in t and 'tasks.service_file_probe(storage)' in t
 assert 'frames.remaining()!=free || tasks.list().next().is_some()' in t
 # Run the actual new parser segment against synthetic rows and deliberate corruptions.
 s=(r/'smoke.py').read_text();lo=s.index('        ub=list(re.finditer(');hi=s.index('        clocks=list(re.finditer(',lo)
