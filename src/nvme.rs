@@ -1082,6 +1082,21 @@ impl Runtime {
             }
         })
     }
+    // Metadata uses only the existing read-only transport and GPT volume.
+    // The writable workspace capability is checked by the syscall service.
+    pub(crate) fn user_ext2_metadata(&mut self,path:&str,index:Option<usize>)->Result<Option<crate::vfs::EntryMetadata>,crate::vfs::Error>{
+        use crate::vfs::Error as E;
+        let relative=if path=="/ext2"{""}else{
+            let (mount,name)=crate::vfs::split_user(path)?;
+            if mount!="ext2"{return Err(E::Unsupported);}
+            name
+        };
+        self.with_session(u64::MAX,true,false,|disk|{
+            let part=crate::gpt::runtime_partition(disk,4).ok_or(E::Format)?;
+            let mut dev=crate::gpt::volume(disk,part).map_err(|_|E::Io)?;
+            crate::ext2::Ext2::mount(&mut dev)?.entry_metadata(relative,index)
+        })
+    }
     pub(crate) fn ext2_nvme_probe(&mut self)->bool {
         use crate::vfs::Error as E;
         serial::line("");serial::line("ZEROOS_P3_EXT2_NVME_BEGIN");

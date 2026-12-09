@@ -472,6 +472,13 @@ def workspace_contract():
         assert 0<block<256
         new[block*4096+pos%4096]=0x5a
     at=254*4096+32;assert prior[at:at+9]==b'saved.bin';new[at:at+9]=b'other.bin'
+    # Independent raw ext2 metadata oracle for the additional CPL3 reads.
+    for number,mode,length in ((2,0x4000,4096),(11,0x8000,5000),(14,0x4000,4096),(15,0x8000,404)):
+        at=4*4096+(number-1)*128
+        assert struct.unpack_from('<H',new,at)[0]&0xf000==mode
+        assert struct.unpack_from('<I',new,at+4)[0]==length
+    assert struct.unpack_from('<IHBB',new,254*4096+24)==(15,4072,9,1)
+    assert new[254*4096+32:254*4096+41]==b'other.bin'
     changes=[i for i in range(2048) if prior[i*512:(i+1)*512]!=new[i*512:(i+1)*512]]
     legacy={i for i in range(2048) if base[i*512:(i+1)*512]!=prior[i*512:(i+1)*512]}
     assert len(changes)==3 and len(set(changes)-legacy)==2 and 2032 in changes
@@ -543,9 +550,16 @@ def workspace_user_contract():
         obj=Path(td)/'workspace.o';out=Path(td)/'workspace.bin'
         subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(source),'-o',str(obj)],check=True)
         subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(out)],check=True)
-        assert out.read_bytes()==code and len(code)==1128
+        assert out.read_bytes()==code and len(code)==2493
     requests=[tuple(map(int,row)) for row in re.findall(r'(?m)^ send (\d+),(\d+),(\d+),(-?\d+)$',source.read_text())]
-    assert len(requests)==16 and [r[3] for r in requests]==[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0]
+    expected_returns=[1,0,1,-1,-2,2,0,12,0,12,0,12,0,-9,3,0,1,1,1,1,1,0,-2,-95,-22,-95,-14,-22,-22]
+    assert len(requests)==29 and [r[3] for r in requests]==expected_returns
+    assert requests[16:]==[(23,0,5,1),(23,0,10,1),(23,0,15,1),(23,0,20,1),(24,0,10,1),(24,1,10,0),(23,0,20,-2),(24,0,15,-95),(23,0,13,-22),(23,0,10,-95),(23,0,5,-14),(23,1,5,-22),(23,0,71,-22)]
+    assert 'check_meta 4096,2,0,empty_name' in source.read_text()
+    assert 'check_meta 4096,2,4,dir_name' in source.read_text()
+    assert 'check_meta 5000,1,9,file_name' in source.read_text()
+    assert source.read_text().count('check_meta 404,1,9,new_name')==2
+    assert 'repe cmpsb' in source.read_text() and 'repe scasb' in source.read_text()
     assert bytes((k*37+19)&255 for k in range(4090,4102)).hex()=='355a7fa4c9ee13385d82a7cc'
     j=(ROOT/'src/ext2_journal.rs').read_text();u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text()
     attach=j.split('fn workspace_attach<',1)[1].split('fn workspace_audit_clean<',1)[0]
@@ -571,6 +585,23 @@ def workspace_user_contract():
     assert not re.search(r'\$last\b',parser,re.I)
     assert 'Workspace user durable ordering' in parser and 'Workspace user cleanup/readback ordering' in parser and 'Unexpected workspace commits' in parser
     assert 'Clean reopen unexpectedly mutated disk' in parser
+    host_returns=re.search(r"\$want=@\(([^\n]+)\)",parser)
+    assert host_returns and [int(x) for x in re.findall(r"'(-?\d+)'",host_returns.group(1))]==expected_returns
+    assert '$rows.Count -ne ($requests+3)' in parser and '$blocks.Count -ne $requests' in parser
+    assert '$i -lt $requests' in parser and '$rows[($requests+2)]' in parser
+    metadata=u.split('if matches!(op,23|24){',1)[1].split('if !matches!(op,19..=22)',1)[0]
+    assert 'if !plan.workspace{return -38;}' in metadata
+    assert 'file_stack_alias(space,ptr,ENTRY_METADATA_BYTES as u64)' in metadata
+    assert metadata.index('read_volatile')<metadata.index('storage.user_ext2_metadata')<metadata.index('write_volatile')
+    assert 'Ok(None) if op==24=>0' in metadata and 'Err(e)=>errno(e)' in metadata
+    nv=(ROOT/'src/nvme.rs').read_text().split('fn user_ext2_metadata(',1)[1].split('fn ext2_nvme_probe(',1)[0]
+    assert 'self.with_session(u64::MAX,true,false' in nv and 'runtime_partition(disk,4)' in nv
+    assert 'entry_metadata(relative,index)' in nv and 'write_blocks' not in nv
+    fs=(ROOT/'src/ext2.rs').read_text().split('fn entry_metadata(',1)[1].split('impl<Bk:Backend> Filesystem',1)[0]
+    assert 'lookup_entry_with_parent(path)' in fs and 'self.scan_dir(ino,parent,&inode' in fs
+    abi=(ROOT/'src/vfs.rs').read_text().split('const ENTRY_METADATA_BYTES',1)[1].split('// Relative paths',1)[0]
+    assert 'usize=80' in abi and 'raw[..8].copy_from_slice(&self.size.to_le_bytes())' in abi
+    assert 'raw[8]=self.kind;raw[9]=self.len;raw[16..].copy_from_slice(&self.name)' in abi
     assert 'Wait-Guest \'ZEROOS_P3_EXT2_PERSIST_WRITE_OK\'' in q
     print('PASS: independent workspace client rebuild, recovery-before-admission and live partition write contracts')
 if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract();workspace_user_contract()

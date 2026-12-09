@@ -1,9 +1,13 @@
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 
-Active phase: **P3 — final storage/VFS gate closure; P3.20 qualified, P3 remains open.** Latest fully qualified source 60d30207f8d3ab8c6ad5b525856b8359a8449142, CI 48369378338 all seven jobs PASS. P0/P1/P2 CLOSED. No Direct/READY.
+Active phase: **P3 — final storage/VFS gate closure; workspace metadata candidate, P3.20 qualified, P3 remains open.** Latest fully qualified source 60d30207f8d3ab8c6ad5b525856b8359a8449142, CI 48369378338 all seven jobs PASS. P0/P1/P2 CLOSED. No Direct/READY.
 
 P3.20 final evidence: artifact 16317511808 SHA256 f701b79361ad572da93c8c255c0d6a8a7656eec96940b9aea765251f2be398b1, ZIP CRC valid, exact source, EFI 72FFF89251E955F1BE864D1AB13BA4DC2A4947606D27F0A0BB1B5F07910C073B. Aggregate matrix 6/6, persistence 3/3, recovery 21/21. Workspace-user cut/recover/read separate PIDs 3140/5940/6496; cut exit -1, recovery/read exit 0 with QMP quit ACK, exact partial SHA EB89DA079E581002FF41020E9011A94D79CC55F16A612A691015AF9A8DE5C4BA and both endpoint SHA 98D06FD36AC2D1F4EE68DBA690B0F132421DF5776E75ED68025F90D46C0698FB; elapsed 34.01s. Matrix total 395.65s, Recovery1 310.73s, Recovery2 296.14s (individual shard totals, not workflow duration).
+
+### Workspace stat / directory enumeration candidate (qualification pending)
+
+Previous documentation-only source d6dd7e5f1e25c1e191a354bca53bb00c2337eef8 completed [CI 48379265823](https://github.com/xiwanchik/zeroos/actions/runs/48379265823): seven jobs success. New candidate adds workspace-only typed stat and indexed enumeration of root/nested ext2 directories (regular files and subdirectories), a fixed initialized 80-byte ABI record, private-stack input/output validation, no write on EOF/error, explicit foreign-mount/path rejection, read-only NVMe session, and reuse of the already verified parent inode instead of a second path traversal. The existing diagnostic client preserves its original 16 requests and appends 13 requests with byte-level size/type/name/padding checks, negative cases and EOF. Host FULL validator requires all 29 ordered returns and blocks, the original two durable commits, exact cleanup and unchanged whole-disk oracles. Independent test checks the raw expected inode/directory metadata and rebuilds the exact assembly client. Local clang/objcopy build: 2493 bytes, source blob d7de0487c9b21e40a6623686576e20ea8d7d0a85, binary blob 74c4c0d3266b8834247cfd932e3b39645e771425. Rust build, PowerShell and QEMU not available in the editing container; actual runtime qualification pending GitHub Actions. No measured speedup claimed. No physical hardware, arbitrary applications or unrestricted mount admission. This is a cohesive metadata increment, not P3 closure. Retain all six FULL profiles, 3 persistence and 21 recovery cases.
 
 ### Remaining P3 exit gates (roadmap, not new scope)
 

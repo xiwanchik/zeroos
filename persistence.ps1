@@ -531,16 +531,17 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
         $patterns+=@('ZEROOS_P3_WORKSPACE_RECOVER BEFORE=1 AFTER=0 WRITES=8 FLUSHES=3','ZEROOS_P3_WORKSPACE_ATTACH RECOVERED=1','ZEROOS_P3_WORKSPACE_STOP_OK','ZEROOS_P3_USER_MUTATION_BEGIN PID=[1-9][0-9]* FREE=[1-9][0-9]*','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=1','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=1','ZEROOS_P3_WORKSPACE_USER_STAGED OPS=1 RECORDS=2','ZEROOS_P3_WORKSPACE_USER_COMMITTED RECORDS=2','ZEROOS_P3_WORKSPACE_USER_READBACK_OK','ZEROOS_P3_EXT2_PERSIST_WRITE_OK')
         # Multiple STOP markers are expected after separate write sessions.
         $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
-        if ($rows.Count -ne 19){throw 'Workspace user request count'}
+        $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0','1','1','1','1','1','0','-2','-95','-22','-95','-14','-22','-22')
+        $requests=$want.Count
+        if ($rows.Count -ne ($requests+3)){throw 'Workspace user request count'}
         $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
         if (-not $begin.Success){throw 'Workspace user admission'}
         $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value
         $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$'))|Where-Object {$_.Index -gt $rows[0].Index})
         $exit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: 77\r?$'))|Where-Object {$_.Index -gt $rows[0].Index})
-        if ($blocks.Count -ne 16 -or $exit.Count -ne 1){throw 'Workspace user task evidence'}
-        $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0')
+        if ($blocks.Count -ne $requests -or $exit.Count -ne 1){throw 'Workspace user task evidence'}
         [UInt64]$lastToken=0
-        for($i=0;$i -lt 16;$i++){
+        for($i=0;$i -lt $requests;$i++){
             $value=if ([long]$want[$i] -lt 0){[string]([decimal][UInt64]::MaxValue+[decimal]1+[decimal]$want[$i])}else{$want[$i]}
             $m=[regex]::Match($rows[$i+1].Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$value+'$'))
             [UInt64]$token=0
@@ -555,7 +556,7 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
         }
         $readback=[regex]::Match($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_READBACK_OK\r?$')
         $finished=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
-        if ($rows[17].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[18].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[16].Index -or -not $readback.Success -or $readback.Index -le $exit[0].Index -or $readback.Index -ge $rows[17].Index -or -not $finished.Success -or $finished.Index -le $rows[18].Index){throw 'Workspace user cleanup/readback ordering'}
+        if ($rows[($requests+1)].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[($requests+2)].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exit[0].Index -le $rows[$requests].Index -or -not $readback.Success -or $readback.Index -le $exit[0].Index -or $readback.Index -ge $rows[($requests+1)].Index -or -not $finished.Success -or $finished.Index -le $rows[($requests+2)].Index){throw 'Workspace user cleanup/readback ordering'}
         if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_STAGED ').Count -ne 2 -or [regex]::Matches($Data,'(?m)^ZEROOS_P3_WORKSPACE_USER_COMMITTED ').Count -ne 2){throw 'Unexpected workspace commits'}
         foreach($marker in @('CLASSIFIED','OLD_AUDIT_OK','NEW_AUDIT_OK','STOP_OK')){
             if ([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_$marker\r?$")).Count -ne 3){throw "Workspace missing audit/stop $marker"}

@@ -1,3 +1,11 @@
+# Workspace metadata candidate — P3 (2026-12-09)
+
+- Baseline documentation-only commit d6dd7e5f1e25c1e191a354bca53bb00c2337eef8: [CI 48379265823](https://github.com/xiwanchik/zeroos/actions/runs/48379265823), all seven jobs success. Aggregate artifact 16322659013, GitHub-reported SHA256 01407678975f90165ca420ddd4fe4d0468c512f83a45747bcf51b2e68b3bb0b0; archive not independently downloaded/replayed in this iteration.
+- Candidate: local clang/objcopy produced a 2493-byte native client. Original 1128-byte client and new source/binary Git blob identities verified against GitHub. All 16 original requests retained; 13 additional stat/list/negative requests. Exact full-disk expected hashes, 21 recovery cases and 3 persistence cases remain unchanged.
+- Actual Rust/UEFI, independent full-model checks, PowerShell host and guest QEMU FULL pending. No timing improvement or runtime PASS claimed. See STATUS.md for the active gate and limitations.
+
+---
+
 # P3.12a candidate / P3.11b qualification
 
 P3.11b accepted in bounded disposable NVMe profile: source ZIP SHA256 82e3eeadacf201f888e30daa6dcce5640fb8bd890766be75d7c524d27a6f764b; FULL log ZIP SHA256 d498121ab3aea90a5cf58c60167a458cc880b231fd29bbb12cc1b4abd0c548c4, CRC valid, SMART effective FULL 6/6 TCG, endurance=false. Replayed growth and namespace disk readback in all three actual diagnostic logs; all final partition SHA256 afe93d3939dd608859ed162a7daa3d51ea831b4e487c469131d6842cc1ff1e23. Diagnostic ZIP SHA256 2e3b96a53317e16242ac41d9815614ff853eb37c6aa28d319a35645c3683ffe8; owner e2fsck report SHA256 15f1f52e03c05551791c844f03546d9cb752fceefc55aab735603839c716e011, all five read-only passes on all three images, unchanged hashes, PASS=3 FAIL=0, WSL_EXIT_CODE=0, DEVELOPER_DIAGNOSTIC=PASS. No general write ABI or reboot persistence claim.

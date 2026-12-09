@@ -343,6 +343,12 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         Ok(inode)
     }
     fn lookup_entry(&mut self,name:&str)->Result<(u32,Inode),Error>{
+        let (ino,_,inode)=self.lookup_entry_with_parent(name)?;
+        Ok((ino,inode))
+    }
+    // Preserve the verified parent for directory operations without walking
+    // the same path a second time. No cached inode survives this session.
+    fn lookup_entry_with_parent(&mut self,name:&str)->Result<(u32,u32,Inode),Error>{
         if !crate::vfs::valid_relative(name){return Err(Error::Path);}
         let mut dirs=[0u32;4];let mut dir_blocks=[0u32;4*MAX_DIR_BLOCKS];let mut seen_blocks=0usize;let mut dir=2;let mut parent=2;
         let mut parts=name.split('/').peekable();let mut depth=0;
@@ -353,11 +359,34 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
             if duplicate{return Err(Error::Format);}
             let n=selected.ok_or(Error::Missing)?;let inode=self.inode(n)?;
             if dirs[..depth].contains(&n) || inode.references(&dir_blocks[..seen_blocks]){return Err(Error::Chain);}
-            if parts.peek().is_none(){return Ok((n,inode));}
+            if parts.peek().is_none(){return Ok((n,dir,inode));}
             if inode.mode!=0x4000{return Err(Error::Path);}
             parent=dir;dir=n;
         }
         Err(Error::Path)
+    }
+    // Empty relative path means the ext2 mount root. Directory enumeration
+    // omits dot/dotdot but includes both files and subdirectories, unlike
+    // the legacy file-only catalog. scan_dir validates the complete directory
+    // even after the requested entry is selected.
+    pub(crate) fn entry_metadata(&mut self,path:&str,index:Option<usize>)->Result<Option<crate::vfs::EntryMetadata>,Error>{
+        use crate::vfs::EntryMetadata;
+        let (ino,parent,inode)=if path.is_empty(){(2,2,self.inode(2)?)}else{self.lookup_entry_with_parent(path)?};
+        if let Some(index)=index{
+            let mut at=0usize;let mut selected=None;let mut name=[0u8;64];let mut len=0;
+            self.scan_dir(ino,parent,&inode,|bytes,n,_|{
+                if at==index{
+                    selected=Some(n);len=bytes.len();name[..len].copy_from_slice(bytes);true
+                }else{at+=1;false}
+            })?;
+            return match selected{
+                Some(n)=>{let entry=self.inode(n)?;Ok(Some(EntryMetadata::new(&name[..len],entry.size,entry.mode)?))},
+                None=>Ok(None),
+            };
+        }
+        if inode.mode==0x4000{self.scan_dir(ino,parent,&inode,|_,_,_|false)?;}
+        let name=path.rsplit('/').next().unwrap_or("").as_bytes();
+        Ok(Some(EntryMetadata::new(name,inode.size,inode.mode)?))
     }
 }
 impl<Bk:Backend> Filesystem for Ext2<'_,Bk>{

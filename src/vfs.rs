@@ -8,6 +8,24 @@ impl DirEntry {
         core::str::from_utf8(self.name.get(..self.len).ok_or(Error::Format)?).map_err(|_| Error::Format)
     }
 }
+// Stable typed metadata record for the bounded ext2 workspace ABI.
+// Encoding is explicit: no padding, kernel pointers or uninitialized bytes.
+pub(crate) const ENTRY_METADATA_BYTES:usize=80;
+pub(crate) struct EntryMetadata{size:u64,kind:u8,len:u8,name:[u8;64]}
+impl EntryMetadata{
+    pub(crate) fn new(name:&[u8],size:u64,mode:u16)->Result<Self,Error>{
+        if name.len()>64{return Err(Error::Buffer);}
+        let kind=match mode{0x8000=>1,0x4000=>2,_=>return Err(Error::Unsupported)};
+        let mut bytes=[0u8;64];bytes[..name.len()].copy_from_slice(name);
+        Ok(Self{size,kind,len:name.len() as u8,name:bytes})
+    }
+    pub(crate) fn encode(&self)->[u8;ENTRY_METADATA_BYTES]{
+        let mut raw=[0u8;ENTRY_METADATA_BYTES];
+        raw[..8].copy_from_slice(&self.size.to_le_bytes());
+        raw[8]=self.kind;raw[9]=self.len;raw[16..].copy_from_slice(&self.name);
+        raw
+    }
+}
 // Relative paths are resolved inside a single admitted mutation transaction.
 // This is not permission to write through a read-only VFS mount.
 #[derive(Clone,Copy)]

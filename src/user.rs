@@ -878,6 +878,32 @@ fn serve_repeat_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u
         plan.repeat_fd=Some(UserFile{id:next,path:name,len:len as usize,size,offset:0});plan.repeat_next=after;
         return next as i64;
     }
+    // Workspace-only stat/enumeration. Input path and output record share
+    // a task-private 80-byte buffer. Snapshot the input before any I/O;
+    // never copy on EOF or error and never retain the user address.
+    if matches!(op,23|24){
+        use crate::vfs::ENTRY_METADATA_BYTES;
+        if !plan.workspace{return -38;}
+        if (op==23 && id!=0) || !(5..=70).contains(&len){return -22;}
+        let Some(alias)=file_stack_alias(space,ptr,ENTRY_METADATA_BYTES as u64) else{return -14;};
+        let mut name=[0u8;70];
+        for (i,b) in name[..len as usize].iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+        let Ok(path)=core::str::from_utf8(&name[..len as usize]) else{return -22;};
+        let index=if op==24{
+            let Ok(index)=usize::try_from(id) else{return -22;};
+            Some(index)
+        }else{None};
+        return match storage.user_ext2_metadata(path,index){
+            Ok(Some(entry))=>{
+                let bytes=entry.encode();
+                for (i,&b) in bytes.iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
+                1
+            },
+            Ok(None) if op==24=>0,
+            Ok(None)=>-5,
+            Err(e)=>errno(e),
+        };
+    }
     if !matches!(op,19..=22){return -38;}
     let Some(fd)=plan.repeat_fd.filter(|f|f.id==id) else{return -9;};
     if op==20{
@@ -1249,11 +1275,11 @@ impl TaskTable {
     pub(crate) fn spawn_file_mutation_workspace(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
         self.guard();
         if self.slots.iter().any(Option::is_some){return None;}
-        const CODE:&[u8;1128]=include_bytes!("../apps/file_mutation_workspace.bin");
+        const CODE:&[u8;2493]=include_bytes!("../apps/file_mutation_workspace.bin");
         let template=crate::elf::HELLO;
         if crate::elf::parse(template).is_none() || template.len()<4096
             || u64::from_le_bytes(template[32..40].try_into().ok()?)!=64{return None;}
-        let mut raw=[0u8;4096+1128];
+        let mut raw=[0u8;4096+2493];
         raw[..4096].copy_from_slice(&template[..4096]);
         raw[24..32].copy_from_slice(&crate::elf::BASE.to_le_bytes());
         raw[40..48].fill(0);raw[58..64].fill(0);
