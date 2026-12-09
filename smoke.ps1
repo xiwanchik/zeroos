@@ -1,4 +1,4 @@
-param([string]$QemuPath = '', [string]$Firmware = '', [int]$Timeout = 90, [string]$FirmwareVars = "", [ValidateSet("FAST","SMART","FULL")][string]$TestMode = "SMART", [switch]$RepeatP03, [switch]$ProbeWhpx, [switch]$Endurance)
+param([string]$QemuPath = '', [string]$Firmware = '', [int]$Timeout = 90, [string]$FirmwareVars = "", [ValidateSet("FAST","SMART","FULL")][string]$TestMode = "SMART", [switch]$RepeatP03, [switch]$ProbeWhpx, [switch]$Endurance, [ValidateSet("All","Matrix","Recovery1","Recovery2")][string]$QualificationShard="All")
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if (-not (Test-Path 'esp/EFI/BOOT/BOOTX64.EFI')) { throw 'Build first.' }
@@ -14,6 +14,7 @@ $effectiveMode = Resolve-ZeroTestMode -Requested $TestMode
 # A caller must explicitly request it; never run it on a reduced matrix.
 if ($Endurance -and $effectiveMode -ne 'FULL') { throw 'Endurance requires FULL matrix.' }
 $runEndurance = [bool]$Endurance
+if ($QualificationShard -ne 'All' -and ($effectiveMode -ne 'FULL' -or $TestMode -ne 'FULL' -or $runEndurance -or $ProbeWhpx -or $RepeatP03)){throw 'Qualification shards require explicit ordinary FULL; not standalone qualification'}
 Write-Host "TEST POLICY: mode=$effectiveMode endurance=$runEndurance"
 $cases = @(@{Ram=256;Cpu=1},@{Ram=512;Cpu=2},@{Ram=2048;Cpu=4})
 if ($effectiveMode -ne 'FULL') { $cases = @(@{Ram=512;Cpu=2}) }
@@ -31,7 +32,8 @@ $bootPollMs = if ($env:ZEROOS_SLOW_POLL -eq '1') { 250 } else { 50 }
 $pacing = if ($env:ZEROOS_QMP_SLOW_KEYS -eq '1') { 'slow_120ms' } elseif ($runEndurance -or $env:ZEROOS_QMP_BASELINE_KEYS -eq '1') { 'baseline_60ms' } elseif ($env:ZEROOS_QMP_SAFE_KEYS -eq '1') { 'fast_30ms' } elseif ($env:ZEROOS_QMP_PREVIOUS_KEYS -eq '1') { 'fast_15ms' } elseif ($env:ZEROOS_QMP_SPEED1_KEYS -eq '1') { 'fast_12ms' } else { 'fast_10ms' }
 $keyTimerPolicy = if (($pacing -eq 'fast_10ms' -or $pacing -eq 'fast_12ms' -or $pacing -eq 'fast_15ms') -and $env:ZEROOS_QMP_LEGACY_TIMER -ne '1') { 'high_resolution_preferred' } else { 'legacy_sleep' }
 @("requested=$TestMode", "effective=$effectiveMode", "profiles=$($cases.Count)", "endurance=$($runEndurance.ToString().ToLowerInvariant())", "input_pacing=$pacing", "key_timer_policy=$keyTimerPolicy", "boot_poll_ms=$bootPollMs", 'accelerator=tcg', 'full_matrix_required_for_release=true', 'normal_and_diagnostic_same_efi=true') | Set-Content 'logs/test-mode.txt'
-Write-Host "ZEROOS TEST MODE: $effectiveMode ($($cases.Count) VM); only FULL is a release acceptance run."
+"qualification_shard=$QualificationShard" | Add-Content 'logs/test-mode.txt'
+Write-Host "ZEROOS TEST MODE: $effectiveMode shard=$QualificationShard ($($cases.Count) matrix VM); only complete FULL evidence is a release acceptance run."
 # Preserve the qualified emulator environment and snapshot baseline. No silent fallback.
 $pin = Get-Content -LiteralPath 'tests/p03-baseline.json' -Raw | ConvertFrom-Json
 $environmentHashes = @{}
@@ -71,6 +73,48 @@ foreach ($phase in @('cut','recut','recover')) {
     }
 }
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
+# Independent private disks, balanced lanes of 8 cases each.
+# Keep the original serial execution available for diagnosis.
+$lane1={
+    param($pair,$pin,$efiHash,$Timeout)
+    foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
+}
+$lane2={
+    param($pair,$pin,$efiHash,$Timeout)
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -BinaryIntent
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -BinaryIntent
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption header
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption data
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -SectorJournal
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -SectorJournal
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
+}
+
+$recoveryCases1=@('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject')
+$recoveryCases2=@('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject')
+if ($QualificationShard -in @('Recovery1','Recovery2')){
+    # One VM at a time on an isolated runner. Never count this as a full matrix.
+    $lane=if ($QualificationShard -eq 'Recovery1'){$lane1}else{$lane2}
+    $names=if ($QualificationShard -eq 'Recovery1'){$recoveryCases1}else{$recoveryCases2}
+    foreach($case in $names){
+        Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
+        foreach($phase in @('cut','recover','recut','reject')){foreach($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
+    }
+    'recovery_lanes=1' | Add-Content 'logs/test-mode.txt'
+    & $lane $pair $pin $efiHash $Timeout
+    foreach($case in $names){
+        if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery shard $case not PASS"}
+    }
+    'recovery=PASS' | Add-Content 'logs/test-mode.txt'
+    ("recovery_wall={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
+    'shard_status=PASS' | Add-Content 'logs/test-mode.txt'
+    return
+}
 function Test-PersistentNvme([string]$Data,[bool]$Normal) {
     $expected=if ($Normal) {@(0,1,1,1,1)} else {@(0,1,1,1,1,0,1,0)}
     $requests=if ($Normal) {@(89,73,73,92,109)} else {@(73,73,92,109,69,71,111,71)}
@@ -1103,6 +1147,13 @@ if ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -eq 'PASS'){
 }
 "batch_persistence=$batchPersistenceStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "BATCH PERSISTENCE $batchPersistenceStatus"
+if ($QualificationShard -eq 'Matrix'){
+    if ($results.Count -ne 6 -or @($results|Where-Object {$_ -notmatch ' PASS '}).Count -ne 0 -or $persistenceStatus -ne 'PASS' -or $binaryPersistenceStatus -ne 'PASS' -or $batchPersistenceStatus -ne 'PASS'){throw 'Matrix/persistence shard failed'}
+    'recovery=DEFERRED_SHARD' | Add-Content 'logs/test-mode.txt'
+    ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
+    'shard_status=PASS' | Add-Content 'logs/test-mode.txt'
+    return
+}
 $recoveryStatus='SKIPPED'
 foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')){
     Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
@@ -1110,28 +1161,10 @@ foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-
 }
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
-        # Independent private disks, balanced lanes of 8 cases each.
-        # Keep the original serial execution available for diagnosis.
-        $lane1={
-            param($pair,$pin,$efiHash,$Timeout)
-            foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
-        }
-        $lane2={
-            param($pair,$pin,$efiHash,$Timeout)
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -BinaryIntent
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -BinaryIntent
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption header
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption data
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -SectorJournal
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -SectorJournal
-            Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
-        }
-        $parallel=[Environment]::ProcessorCount -ge 4 -and -not $runEndurance -and $env:ZEROOS_SERIAL_RECOVERY -ne '1'
+        # Shared lane definitions above; no cases are duplicated or omitted.
+        # Same-runner parallelism remains experimental: it caused a real IRQ
+        # qualification failure. No automatic fallback/retry or relaxed IRQ gate.
+        $parallel=$env:ZEROOS_EXPERIMENTAL_PARALLEL_RECOVERY -eq '1' -and [Environment]::ProcessorCount -ge 4 -and -not $runEndurance -and $env:ZEROOS_SERIAL_RECOVERY -ne '1'
         $recoveryClock=[Diagnostics.Stopwatch]::StartNew()
         if ($parallel){
             'recovery_lanes=2' | Add-Content 'logs/test-mode.txt'

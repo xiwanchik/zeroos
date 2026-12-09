@@ -400,6 +400,18 @@ def batch_contract():
     assert 'Assert-ZeroBatchMutationLog $evidence $phase' in ps and 'Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout -Batch' in s and '-BatchPersistence' in ps
     assert 'ZEROOS_P3_BATCH_STAGED OPS=8' in ps and 'ZEROOS_SERIAL_RECOVERY' in s and 'Start-Job -ArgumentList' in s
     assert 'recovery_lanes=2' in s and 'recovery_lanes=1' in s and 'recovery_wall=' in s
+    assert "$env:ZEROOS_EXPERIMENTAL_PARALLEL_RECOVERY -eq '1'" in s
+    assert "if ($QualificationShard -in @('Recovery1','Recovery2'))" in s and "if ($QualificationShard -eq 'Matrix')" in s
+    assert "'recovery=DEFERRED_SHARD'" in s and "'shard_status=PASS'" in s
+    ci=(ROOT/'.github/workflows/ci.yml').read_text()
+    assert 'shard: [Matrix, Recovery1, Recovery2]' in ci and 'fail-fast: false' in ci
+    assert 'needs: [windows-prepare, windows-shards]' in ci and 'ZEROOS_SERIAL_RECOVERY:' in ci
+    assert 'Prepared artifact digest mismatch' in ci and 'Different prepared binary across FULL shards' in ci
+    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=16/16' in ci
+    assert 'Duplicate recovery evidence' in ci and 'Recovery report count mismatch' in ci
+    # Distinct exact case lists, matching the complete old recovery gate.
+    groups=[re.findall(r"'(recovery[^']*)'",s.split('$recoveryCases'+str(i)+'=@(',1)[1].split(')',1)[0]) for i in (1,2)]
+    assert len(groups[0])==len(groups[1])==8 and len(set(groups[0]+groups[1]))==16
     assert '30000+1000*[int]$lane' in ps and 'Get-ZeroRecoveryPort' in ps
     assert '[switch]$BatchPersistence' in q and 'persistbatchwrite' in (ROOT/'src/terminal.rs').read_text()
     print('PASS: independently rebuilt CPL3 batch client, actual request payload, full preflight and host coverage contracts (static)')

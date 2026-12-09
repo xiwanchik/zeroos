@@ -99,48 +99,80 @@ jobs:
           path: evidence/
           if-no-files-found: warn
           retention-days: 30
-  windows-full:
-    name: Strict Windows FULL (opt-in)
+  windows-prepare:
+    name: Prepare single Windows EFI
     if: (github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)
-    # Explicit, one-shot standard runner image comparison. No larger runner
-    # or change to the pinned QEMU/UEFI qualification environment.
     runs-on: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[windows-2022-control]') && 'windows-2022' || 'windows-latest' }}
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Run existing FULL qualification without changing environment pins
+      - name: Build once for all Windows qualification shards
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force logs | Out-Null
-          git rev-parse HEAD | Set-Content logs/CI_SOURCE_COMMIT.txt
-          @("logical_processors=$([Environment]::ProcessorCount)", "runner_image_os=$env:ImageOS", "runner_image_version=$env:ImageVersion", "runner_arch=$env:RUNNER_ARCH", "role=candidate") | Set-Content logs/CI_HOST_ENV.txt
-          & .\start.ps1 -TestMode FULL
-          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "FULL exit code $LASTEXITCODE" }
-          $rows = @(Get-Content logs/results.txt)
-          if ($rows.Count -ne 6 -or @($rows | Where-Object { $_ -notmatch ' PASS ' }).Count -ne 0) { throw 'FULL matrix not 6/6 PASS' }
-          if (Test-Path persistence.ps1) {
-            if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Persistence not PASS' }
-            if ((Get-Content logs/persistence-binary-result.txt) -notcontains 'final_status=PASS') { throw 'Binary persistence not PASS' }
-            if ((Get-Content logs/persistence-batch-result.txt) -notcontains 'final_status=PASS') { throw 'Batch persistence not PASS' }
-          }
-          foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data')) {
-            if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
-          }
-          foreach ($case in @('recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')) {
-            if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
-          }
-          foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {
-            if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
-          }
+          New-Item -ItemType Directory -Force prepared | Out-Null
+          & .\build.ps1
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Prepared build failed' }
+          Copy-Item -LiteralPath esp/EFI/BOOT/BOOTX64.EFI -Destination prepared/BOOTX64.EFI
+          Copy-Item -LiteralPath apps/native.elf -Destination prepared/native.elf
+          $source=(git rev-parse HEAD).Trim()
+          if ($source -cne $env:GITHUB_SHA){throw 'Prepared source mismatch'}
+          @{source=$source;efi=(Get-FileHash prepared/BOOTX64.EFI -Algorithm SHA256).Hash;native=(Get-FileHash prepared/native.elf -Algorithm SHA256).Hash;rustc=(& rustc --version | Out-String).Trim()} | ConvertTo-Json | Set-Content prepared/manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zeroos-prepared-${{ github.sha }}
+          path: prepared/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+  windows-shards:
+    name: Windows FULL shard (${{ matrix.shard }})
+    needs: windows-prepare
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)
+    runs-on: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[windows-2022-control]') && 'windows-2022' || 'windows-latest' }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [Matrix, Recovery1, Recovery2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: zeroos-prepared-${{ github.sha }}
+          path: prepared
+      - name: Run isolated FULL shard with pinned environment
+        shell: powershell
+        env:
+          ZEROOS_CI_SHARD: ${{ matrix.shard }}
+          ZEROOS_SERIAL_RECOVERY: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs,esp/EFI/BOOT | Out-Null
+          $manifest=Get-Content prepared/manifest.json -Raw | ConvertFrom-Json
+          $source=(git rev-parse HEAD).Trim()
+          if ($source -cne $env:GITHUB_SHA -or $manifest.source -cne $source){throw 'Shard source mismatch'}
+          if ((Get-FileHash prepared/BOOTX64.EFI -Algorithm SHA256).Hash -cne $manifest.efi -or (Get-FileHash prepared/native.elf -Algorithm SHA256).Hash -cne $manifest.native){throw 'Prepared artifact digest mismatch'}
+          Copy-Item -LiteralPath prepared/BOOTX64.EFI -Destination esp/EFI/BOOT/BOOTX64.EFI -Force
+          Copy-Item -LiteralPath prepared/native.elf -Destination apps/native.elf -Force
+          Copy-Item -LiteralPath prepared/manifest.json -Destination logs/CI_PREPARED.json -Force
+          $source | Set-Content logs/CI_SOURCE_COMMIT.txt
+          @("logical_processors=$([Environment]::ProcessorCount)", "runner_image_os=$env:ImageOS", "runner_image_version=$env:ImageVersion", "runner_arch=$env:RUNNER_ARCH", "role=candidate", "qualification_shard=$env:ZEROOS_CI_SHARD") | Set-Content logs/CI_HOST_ENV.txt
+          & .\start.ps1 -TestMode FULL -PreparedEfi -QualificationShard $env:ZEROOS_CI_SHARD
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Shard exit code $LASTEXITCODE" }
+          if ((Get-Content logs/test-mode.txt) -notcontains 'shard_status=PASS'){throw 'Shard did not pass'}
+          if ((Get-FileHash esp/EFI/BOOT/BOOTX64.EFI -Algorithm SHA256).Hash -cne $manifest.efi -or (Get-FileHash apps/native.elf -Algorithm SHA256).Hash -cne $manifest.native){throw 'Shard executable changed'}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zeroos-full-${{ github.sha }}
+          name: zeroos-full-part-${{ github.sha }}-${{ matrix.shard }}
           path: logs/
-          if-no-files-found: warn
+          if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
       # One-shot A/B control on the same runner, after preserving candidate
@@ -148,14 +180,14 @@ jobs:
       # substitutes baseline evidence for candidate qualification.
       - name: Checkout previously qualified reference for one-shot control
         id: baseline_checkout
-        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') }}
+        if: ${{ always() && !cancelled() && matrix.shard == 'Matrix' && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') }}
         uses: actions/checkout@v4
         with:
           ref: b6dc7f8ef8acc6fc37d78c5c6c3ec488ef953967
           path: _baseline_control
           persist-credentials: false
       - name: Run reference FULL independently on the same runner
-        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && matrix.shard == 'Matrix' && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
         working-directory: _baseline_control
         shell: powershell
         run: |
@@ -171,10 +203,114 @@ jobs:
           if ($rows.Count -ne 6 -or @($rows | Where-Object { $_ -notmatch ' PASS ' }).Count -ne 0) { throw 'Reference FULL matrix not 6/6 PASS' }
           if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Reference persistence not PASS' }
       - name: Preserve reference-only evidence
-        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && matrix.shard == 'Matrix' && github.event_name == 'push' && github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[baseline-control]') && steps.baseline_checkout.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: zeroos-reference-b6dc7f8ef8acc6fc37d78c5c6c3ec488ef953967-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: _baseline_control/logs/
           if-no-files-found: warn
+          retention-days: 30
+  windows-full:
+    name: Strict Windows FULL (aggregate)
+    needs: [windows-prepare, windows-shards]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)) }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zeroos-full-part-${{ github.sha }}-*
+          path: full-parts
+      - name: Require all exact-source shards and aggregate evidence
+        shell: powershell
+        env:
+          PREPARE_RESULT: ${{ needs.windows-prepare.result }}
+          SHARDS_RESULT: ${{ needs.windows-shards.result }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PREPARE_RESULT -cne 'success' -or $env:SHARDS_RESULT -cne 'success'){throw 'FULL requires successful preparation and every shard'}
+          $prefix="full-parts/zeroos-full-part-$env:GITHUB_SHA"
+          $shards=@('Matrix','Recovery1','Recovery2')
+          $dirs=@(Get-ChildItem -LiteralPath full-parts -Directory)
+          if ($dirs.Count -ne 3){throw 'FULL shard artifact inventory mismatch'}
+          $pin=Get-Content tests/p03-baseline.json -Raw | ConvertFrom-Json
+          $manifest=$null
+          foreach($shard in $shards){
+            $dir="$prefix-$shard"
+            $source=(Get-Content -LiteralPath "$dir/CI_SOURCE_COMMIT.txt" -Raw).Trim()
+            $m=Get-Content -LiteralPath "$dir/CI_PREPARED.json" -Raw | ConvertFrom-Json
+            $envHashes=Get-Content -LiteralPath "$dir/boot-environment.json" -Raw | ConvertFrom-Json
+            $mode=@(Get-Content -LiteralPath "$dir/test-mode.txt")
+            foreach($required in @('requested=FULL','effective=FULL','profiles=6','endurance=false',"qualification_shard=$shard",'shard_status=PASS')){
+              if (@($mode|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Missing exact $shard mode: $required"}
+            }
+            if ($source -cne $env:GITHUB_SHA -or $m.source -cne $source -or $m.efi -cnotmatch '^[A-F0-9]{64}$' -or $m.native -cnotmatch '^[A-F0-9]{64}$' -or $envHashes.efi_sha256 -cne $m.efi -or (Get-FileHash -LiteralPath "$dir/native.elf" -Algorithm SHA256).Hash -cne $m.native){throw "Shard executable/source mismatch: $shard"}
+            foreach($key in @('qemu_sha256','firmware_code_sha256','firmware_vars_sha256')){
+              if ($envHashes.$key -cne $pin.$key){throw "Shard environment pin mismatch: $shard $key"}
+            }
+            if ($null -eq $manifest){$manifest=$m}elseif ($manifest.efi -cne $m.efi -or $manifest.native -cne $m.native -or $manifest.rustc -cne $m.rustc){throw 'Different prepared binary across FULL shards'}
+            foreach($err in @(Get-ChildItem -LiteralPath $dir -Filter '*.stderr.log' -File)){
+              if ($err.Length -ne 0){throw "Nonempty stderr: $shard $($err.Name)"}
+            }
+          }
+          $matrix="$prefix-Matrix"
+          $rows=@(Get-Content -LiteralPath "$matrix/results.txt")
+          $profiles=@('ram256-cpu1-normal','ram512-cpu2-normal','ram2048-cpu4-normal','ram256-cpu1','ram512-cpu2','ram2048-cpu4')
+          if ($rows.Count -ne 6){throw 'FULL matrix not 6/6 PASS'}
+          foreach($profile in $profiles){
+            if (@($rows|Where-Object {$_ -ceq "$profile PASS (logs/$profile.serial.log)"}).Count -ne 1){throw "Matrix profile missing/failed: $profile"}
+            foreach($suffix in @('serial.log','stderr.log')){if (-not (Test-Path -LiteralPath "$matrix/$profile.$suffix" -PathType Leaf)){throw "Matrix evidence missing: $profile.$suffix"}}
+          }
+          function Assert-Report($Dir,$Case,$Phases){
+            $report=@(Get-Content -LiteralPath "$Dir/$Case-result.txt")
+            if (@($report|Where-Object {$_ -ceq 'final_status=PASS'}).Count -ne 1 -or @($report|Where-Object {$_ -match '^(reason|integrity_error|final_status=FAIL)'}).Count){throw "Report failure: $Case"}
+            foreach($phase in $Phases){
+              if (@($report|Where-Object {$_ -ceq "${phase}_status=PASS"}).Count -ne 1){throw "Phase missing: $Case $phase"}
+              foreach($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){
+                if (-not (Test-Path -LiteralPath "$Dir/$Case-$phase.$suffix" -PathType Leaf)){throw "Phase evidence missing: $Case-$phase.$suffix"}
+              }
+            }
+          }
+          foreach($case in @('persistence','persistence-binary','persistence-batch')){Assert-Report $matrix $case @('write','read')}
+          $first="$prefix-Recovery1";$second="$prefix-Recovery2"
+          foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {
+            $phases=if ($case -eq 'recovery-repeat'){@('cut','recut','recover')}elseif ($case -eq 'recovery-reject'){@('cut','reject')}else{@('cut','recover')}
+            Assert-Report $first $case $phases
+          }
+          foreach($case in @('recovery-binary','recovery-binary-reject')){ $phases=if ($case -eq 'recovery-binary-reject'){@('cut','reject')}else{@('cut','recover')};Assert-Report $first $case $phases }
+          foreach($case in @('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject')){
+            $phases=if ($case -in @('recovery-binary-header','recovery-binary-data','recovery-sector-reject')){@('cut','reject')}else{@('cut','recover')}
+            Assert-Report $second $case $phases
+          }
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
+          foreach($shard in @('Recovery1','Recovery2')){
+            $dir="$prefix-$shard"
+            foreach($file in @(Get-ChildItem -LiteralPath $dir -Filter 'recovery-*' -File)){
+              if (Test-Path -LiteralPath "logs/$($file.Name)"){throw "Duplicate recovery evidence: $($file.Name)"}
+              Copy-Item -LiteralPath $file.FullName -Destination logs
+            }
+          }
+          if (@(Get-ChildItem -LiteralPath logs -Filter 'recovery-*-result.txt' -File).Count -ne 15 -or -not (Test-Path -LiteralPath logs/recovery-result.txt)){throw 'Recovery report count mismatch'}
+          foreach($shard in $shards){
+            $dir="$prefix-$shard"
+            foreach($name in @('CI_HOST_ENV.txt','CI_SOURCE_COMMIT.txt','CI_PREPARED.json','boot-environment.json','test-mode.txt','test-timing.txt','stage-timing.txt')){
+              Copy-Item -LiteralPath "$dir/$name" -Destination "logs/$shard-$name"
+            }
+          }
+          # Aggregation is explicit: do not present summed shard times as wall time.
+          $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
+          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
+          @('final_status=PASS','source='+$manifest.source,'efi_sha256='+$manifest.efi,'matrix=6/6','persistence=3/3','recovery=16/16','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 16 recovery cases'
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: zeroos-full-${{ github.sha }}
+          path: logs/
+          if-no-files-found: error
+          overwrite: true
           retention-days: 30
