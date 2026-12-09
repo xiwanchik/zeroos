@@ -645,6 +645,14 @@ impl Runtime {
     // Quiesce is a BSP lifecycle barrier, not ACPI suspend or PCI power-off.
     // Reject outstanding I/O without changing ownership or DMA state.
     pub(crate) fn quiesce(&mut self)->Result<(),Error> {
+        self.quiesce_inner(false)
+    }
+    pub(crate) fn quiesce_mixed_reader(&mut self)->Result<(),Error>{
+        // A live read queue after the writer's barrier is mandatory.
+        if self.quiesced || self.read_queue.is_none(){return Err(Error::Io);}
+        self.quiesce_inner(true)
+    }
+    fn quiesce_inner(&mut self,mixed_reader:bool)->Result<(),Error>{
         if self.failed || self.async_active() || !self.owns_controller() {return Err(Error::Io);}
         if self.quiesced {return Ok(());}
         self.invalidate_cache();
@@ -676,9 +684,15 @@ impl Runtime {
         if !mapped || !clean || !disabled {self.failed=true;return Err(Error::Io);}
         self.quiesced=true;
         serial::line("");
-        if let Some(cid)=flush_cid {log("ZEROOS_P3_QUIESCE_FLUSH CID=",cid as u64);}
-        else {serial::line("ZEROOS_P3_QUIESCE_ALREADY_STOPPED");}
-        serial::line("ZEROOS_P3_QUIESCE_STOP_OK");
+        if mixed_reader{
+            let Some(cid)=flush_cid else{return Err(Error::Io);};
+            log("ZEROOS_P3_MIX_FINAL_FLUSH CID=",cid as u64);
+            serial::line("ZEROOS_P3_MIX_FINAL_STOP_OK");
+        }else{
+            if let Some(cid)=flush_cid {log("ZEROOS_P3_QUIESCE_FLUSH CID=",cid as u64);}
+            else {serial::line("ZEROOS_P3_QUIESCE_ALREADY_STOPPED");}
+            serial::line("ZEROOS_P3_QUIESCE_STOP_OK");
+        }
         Ok(())
     }
     // Reopen lazily on the next request. No queue/DMA state is carried

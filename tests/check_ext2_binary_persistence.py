@@ -248,7 +248,18 @@ def intent_model():
     # 3 GPT sectors and 2 tables of 128 entries (32 sectors each).
     # Bad header is rejected after one additional read, bad payload after two.
     assert 3+2*(128//4)+1==68 and 3+2*(128//4)+2==69
-    print('PASS: independent full disk binary intent cut, endpoint, user commit and corruption oracles')
+    # The binary persistence write now uses the same durable writer plus
+    # an independent ordinary file-probe task, without adding a VM pair.
+    u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text();q=(ROOT/'qmp-input.ps1').read_text()
+    spawn=u.split('fn spawn_mixed_file_reader',1)[1].split('fn spawn_file_pair',1)[0]
+    assert 'include_bytes!("../apps/file_probe.elf")' in spawn and 'w.process.space.root==r.process.space.root' in spawn
+    assert '?.file_probe=true' in spawn and 'file_mutation=Some' not in spawn
+    assert 'pid.is_none_or(|id|t.process.pid==id)' in u
+    ordered(t,('tasks.service_file_probe_for(storage,Some(*reader))','tasks.service_file_probe_for(storage,Some(writer))','storage.resume_storage()','ZEROOS_P3_MIX_READER_RESUMED','storage.quiesce_mixed_reader()','ZEROOS_P3_MIX_DONE'))
+    ordered(q,("Wait-Guest 'ZEROOS_P3_MIX_WAIT_UI'","Send-Keys @('v','e','r','s','i','o','n','ret')","Wait-Guest 'ZEROOS_P3_MIX_UI_VERSION_OK'"))
+    assert 'Assert-ZeroMixedFileLog $Data $pidText' in ps and '$returns.Count -ne 55' in ps and '$returns[16].Index -le $indexes[3]' in ps
+    assert 'self.quiesce_inner(true)' in n and 'self.quiesced || self.read_queue.is_none()' in n
+    print('PASS: independent full disk binary intent cut, endpoint, user commit, corruption and mixed workload source contracts')
     mark='ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1'
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(mark)==1,path

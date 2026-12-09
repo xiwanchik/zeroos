@@ -606,7 +606,12 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         if ($PersistencePhase) {
             Wait-Guest 'IDLE_TIMER_WAKE_OK'
             if ($PersistencePhase -eq 'write') {
-                if ($BinaryPersistence){Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','w','r','i','t','e','ret')}
+                if ($BinaryPersistence){
+                    Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','w','r','i','t','e','ret')
+                    Wait-Guest 'ZEROOS_P3_MIX_WAIT_UI'
+                    Send-Keys @('v','e','r','s','i','o','n','ret')
+                    Wait-Guest 'ZEROOS_P3_MIX_UI_VERSION_OK'
+                }
                 else {Send-Keys @('p','e','r','s','i','s','t','w','r','i','t','e','ret')}
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_WRITE_OK'
             } elseif ($PersistencePhase -eq 'read') {

@@ -1105,6 +1105,20 @@ impl TaskTable {
         let mut plan=MutationPlan::new();plan.binary=true;
         t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
     }
+    // Add a distinct read-only task to the admitted binary writer. The
+    // writer remains the only holder of the mutation capability.
+    pub(crate) fn spawn_mixed_file_reader(&mut self,frames:&mut crate::allocator::Frames,writer:u64)->Option<u64>{
+        self.guard();
+        if self.slots.iter().flatten().count()!=1 || !self.slots.iter().flatten().any(|t|
+            t.process.pid==writer && t.file_mutation.as_ref().is_some_and(|p|p.binary)){return None;}
+        let reader=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_probe.elf"))?;
+        let w=self.slots.iter().flatten().find(|t|t.process.pid==writer)?;
+        let r=self.slots.iter().flatten().find(|t|t.process.pid==reader)?;
+        if w.process.space.root==r.process.space.root
+            || w.process.space.pages.iter().any(|p|r.process.space.pages.contains(p)){return None;}
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==reader)?.file_probe=true;
+        Some(reader)
+    }
     // Two actual BSP jobs, each with a fresh private address space and
     // descriptor table. Admission is atomic from the scheduler's perspective.
     pub(crate) fn spawn_file_pair(&mut self,frames:&mut crate::allocator::Frames)->Option<(u64,u64)> {
@@ -1124,8 +1138,11 @@ impl TaskTable {
     // Called only on the controller, after the actual CPL3 context and
     // execution lease have been released. No pointer is retained across calls.
     pub(crate) fn service_file_probe(&mut self,storage:&mut crate::nvme::Runtime)->bool {
+        self.service_file_probe_for(storage,None)
+    }
+    pub(crate) fn service_file_probe_for(&mut self,storage:&mut crate::nvme::Runtime,pid:Option<u64>)->bool {
         self.guard();
-        let Some(t)=self.slots.iter_mut().flatten().find(|t| t.file_probe && !t.ap_runtime
+        let Some(t)=self.slots.iter_mut().flatten().find(|t| pid.is_none_or(|id|t.process.pid==id) && t.file_probe && !t.ap_runtime
             && t.owner.is_none() && t.process.state==ProcessState::Blocked
             && matches!(t.blocked,Some(Block::FileRead(_)))) else {return false;};
         let Some(Block::FileRead(token))=t.blocked else {crate::halt();};

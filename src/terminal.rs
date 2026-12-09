@@ -257,6 +257,10 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut file_probe:Option<(u64,u64)>=None; // PID, free frames
     let mut file_pair:Option<(u64,u64,u64)>=None; // two PIDs, free frames
     let mut file_mutation:Option<(u64,u64)>=None; // dedicated persistence ELF
+    // reader PID, actual UI acknowledgement, read/write request counts.
+    // Diagnostic workload only; the two tasks still use ordinary CPL3
+    // requests and the scheduler, never direct test-only disk access.
+    let mut mixed_reader:Option<(u64,bool,u8,u8)>=None;
     loop {
         let scheduled = tasks.auto_slice();
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
@@ -456,11 +460,45 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 }
             }
         }
-        let file_serviced=if ((file_probe.is_some() || file_pair.is_some()) || file_mutation.is_some()) && !storage.async_active() && !smp_probe.active() {tasks.service_file_probe(storage)} else {false};
+        let file_serviced=if storage.async_active() || smp_probe.active(){false}
+        else if let Some((reader,ui,reads,writes))=mixed_reader.as_mut(){
+            let Some((writer,_))=file_mutation else{crate::halt();};
+            if *reads>=1 && *writes>=1 && !*ui {false}
+            else if *reads<55 && (*reads<=*writes || *writes==17){
+                if tasks.service_file_probe_for(storage,Some(*reader)){
+                    *reads+=1;
+                    if *reads==1 && *writes==1{serial::line("ZEROOS_P3_MIX_WAIT_UI");}
+                    true
+                }else{false}
+            }else if *writes<17{
+                if tasks.service_file_probe_for(storage,Some(writer)){
+                    *writes+=1;
+                    if *reads==1 && *writes==1{serial::line("ZEROOS_P3_MIX_WAIT_UI");}
+                    if *writes==16{
+                        // The qualified writer has stopped/quiesced the
+                        // controller before returning success. Reopen for
+                        // the independent reader, discarding the old cache.
+                        if storage.resume_storage().is_err(){serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();}
+                        serial::line("ZEROOS_P3_MIX_READER_RESUMED");
+                    }
+                    true
+                }else{false}
+            }else{false}
+        }else if (file_probe.is_some() || file_pair.is_some()) || file_mutation.is_some(){tasks.service_file_probe(storage)}else{false};
         let scheduled=scheduled || file_serviced;
         if let Some((pid,free))=file_mutation {
-            if let Some(ok)=tasks.file_probe_done(pid) {
-                if !ok || tasks.reap(frames)!=1 || frames.remaining()!=free || tasks.list().next().is_some() {
+            let writer_done=tasks.file_probe_done(pid);
+            let reader_done=mixed_reader.map_or(Some(true),|(reader,_,_,_)|tasks.file_probe_done(reader));
+            if writer_done==Some(false) || reader_done==Some(false){serial::line("EXT2_USER_MUTATION_SELF_TEST_FAILED");crate::halt();}
+            if writer_done==Some(true) && reader_done==Some(true) {
+                let expected_tasks=if let Some((reader,ui,reads,writes))=mixed_reader {
+                    if !ui || reads!=55 || writes!=17 || storage.quiesce_mixed_reader().is_err(){
+                        serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();
+                    }
+                    serial::write("ZEROOS_P3_MIX_DONE READER=");serial::number(reader);serial::line(" READS=55 WRITES=17");
+                    2
+                }else{1};
+                if tasks.reap(frames)!=expected_tasks || frames.remaining()!=free || tasks.list().next().is_some() {
                     serial::line("EXT2_USER_MUTATION_SELF_TEST_FAILED");crate::halt();
                 }
                 serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_CLEAN PID=");serial::number(pid);
@@ -702,7 +740,14 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 match cmd {
                     Command::Empty => {},
                     Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
-                    Command::Version => console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI"),
+                    Command::Version => {
+                        console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI");
+                        if let Some((_,ui,reads,writes))=mixed_reader.as_mut(){
+                            if !*ui && *reads==1 && *writes==1{
+                                *ui=true;serial::line("ZEROOS_P3_MIX_UI_VERSION_OK");
+                            }
+                        }
+                    },
                     Command::Memory => { console.write("FREE MIB: "); console.number(frames.remaining()/256); console.line(""); }
                     Command::Idle => {
                         console.write("IDLE TIMER WAKES: "); console.number(idle.wakes); console.line("");
@@ -747,9 +792,12 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             let free=frames.remaining();
                             let Some(pid)=tasks.spawn_file_mutation_binary(frames) else {serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();};
                             if frames.remaining()!=free-6{serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();}
-                            file_mutation=Some((pid,free));
+                            let Some(reader)=tasks.spawn_mixed_file_reader(frames,pid) else{serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();};
+                            if reader==pid || frames.remaining()!=free-12{serial::line("EXT2_MIX_SELF_TEST_FAILED");crate::halt();}
+                            file_mutation=Some((pid,free));mixed_reader=Some((reader,false,0,0));
                             serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
                             serial::write(" FREE=");serial::number(free);serial::line("");
+                            serial::write("ZEROOS_P3_MIX_BEGIN READER=");serial::number(reader);serial::write(" WRITER=");serial::number(pid);serial::line("");
                         }else{
                             // Reopen actual committed contents. The host
                             // independently verifies the expected full disk hash.
