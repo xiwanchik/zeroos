@@ -86,3 +86,29 @@ pub fn receive()->Result<(u64,u64)>{
     if req.op!=abi::IPC_RECV || req.reserved!=0 || req.peer==0{return Err(Error(-5));}
     Ok((req.peer,req.value))
 }
+
+#[repr(C)]
+struct FdRequest { op:u64, fd:u64, ptr:u64, len:u64 }
+const _: () = assert!(core::mem::size_of::<FdRequest>() == abi::STDIO_BYTES as usize);
+fn fd_call(op:u64,fd:u64,ptr:u64,len:u64)->Result<u64>{
+    let req=FdRequest{op,fd,ptr,len};
+    result(unsafe{raw_syscall(abi::STDIO,&req as *const FdRequest as u64,abi::STDIO_BYTES)})
+}
+/// Blocking read from the explicitly granted foreground stdin.
+pub fn stdin_read(out:&mut[u8])->Result<usize>{
+    if out.len()>128{return Err(Error(-22));}
+    let mut bounce=[0u8;128];
+    let n=fd_call(abi::FD_READ,0,bounce.as_mut_ptr() as u64,out.len() as u64)? as usize;
+    if n>out.len(){return Err(Error(-5));}
+    out[..n].copy_from_slice(&bounce[..n]);Ok(n)
+}
+/// Bounded, copied write to stdout (1) or stderr (2).
+pub fn fd_write(fd:u64,bytes:&[u8])->Result<usize>{
+    if bytes.len()>128{return Err(Error(-22));}
+    let mut bounce=[0u8;128];bounce[..bytes.len()].copy_from_slice(bytes);
+    let n=fd_call(abi::FD_WRITE,fd,bounce.as_ptr() as u64,bytes.len() as u64)? as usize;
+    if n>bytes.len(){return Err(Error(-5));}Ok(n)
+}
+pub fn fd_close(fd:u64)->Result<()>{
+    if fd_call(abi::FD_CLOSE,fd,0,0)?!=0{return Err(Error(-5));}Ok(())
+}

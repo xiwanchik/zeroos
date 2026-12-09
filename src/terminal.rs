@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, ExecFile, ExecWorkspace, ExecIpc, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, ExecFile, ExecWorkspace, ExecIpc, Shell, ExecStdio, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -85,6 +85,8 @@ fn command(line: &[u8]) -> Command {
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"spawnw ") { Command::SpawnWait }
     else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execf ") { Command::ExecFile }
     else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execi ") { Command::ExecIpc }
+    else if line.eq_ignore_ascii_case(b"shell") { Command::Shell }
+    else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execs ") { Command::ExecStdio }
     else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execw ") { Command::ExecWorkspace }
     else if line.len()>7 && line[..7].eq_ignore_ascii_case(b"execap ") { Command::ExecAp }
     else if line.len()>6 && line[..6].eq_ignore_ascii_case(b"execb ") { Command::ExecBsp }
@@ -186,6 +188,7 @@ pub fn self_test() -> bool {
         || command(b"execf /apps/workspace-reader.elf") != Command::ExecFile
         || command(b"execw /apps/workspace.elf") != Command::ExecWorkspace
         || command(b"execi /apps/native.elf") != Command::ExecIpc || command(b"execi") != Command::Unknown
+        || command(b"shell") != Command::Shell || command(b"execs /apps/shell.elf") != Command::ExecStdio || command(b"execs") != Command::Unknown
         || command(b"execw") != Command::Unknown || command(b"execf") != Command::Unknown { return false; }
     serial::line("TERMINAL_COMMAND_SELF_TEST_OK");
     serial::line("TERMINAL_SELF_TEST_OK");
@@ -287,8 +290,25 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     // Diagnostic workload only; the two tasks still use ordinary CPL3
     // requests and the scheduler, never direct test-only disk access.
     let mut mixed_reader:Option<(u64,bool,u8,u8)>=None;
+    let mut foreground:Option<u64>=None;
+    let mut discard_input=false;
     loop {
         let scheduled = tasks.auto_slice();
+        if let Some(pid)=foreground {
+            if let Some(out)=tasks.console_output(pid){
+                if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
+                for &b in &out.bytes[..out.len]{if b==8{console.erase();}else{console.byte(b);}}
+                if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
+            }
+            if let Some((state,status))=tasks.console_finished(pid){
+                if tasks.reap_for(frames,Some(pid))!=1{serial::line("FOREGROUND_REAP_FAILED");crate::halt();}
+                foreground=None;discard_input=true;editor.after_cr=false;
+                if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
+                console.write("\r\nZEROOS_P4_FOREGROUND_RETURN STATE=");console.write(state);
+                console.write(" STATUS=");console.number(status.unwrap_or(u64::MAX));console.line("");
+                if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
+            }
+        }
         if !smp_probe.poll(frames) { serial::line("SMP_RUNTIME_PROBE_FAILED"); crate::halt(); }
         if let Some(probe)=ap_elf.as_ref() {
             match tasks.poll_ap_elf(frames,probe) {
@@ -673,6 +693,20 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             },
             None=>{},
         }
+        // Never replay foreground type-ahead into the privileged console.
+        if discard_input {
+            if !raw_input && incoming.is_none(){discard_input=false;console.line("ZEROOS_P4_FOREGROUND_READY");console.write(PROMPT);}
+            continue;
+        }
+        if let Some(pid)=foreground {
+            if let Some(byte)=incoming {
+                let paired_lf=editor.after_cr && byte==b'\n';editor.after_cr=false;
+                if paired_lf {continue;}
+                if byte==27 {let _=tasks.cancel(pid);}
+                else if !tasks.console_input(pid,byte){serial::write_byte(7);}
+            } else if !raw_input && !scheduled {idle.wait();}
+            continue;
+        }
         if let Some((mut phase,mut last,period,mut paused,mut count))=live {
             let now=unsafe{crate::timer::tsc()};
             let mut ok=true;
@@ -789,7 +823,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECF path - admit read-only BSP file client"); console.line("EXECW /apps/name - diagnostic workspace writer"); console.line("EXECI path - grant BSP IPC mailbox"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECF path - admit read-only BSP file client"); console.line("EXECW /apps/name - diagnostic workspace writer"); console.line("EXECI path - grant BSP IPC mailbox"); console.line("SHELL / EXECS path - foreground user console (ESC cancels)"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => {
                         console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI");
                         if let Some((_,ui,reads,writes))=mixed_reader.as_mut(){
@@ -1118,6 +1152,19 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }) {
                             console.write("TASK ELF SPAWN: "); console.number(pid); console.line("");
                         } else { console.line("TASK ELF SPAWN: INVALID OR FULL"); }
+                    }
+                    cmd @ (Command::Shell | Command::ExecStdio) => {
+                        let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();
+                        let path=if cmd==Command::Shell{"/apps/shell.elf"}else{line.get(6..).unwrap_or("")};
+                        if smp_probe.active() || storage.async_active() || file_probe.is_some() || file_pair.is_some() || file_mutation.is_some(){console.line("FOREGROUND: BUSY");}
+                        else{
+                            let read=if path.starts_with("/apps/"){crate::vfs::read_boot_app(path,&mut read_buffer)}else{storage.read(path,&mut read_buffer)};
+                            if let Some(pid)=read.ok().and_then(|n|tasks.spawn_console_elf(frames,&read_buffer[..n])){
+                                foreground=Some(pid);console.line("ZEROOS_P4_FOREGROUND_START (ESC cancels)");
+                                if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
+                                continue;
+                            }else{console.line("FOREGROUND: INVALID OR FULL");}
+                        }
                     }
                     Command::ExecIpc => {
                         let line=core::str::from_utf8(&editor.data[..submitted_len]).unwrap_or("").trim();

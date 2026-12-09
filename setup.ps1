@@ -62,11 +62,26 @@ if (-not (Find-ZeroQemu)) {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $installer = Join-Path $tmp 'qemu-w64-setup-20260811.exe'
-        Write-Output 'Downloading QEMU 11.1.0 x64 (about 197 MiB)...'
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $installer
+        $cached = $null
+        if ($RuntimeOnly -and $env:ZEROOS_CI_SHARD -and $env:ZEROOS_QEMU_INSTALLER_CACHE) {
+            $cached = Join-Path $env:ZEROOS_QEMU_INSTALLER_CACHE 'qemu-w64-setup-20260811.exe'
+        }
+        if ($cached -and (Test-Path -LiteralPath $cached -PathType Leaf)) {
+            # Never execute directly out of a restored cache; verify the
+            # private copy with the exact existing installer digest.
+            Copy-Item -LiteralPath $cached -Destination $installer -ErrorAction Stop
+            Write-Output 'QEMU pinned installer cache hit (verification follows).'
+        } else {
+            Write-Output 'Downloading QEMU 11.1.0 x64 (about 197 MiB)...'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $installer
+        }
         $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA512).Hash
         if ($actual -ne $expected) { throw 'QEMU SHA-512 mismatch. Installer will not be executed.' }
+        if ($cached -and -not (Test-Path -LiteralPath $cached -PathType Leaf)) {
+            New-Item -ItemType Directory -Force (Split-Path -Parent $cached) | Out-Null
+            Copy-Item -LiteralPath $installer -Destination $cached -ErrorAction Stop
+        }
         Write-Output 'QEMU SHA-512 verified. Starting installer; approve Windows UAC if prompted.'
         $destination = Join-Path $env:ProgramFiles 'qemu'
         # NSIS /D must be the final argument and must not be quoted.

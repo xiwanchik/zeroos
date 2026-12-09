@@ -20,7 +20,7 @@ u=(r/'src/user.rs').read_text();v=(r/'src/vfs.rs').read_text();t=(r/'src/termina
 assert 'vfs.mount("apps", &mut fs)?; vfs.read(path, out)' in v
 assert 'crate::elf::parse(raw)' in u and 'crate::elf::parse_multi(raw)?' in u
 assert 'before + owned' in u and 'progressed_while_blocked' in u and 'a.space.root == b.space.root' in u
-assert 'Command::Exec' in t and 'tasks.spawn_elf(frames' in t and 'storage.read(path, &mut read_buffer)' in t
+assert 'Command::Exec' in t and 'tasks.spawn_runtime_elf(frames,&read_buffer[..n])' in t and 'tasks.spawn_scheduled_elf(frames,&read_buffer[..n]' in t and 'storage.read(path, &mut read_buffer)' in t
 assert 'Test-ElfTasks 1008 1009 4' in q and 'Test-ElfTasks 1009 1010 5' in q
 assert 'TASK ELF EXIT: 1010 STATUS: 1' in q and 'Wait-Guest \'TASK TABLE EMPTY\' 7' in q
 for m in ('TASK_ELF_VFS_PREEMPT_OK','TASK_ELF_VFS_BLOCK_OK','TASK_ELF_VFS_RECLAIM_OK'):

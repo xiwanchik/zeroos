@@ -83,6 +83,7 @@ jobs:
           python3 tests/check_native_elf.py | tee evidence/native-sdk-model.txt
           python3 tests/check_tasktable_pair.py | tee evidence/native-abi-pair-model.txt
           python3 tests/check_ipc.py | tee evidence/native-ipc-model.txt
+          python3 tests/check_stdio.py | tee evidence/native-stdio-model.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
           set -euo pipefail
@@ -153,10 +154,18 @@ jobs:
         with:
           name: zeroos-prepared-${{ github.sha }}
           path: prepared
+      # Cache only the downloaded release installer, never a mutable QEMU
+      # installation. Setup verifies its SHA512 before executing every time.
+      - name: Restore pinned QEMU installer
+        uses: actions/cache@v4
+        with:
+          path: .zeroos-tool-cache/qemu-w64-setup-20260811.exe
+          key: qemu-windows-x64-installer-5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543
       - name: Run isolated FULL shard with pinned environment
         shell: powershell
         env:
           ZEROOS_CI_SHARD: ${{ matrix.shard }}
+          ZEROOS_QEMU_INSTALLER_CACHE: ${{ github.workspace }}/.zeroos-tool-cache
           ZEROOS_SERIAL_RECOVERY: '1'
         run: |
           $ErrorActionPreference = 'Stop'

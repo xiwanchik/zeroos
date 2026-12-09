@@ -764,6 +764,10 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('g','p','u','s','t','o','p','ret'); Wait-Guest 'VIRTIO_GPU_2D_STOP_OK'
             Test-ApRuntime
             Test-AutoRuntime
+            Send-Keys @('s','h','e','l','l','ret'); Wait-Guest 'zsh> '
+            Send-Keys @('e','c','h','o','spc','o','k','ret'); Wait-Guest "echo ok`r`nok"
+            Send-Keys @('e','x','i','t','ret'); Wait-Guest 'ZEROOS_P4_FOREGROUND_RETURN STATE=EXITED STATUS=0'
+            Wait-Guest 'ZEROOS_P4_FOREGROUND_READY'
             End-Stage 'normal_runtime'
             if ($Endurance) {Test-Endurance; End-Stage 'endurance'}
             return

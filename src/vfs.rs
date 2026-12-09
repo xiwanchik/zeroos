@@ -285,7 +285,9 @@ static WORKSPACE_ELF:[u8;4096+3791]=lifecycle_elf(include_bytes!("../apps/file_m
 static WORKSPACE_READER_ELF:[u8;4096+661]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
 static IPC_SENDER_ELF:[u8;4096+975]=lifecycle_elf(include_bytes!("../apps/ipc_sender.bin"));
 static IPC_RECEIVER_ELF:[u8;4096+376]=lifecycle_elf(include_bytes!("../apps/ipc_receiver.bin"));
-const BOOT_APPS: [(&str, &[u8]); 10] = [
+static SHELL_ELF:[u8;4096+565]=lifecycle_elf(include_bytes!("../apps/shell.bin"));
+static STDIO_PROBE_ELF:[u8;4096+966]=lifecycle_elf(include_bytes!("../apps/stdio_probe.bin"));
+const BOOT_APPS: [(&str, &[u8]); 12] = [
     ("wait.elf", &WAIT_ELF),
     ("fault.elf", &FAULT_ELF),
     ("hello.elf", crate::elf::HELLO),
@@ -296,6 +298,8 @@ const BOOT_APPS: [(&str, &[u8]); 10] = [
     ("native.elf", crate::elf::NATIVE),
     ("ipc-sender.elf", &IPC_SENDER_ELF),
     ("ipc-receiver.elf", &IPC_RECEIVER_ELF),
+    ("shell.elf", &SHELL_ELF),
+    ("stdio-probe.elf", &STDIO_PROBE_ELF),
 ];
 impl Filesystem for BootApps {
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error> {
