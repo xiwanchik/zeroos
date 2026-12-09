@@ -6,47 +6,51 @@
 
 UEFI · SMP · native user processes · NVMe · ext2 · Desktop Alpha
 
-[![CI](https://github.com/xiwanchik/zeroos/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/xiwanchik/zeroos/actions/workflows/ci.yml)
+[![Development CI](https://github.com/xiwanchik/zeroos/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/xiwanchik/zeroos/actions/workflows/ci.yml)
 
-[Roadmap](docs/MASTER_ROADMAP.md) · [Status](docs/STATUS.md) · [Desktop Alpha](docs/DESKTOP_ALPHA_PLAN.md) · [Qualification](docs/evidence/P3.12c-fix1-qualification.md)
+[Latest development source](https://github.com/xiwanchik/zeroos/tree/develop) · [Current status](https://github.com/xiwanchik/zeroos/blob/develop/docs/STATUS.md) · [Roadmap](https://github.com/xiwanchik/zeroos/blob/develop/docs/MASTER_ROADMAP.md) · [Desktop Alpha](https://github.com/xiwanchik/zeroos/blob/develop/docs/DESKTOP_ALPHA_PLAN.md)
 
 </div>
 
 ## About
 
-ZeroOS is an experimental operating system written in Rust. The project focuses on responsive native applications, efficient resource use and an isolated user environment. The first product milestone is a usable desktop session in QEMU, not a graphics demo.
+ZeroOS is an experimental operating system written in Rust, designed for responsive native applications, efficient resource use and an isolated user environment. Its first product milestone is a usable desktop session in QEMU, not a graphics demo.
 
-This is pre-alpha software. It is not qualified for physical computers, general writable filesystems or Windows/Linux application compatibility.
+**Pre-alpha.** Use QEMU and disposable virtual disks only. Physical hardware, unrestricted writable mounts, and Windows/Linux application compatibility are not qualified.
 
 ## Development progress
 
 | Phase | Focus | Status |
 | --- | --- | --- |
-| P0–P2 | Boot, memory, processes, SMP and interrupts | Qualified in bounded QEMU tests |
-| P3 | Storage, VFS and filesystem | In progress — P3.12c-fix1 accepted |
-| P4 | Native userland and SDK | Planned |
-| P6 Alpha | Desktop, compositor and native apps | Next product milestone after P4 |
+| P0–P2 | Boot, memory, processes, SMP and interrupts | Closed in the bounded QEMU qualification scope |
+| P3 | Storage, VFS and durable filesystem operations | Active — P3.20 qualified |
+| P4 | Native userland and SDK | Next, after P3 gates close |
+| P6 Alpha | Desktop, compositor and native apps | First desktop product milestone |
 | P5 | Network, USB and sound | After Desktop Alpha |
-| P6–P12 | Graphics, hardware and compatibility | Planned |
+| Remaining P6–P12 | Graphics, hardware and compatibility | Planned |
 
-**Current source snapshot:** P3.12c-fix1. Local Windows qualification: six QEMU TCG profiles passed, and two independent persistence boots passed with matching full-disk hashes. The user-originated write is limited to one explicitly admitted diagnostic transaction. General user file operations, crash recovery and P3 closure remain open. This is not a hardware or endurance qualification.
+### Latest verified development milestone — 2026-12-09
+
+P3.20 passed all seven CI jobs: six QEMU profiles, three persistence reports, and 21 crash/recovery reports. [Exact tested source](https://github.com/xiwanchik/zeroos/commit/60d30207f8d3ab8c6ad5b525856b8359a8449142) · [FULL qualification](https://github.com/xiwanchik/zeroos/actions/runs/48369378338).
+
+Implemented in the development branch: NVMe and asynchronous read paths, scoped file descriptors and 64-bit reads, bounded ext2 namespace transactions, repeat durable writes, journal recovery, and user-originated writes across block boundaries. Write admission is restricted to a dedicated diagnostic virtual partition; it is **not** unrestricted application or physical-device support. P3 remains open until the original roadmap gates are satisfied together.
+
+> **Branch notice:** this is the default `main` branch. Its kernel is still the older P3.12c-era snapshot; the milestone above describes `develop`, not the source in this checkout. The latest development code is [here](https://github.com/xiwanchik/zeroos/tree/develop). This README refresh does not promote or qualify a new kernel on `main`.
 
 ## Desktop Alpha
 
-The owner-approved accelerated route is P3 → P4 → P6 Alpha → P5 → remaining P6 gates → P7–P12. The intended desktop includes independent native applications, a file manager, terminal, editor and settings, with durable data and input/window isolation. See the [product plan](docs/DESKTOP_ALPHA_PLAN.md) and [UI reference](docs/DESKTOP_REFERENCE.webp) (design concept, not a screenshot of a finished OS).
+The approved route is P3 → P4 → P6 Alpha → P5 → remaining P6 gates → P7–P12. The intended desktop includes independent native applications, a file manager, terminal, editor and settings, with durable data and input/window isolation. See the [product plan](https://github.com/xiwanchik/zeroos/blob/develop/docs/DESKTOP_ALPHA_PLAN.md) and [UI reference](https://github.com/xiwanchik/zeroos/blob/develop/docs/DESKTOP_REFERENCE.webp) (design concept, not a screenshot of a finished OS).
 
 ## Build and test
 
-Windows (the existing strict FULL qualification environment):
+For the latest development tree, use the pinned Windows FULL environment:
 
 ```powershell
 powershell -NoProfile -File .\setup.ps1
 powershell -NoProfile -File .\start.ps1 -SkipSetup -TestMode FULL
 ```
 
-Linux: `bash build.sh` builds the UEFI image; `sh tests/check_ext2_all_fsck.sh` runs the ten read-only offline checks (requires Python 3 and e2fsprogs). CI builds the same source and runs independent filesystem gates. The Windows FULL workflow is opt-in and requires the exact pinned QEMU/UEFI hashes; Linux build/offline CI is not a substitute for FULL.
-
-Use QEMU and disposable virtual disks only. Never boot or write to physical disks with this development build.
+Linux: `bash build.sh` builds the UEFI image; `sh tests/check_ext2_all_fsck.sh` runs offline filesystem checks (Python 3 and e2fsprogs required). The development CI uses one prepared EFI and isolated Windows runners with a mandatory FULL aggregate; Linux build/offline CI is not a substitute for FULL. Consult the current status for exact evidence, known limitations and the next gate.
 
 ## Repository structure
 
@@ -56,6 +60,10 @@ Use QEMU and disposable virtual disks only. Never boot or write to physical disk
 - `fixtures/` — protected virtual disk test images
 - `docs/` — roadmap, qualification evidence and product design
 
-`main` holds qualified source snapshots; `develop` is the candidate branch. Preserve history and qualification evidence. See [AGENTS.md](AGENTS.md) for development rules and [historical README](docs/README_HISTORY.md) for previous milestones.
+Development rules: [AGENTS.md](https://github.com/xiwanchik/zeroos/blob/develop/AGENTS.md). Historical documentation: [README history](https://github.com/xiwanchik/zeroos/blob/develop/docs/README_HISTORY.md).
+
+## License
+
+No project license has been declared yet. Public source visibility is not a grant of permission to reuse, modify or redistribute it. A license will be added only after the owner selects the terms and applicable third-party notices have been checked.
 
 <sub>Pre-alpha · experimental software · virtual-machine testing only</sub>
