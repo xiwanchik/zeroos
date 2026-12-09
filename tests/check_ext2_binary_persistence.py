@@ -563,6 +563,14 @@ def workspace_user_contract():
     assert "if ($WorkspaceUser){@('cut','recover','read')}" in ps
     assert "Assert-Report $second 'recovery-workspace-user' @('cut','recover','read')" in ci
     assert 'WorkspaceUser:$WorkspaceUser' in ps and 'Assert-ZeroWorkspaceUserLog' in ps
+    # PowerShell variable type constraints persist for the entire function.
+    # An unsigned syscall token counter must never become a signed index.
+    parser=ps.split('function Assert-ZeroWorkspaceUserLog(',1)[1].split('function Invoke-ZeroRecoveryTest(',1)[0]
+    assert '[UInt64]$lastToken=0' in parser and '$token -le $lastToken ' in parser and '$lastToken=$token' in parser
+    assert '[int]$lastMarkerIndex=-1' in parser and '$_.Index -gt $lastMarkerIndex}' in parser and '$lastMarkerIndex=$hits[0].Index' in parser
+    assert not re.search(r'\$last\b',parser,re.I)
+    assert 'Workspace user durable ordering' in parser and 'Workspace user cleanup/readback ordering' in parser and 'Unexpected workspace commits' in parser
+    assert 'Clean reopen unexpectedly mutated disk' in parser
     assert 'Wait-Guest \'ZEROOS_P3_EXT2_PERSIST_WRITE_OK\'' in q
     print('PASS: independent workspace client rebuild, recovery-before-admission and live partition write contracts')
 if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract();workspace_user_contract()

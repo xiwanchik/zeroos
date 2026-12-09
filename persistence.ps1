@@ -539,13 +539,13 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
         $exit=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: 77\r?$'))|Where-Object {$_.Index -gt $rows[0].Index})
         if ($blocks.Count -ne 16 -or $exit.Count -ne 1){throw 'Workspace user task evidence'}
         $want=@('1','0','1','-1','-2','2','0','12','0','12','0','12','0','-9','3','0')
-        [UInt64]$last=0
+        [UInt64]$lastToken=0
         for($i=0;$i -lt 16;$i++){
             $value=if ([long]$want[$i] -lt 0){[string]([decimal][UInt64]::MaxValue+[decimal]1+[decimal]$want[$i])}else{$want[$i]}
             $m=[regex]::Match($rows[$i+1].Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$value+'$'))
             [UInt64]$token=0
-            if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $last -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw "Workspace user request $i"}
-            $last=$token
+            if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $lastToken -or $blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $rows[$i+1].Index){throw "Workspace user request $i"}
+            $lastToken=$token
         }
         foreach($i in @(2,9)){
             $count=if($i -eq 2){1}else{2}
@@ -561,13 +561,13 @@ function Assert-ZeroWorkspaceUserLog([string]$Data,[string]$Phase){
             if ([regex]::Matches($Data,("(?m)^ZEROOS_P3_WORKSPACE_$marker\r?$")).Count -ne 3){throw "Workspace missing audit/stop $marker"}
         }
     }
-    $last=-1
+    [int]$lastMarkerIndex=-1
     foreach($pattern in $patterns){
-        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$'))|Where-Object {$_.Index -gt $last})
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$'))|Where-Object {$_.Index -gt $lastMarkerIndex})
         if ($pattern -eq 'ZEROOS_P3_WORKSPACE_STOP_OK' -and $Phase -ne 'read'){
             if ($hits.Count -ne 3){throw 'Workspace user stop evidence'}
         }elseif ($hits.Count -ne 1){throw "Workspace user invalid $Phase marker: $pattern"}
-        $last=$hits[0].Index
+        $lastMarkerIndex=$hits[0].Index
     }
 }
 function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption,[switch]$SectorJournal,[switch]$WorkspaceJournal,[switch]$WorkspaceUser) {

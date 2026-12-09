@@ -144,7 +144,7 @@ def main():
     assert 'EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET' in n
     assert 'command(1,1,self.data,lba as u32,(lba>>32) as u32,1<<30)' in n
     host=p.split('function Invoke-ZeroRecoveryTest',1)[1]
-    assert host.count('New-ZeroFlash -Pair $Pair')==1 and "$phases=if ($RepeatCut) {@('cut','recut','recover')} elseif ($RejectCorruption) {@('cut','reject')} else {@('cut','recover')}" in host and 'foreach ($phase in $phases)' in host
+    assert host.count('New-ZeroFlash -Pair $Pair')==1 and "$phases=if ($WorkspaceUser){@('cut','recover','read')}elseif ($RepeatCut) {@('cut','recut','recover')} elseif ($RejectCorruption) {@('cut','reject')} else {@('cut','recover')}" in host and 'foreach ($phase in $phases)' in host
     at=0
     for token in ('Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase','$proc.Kill()','cut_host_kill=1','$proc.WaitForExit(15000)','$exitCode=$proc.ExitCode','Assert-ZeroRecoveryLog','Get-FileHash -LiteralPath $private'):
         at=host.index(token,at)+len(token)
