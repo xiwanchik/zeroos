@@ -68,7 +68,7 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 13, empty, 0, 0, 0, 0
     stage 9, draft, 0, 24, -22, 14
-    # 10-35. Separate user requests queue the namespace operations.
+    # 10-40. Separate user requests queue the namespace operations.
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 1, 0, 0, 14
@@ -77,11 +77,12 @@ _start:
     stage 11, saved, 0, 0, 0, 14
     stage 12, work, 0, 0, 0, 4
     # Copy is a distinct command; source bytes come from the staged file.
-    stage 14, copy_source, 3, 0, -22, 15
-    stage 9, copy_source, 0, 0, -22, 15
-    stage 9, copy_source, 0, 513, -22, 15
+    stage 14, temp_source, 3, 0, -22, 10
+    stage 9, bad_name, 0, 24, -22, 6
+    stage 9, temp_source, 0, 0, -22, 10
+    stage 9, temp_source, 0, 513, -22, 10
     lea r12,[rip+payload]
-    stage 9, copy_source, 0, 512, -14, 15
+    stage 9, temp_source, 0, 512, -14, 10
     # Non-fixture binary payload; erase the user buffer after queuing.
     lea r12,[rbx+192]
     mov rdi,r12
@@ -92,18 +93,38 @@ fill_copy:
     add al,37
     dec ecx
     jnz fill_copy
-    stage 9, copy_source, 0, 512, 0, 15
+    stage 9, temp_source, 0, 512, 0, 10
     mov rdi,r12
     xor eax,eax
     mov ecx,512
     rep stosb
     lea r12,[rbx+128]
-    stage 14, copy_source, 2, 0, -22, 15
-    stage 14, copy_source, 3, 24, -22, 15
-    stage 14, copy_target, 3, 0, -22, 15
-    stage 14, copy_source, 3, 0, 0, 15
-    stage 11, copy_source, 0, 0, 0, 15
-    stage 11, copy_target, 0, 0, 0, 15
+    stage 14, temp_source, 2, 0, -22, 10
+    stage 14, temp_source, 3, 24, -22, 10
+    stage 14, temp_target, 3, 0, -22, 19
+    # Explicit target name comes through a second, checked stack pointer.
+    stage 14, temp_source, 3, 0, -22, 10
+    lea r12,[rip+temp_target]
+    stage 14, temp_source, 3, 19, -14, 10
+    lea r12,[rbx+64]
+    mov rdi,r12
+    lea rsi,[rip+temp_source]
+    mov ecx,10
+    rep movsb
+    stage 14, temp_source, 3, 10, -22, 10
+    mov rdi,r12
+    lea rsi,[rip+temp_target]
+    mov ecx,19
+    rep movsb
+    stage 14, temp_source, 3, 19, 0, 10
+    mov rdi,r12
+    xor eax,eax
+    mov ecx,19
+    rep stosb
+    lea r12,[rbx+128]
+    stage 11, temp_source, 0, 0, 0, 10
+    stage 11, temp_source, 0, 0, -22, 10
+    stage 11, temp_target, 0, 0, 0, 19
     # Persist a separately allocated copy, not a recreated payload.
     stage 9, copy_source, 0, 24, 0, 15
     stage 14, copy_source, 3, 0, 0, 15
@@ -113,9 +134,9 @@ fill_copy:
     stage 15, copy_target, 3, 0, -22, 15
     stage 15, copy_source, 4, 0, -22, 15
     stage 15, copy_target, 4, 0, 0, 15
-    # 36. Commit uses the original exact fixture path and payload.
+    # 41. Commit uses the original exact fixture path and payload.
     stage 7, path, 0, 24, 24, 20
-    # 37. Capability consumed; no second disk write.
+    # 42. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77
@@ -148,6 +169,9 @@ copy_source: .ascii "copy-source.bin"
 copy_source_end:
 copy_target: .ascii "copy-target.bin"
 copy_target_end:
+temp_source: .ascii "tmp-in.bin"
+temp_target: .ascii "tmp-output-long.bin"
+bad_name: .ascii "../bad"
 empty:
 empty_end:
 payload: .ascii "ZeroOS lifecycle payload"
