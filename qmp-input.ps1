@@ -768,6 +768,22 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('e','c','h','o','spc','o','k','ret'); Wait-Guest "echo ok`r`nok"
             Send-Keys @('e','x','i','t','ret'); Wait-Guest 'ZEROOS_P4_FOREGROUND_RETURN STATE=EXITED STATUS=0'
             Wait-Guest 'ZEROOS_P4_FOREGROUND_READY'
+            Send-Keys @('p','k','g','spc','b','a','d','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_REJECTED'
+            Send-Keys @('p','k','g','spc','s','e','r','v','i','c','e','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_READY'
+            Send-Keys @('s','v','c','spc','s','t','a','t','u','s','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_WAITING'
+            Send-Keys @('s','v','c','spc','p','i','n','g','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_PONG'
+            Send-Keys @('p','k','g','spc','s','h','e','l','l','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL'
+            Wait-Guest 'zsh> '
+            Send-Keys @('e','c','h','o','spc','d','i','s','k','ret'); Wait-Guest "echo disk`r`ndisk"
+            Send-Keys @('e','x','i','t','ret'); Wait-Guest 'ZEROOS_P4_FOREGROUND_RETURN STATE=EXITED STATUS=0' 2
+            Wait-Guest 'ZEROOS_P4_FOREGROUND_READY' 2
+            Send-Keys @('p','k','g','spc','c','a','t','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT'; Wait-Guest 'cat path> '
+            Send-Keys @('slash','f','a','t','3','2','slash','p','k','g','i','n','f','o','dot','t','x','t','ret'); Wait-Guest 'ZEROOS_P4_DISK_FILE_CONTENT'
+            Wait-Guest 'ZEROOS_P4_FOREGROUND_RETURN STATE=EXITED STATUS=0' 3; Wait-Guest 'ZEROOS_P4_FOREGROUND_READY' 3
+            Send-Keys @('s','v','c','spc','s','t','a','t','u','s','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_WAITING' 2
+            Send-Keys @('s','v','c','spc','p','i','n','g','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_PONG' 2
+            Send-Keys @('s','v','c','spc','s','t','o','p','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0'
+            Send-Keys @('s','v','c','spc','s','t','a','t','u','s','ret'); Wait-Guest 'SERVICE: STOPPED'
             End-Stage 'normal_runtime'
             if ($Endurance) {Test-Endurance; End-Stage 'endurance'}
             return

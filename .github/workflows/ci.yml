@@ -84,6 +84,7 @@ jobs:
           python3 tests/check_tasktable_pair.py | tee evidence/native-abi-pair-model.txt
           python3 tests/check_ipc.py | tee evidence/native-ipc-model.txt
           python3 tests/check_stdio.py | tee evidence/native-stdio-model.txt
+          python3 tests/check_packages.py | tee evidence/native-packages-model.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
           set -euo pipefail
@@ -280,6 +281,14 @@ jobs:
           foreach($profile in $profiles){
             if (@($rows|Where-Object {$_ -ceq "$profile PASS (logs/$profile.serial.log)"}).Count -ne 1){throw "Matrix profile missing/failed: $profile"}
             foreach($suffix in @('serial.log','stderr.log')){if (-not (Test-Path -LiteralPath "$matrix/$profile.$suffix" -PathType Leaf)){throw "Matrix evidence missing: $profile.$suffix"}}
+            if ($profile.EndsWith('-normal')) {
+              $pkgPin=(Get-Content tests/p4-packages.sha256 -Raw).Trim()
+              if ((Get-Content -LiteralPath "$matrix/$profile.package-integrity.txt" -Raw).Trim() -cne "package_backing_sha256=$pkgPin"){throw "Package disk integrity missing: $profile"}
+              $data=Get-Content -LiteralPath "$matrix/$profile.serial.log" -Raw
+              foreach($marker in @('ZEROOS_P4_PACKAGE_REJECTED','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL','ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT','ZEROOS_P4_DISK_FILE_CONTENT','ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0')){
+                if ([regex]::Matches($data,('(?m)^'+[regex]::Escape($marker)+'\r?$')).Count -ne 1){throw "Package lifecycle evidence missing: $profile $marker"}
+              }
+            }
           }
           function Assert-Report($Dir,$Case,$Phases){
             $report=@(Get-Content -LiteralPath "$Dir/$Case-result.txt")

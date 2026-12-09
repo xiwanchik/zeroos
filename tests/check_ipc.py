@@ -20,7 +20,7 @@ assert 'mailbox:None' in u and 'mailbox=Some(Mailbox::new())' in u
 assert 'Some(Block::Ipc(lease.generation))' in u and 't.elf_task && !t.ap_runtime && t.mailbox.is_some()' in u
 assert 't.owner.is_some() || t.ap_runtime || t.mailbox.is_none()' in u
 assert 'c.frame[12],c.frame[7]' in u and 'c.frame[14]!=0' in u
-assert 'file_stack_alias(&t.process.space,ptr,len)' in u and 'if reserved!=0{return -22;}' in u
+assert 'file_stack_alias(&t.process.space,ptr,len)' in u and 'if reserved!=0{return Some(-22);}' in u
 assert 'Message{sender:pid,value}' in u and 'dst.mailbox.as_mut()' in u
 source=(r/'apps/ipc_probe.S').read_text()
 assert 'request 1, 21002, 99, -13' in source and 'request 1, 21000, 99, -38' in source

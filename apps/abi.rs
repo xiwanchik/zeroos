@@ -26,6 +26,7 @@ pub const IPC: u64 = 0x5b03;
 pub const IPC_BYTES: u64 = 32;
 pub const IPC_SEND: u64 = 1;
 pub const IPC_RECV: u64 = 2;
+pub const IPC_WAIT: u64 = 3;
 
 // Optional explicit foreground console; fd 0 input, 1 output, 2 error.
 pub const STDIO: u64 = 0x5b04;

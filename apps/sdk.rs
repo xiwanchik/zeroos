@@ -112,3 +112,34 @@ pub fn fd_write(fd:u64,bytes:&[u8])->Result<usize>{
 pub fn fd_close(fd:u64)->Result<()>{
     if fd_call(abi::FD_CLOSE,fd,0,0)?!=0{return Err(Error(-5));}Ok(())
 }
+
+/// Wait for a message without polling. A zero sender is reserved for a
+/// kernel-originated operator service signal; ordinary IPC senders are PIDs.
+pub fn receive_wait()->Result<(u64,u64)>{
+    let mut req=IpcRequest{op:abi::IPC_WAIT,peer:0,value:0,reserved:0};
+    ipc(&mut req)?;
+    if req.op!=abi::IPC_WAIT || req.reserved!=0{return Err(Error(-5));}
+    Ok((req.peer,req.value))
+}
+
+/// Separate read-only file handle namespace; requires explicit file grant.
+#[repr(C)]
+struct FileRequest { op:u64, id:u64, ptr:u64, len:u64, path_len:u64, path:[u8;40] }
+const _: () = assert!(core::mem::size_of::<FileRequest>() == 80);
+fn file_call(req:&FileRequest)->Result<u64>{result(unsafe{raw_syscall(0x5b02,req as *const FileRequest as u64,0)})}
+pub fn file_open(path:&str)->Result<u64>{
+    if path.is_empty() || path.len()>40{return Err(Error(-22));}
+    let mut req=FileRequest{op:3,id:0,ptr:0,len:0,path_len:path.len() as u64,path:[0;40]};
+    req.path[..path.len()].copy_from_slice(path.as_bytes());
+    let id=file_call(&req)?;if id==0{return Err(Error(-5));}Ok(id)
+}
+pub fn file_read(id:u64,out:&mut[u8])->Result<usize>{
+    if out.len()>256{return Err(Error(-22));}
+    let mut bounce=[0u8;256];
+    let req=FileRequest{op:4,id,ptr:bounce.as_mut_ptr() as u64,len:out.len() as u64,path_len:0,path:[0;40]};
+    let n=file_call(&req)? as usize;if n>out.len(){return Err(Error(-5));}out[..n].copy_from_slice(&bounce[..n]);Ok(n)
+}
+pub fn file_close(id:u64)->Result<()>{
+    let req=FileRequest{op:6,id,ptr:0,len:0,path_len:0,path:[0;40]};
+    if file_call(&req)?!=0{return Err(Error(-5));}Ok(())
+}

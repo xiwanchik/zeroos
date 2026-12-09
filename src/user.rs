@@ -696,7 +696,7 @@ impl Mailbox {
     }
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, mailbox:Option<Mailbox>, stdio:Option<stdio::Stdio>, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, mailbox:Option<Mailbox>, stdio:Option<stdio::Stdio>, package_service:bool, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -1180,7 +1180,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, package_service:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1224,7 +1224,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, package_service:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1330,6 +1330,30 @@ impl TaskTable {
         let pid=self.spawn_runtime_elf(frames,raw)?;
         self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.mailbox=Some(Mailbox::new());
         Some(pid)
+    }
+    // Package roles are selected by the operator, never granted by the
+    // envelope or inherited from a task. A service has its own mailbox domain.
+    pub(crate) fn spawn_package(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8],role:crate::package::Role)->Option<u64>{
+        use crate::package::Role;
+        self.guard();
+        if role==Role::Service && self.slots.iter().flatten().any(|t|t.package_service){return None;}
+        let pid=if role==Role::Service{self.spawn_ipc_elf(frames,raw)?}else{self.spawn_console_elf(frames,raw)?};
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        t.package_service=role==Role::Service;
+        t.file_probe=role==Role::Cat;
+        Some(pid)
+    }
+    pub(crate) fn service_waiting(&self,pid:u64)->bool{
+        self.guard();
+        self.slots.iter().flatten().any(|t|t.process.pid==pid && t.package_service && t.owner.is_none()
+            && t.process.state==ProcessState::Blocked && matches!(t.blocked,Some(Block::Ipc(_)))
+            && t.mailbox.as_ref().is_some_and(|q|q.slots.iter().all(Option::is_none)))
+    }
+    pub(crate) fn service_signal(&mut self,pid:u64,value:u64)->bool{
+        self.guard();
+        if !matches!(value,1|2){return false;}
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid && t.package_service && t.owner.is_none() && !finished(t.process.state))
+            .and_then(|t|t.mailbox.as_mut()).is_some_and(|q|q.push(Message{sender:0,value}))
     }
     pub(crate) fn spawn_readonly_file_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
         self.guard();
@@ -1443,32 +1467,33 @@ impl TaskTable {
     // Service only an acknowledged, ownerless BSP execution generation.
     // The full fixed record is copied before inspecting its fields. A failed
     // receive never consumes a message or writes into the caller's memory.
-    fn ipc_request(&mut self,index:usize,ptr:u64,len:u64)->i64 {
-        let Some(t)=self.slots[index].as_ref() else{return -3;};
-        if t.owner.is_some() || t.ap_runtime || t.mailbox.is_none(){return -38;}
-        if len!=abi::IPC_BYTES{return -22;}
-        let Some(alias)=file_stack_alias(&t.process.space,ptr,len) else{return -14;};
-        let pid=t.process.pid;
+    fn ipc_request(&mut self,index:usize,ptr:u64,len:u64)->Option<i64> {
+        let Some(t)=self.slots[index].as_ref() else{return Some(-3);};
+        if t.owner.is_some() || t.ap_runtime || t.mailbox.is_none(){return Some(-38);}
+        if len!=abi::IPC_BYTES{return Some(-22);}
+        let Some(alias)=file_stack_alias(&t.process.space,ptr,len) else{return Some(-14);};
+        let pid=t.process.pid;let service=t.package_service;
         let mut raw=[0u8;32];
         for (i,b) in raw.iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
         let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
         let (op,peer,value,reserved)=(word(0),word(8),word(16),word(24));
-        if reserved!=0{return -22;}
+        if reserved!=0{return Some(-22);}
         match op {
             abi::IPC_SEND=>{
-                let Some(dst)=self.slots.iter_mut().flatten().find(|t|t.process.pid==peer && !finished(t.process.state)) else{return -3;};
-                if dst.ap_runtime || dst.owner.is_some(){return -13;}
-                let Some(queue)=dst.mailbox.as_mut() else{return -13;};
-                if queue.push(Message{sender:pid,value}){0}else{-11}
+                if service{return Some(-13);}
+                let Some(dst)=self.slots.iter_mut().flatten().find(|t|t.process.pid==peer && !finished(t.process.state)) else{return Some(-3);};
+                if dst.ap_runtime || dst.owner.is_some() || dst.package_service{return Some(-13);}
+                let Some(queue)=dst.mailbox.as_mut() else{return Some(-13);};
+                Some(if queue.push(Message{sender:pid,value}){0}else{-11})
             },
-            abi::IPC_RECV if peer==0 && value==0=>{
-                let Some(msg)=self.slots[index].as_mut().unwrap().mailbox.as_mut().unwrap().pop() else{return -11;};
+            abi::IPC_RECV|abi::IPC_WAIT if peer==0 && value==0=>{
+                let Some(msg)=self.slots[index].as_mut().unwrap().mailbox.as_mut().unwrap().pop() else{return if op==abi::IPC_WAIT{None}else{Some(-11)};};
                 raw[8..16].copy_from_slice(&msg.sender.to_le_bytes());
                 raw[16..24].copy_from_slice(&msg.value.to_le_bytes());
                 for (i,&b) in raw.iter().enumerate(){unsafe{write_volatile((alias+i as u64) as *mut u8,b);}}
-                0
+                Some(0)
             },
-            _=>-22,
+            _=>Some(-22),
         }
     }
     fn service_ipc(&mut self){
@@ -1480,7 +1505,7 @@ impl TaskTable {
             let Some(c)=t.context.as_ref() else{crate::halt();};
             if !c.valid(&t.process) || c.frame[14]!=0{crate::halt();}
             let (ptr,len)=(c.frame[12],c.frame[7]);
-            let result=self.ipc_request(index,ptr,len);
+            let Some(result)=self.ipc_request(index,ptr,len) else{continue;};
             let t=self.slots[index].as_mut().unwrap();
             t.context.as_mut().unwrap().frame[14]=result as u64;
             t.blocked=None;t.process.state=ProcessState::Ready;

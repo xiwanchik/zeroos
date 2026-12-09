@@ -32,6 +32,7 @@ mod ntfs;
 mod exfat;
 mod ext2;
 mod vfs;
+mod package;
 mod terminal;
 mod applications;
 mod files;
@@ -200,6 +201,7 @@ fn kernel_main(map: uefi::MemoryMap, frame: Option<screen::Frame>, topology: smp
         if !user::task_block_self_test(&mut frames) { serial::line("TASK_BLOCK_SELF_TEST_FAILED"); halt(); }
         if !user::task_elf_self_test(&mut frames, &disk_app[..disk_app_len]) { serial::line("TASK_ELF_SELF_TEST_FAILED"); halt(); }
         if !user::task_lifecycle_self_test(&mut frames, &disk_app[..disk_app_len]) { serial::line("TASK_LIFECYCLE_SELF_TEST_FAILED"); halt(); }
+        if !package::self_test() { serial::line("PACKAGE_SELF_TEST_FAILED"); halt(); }
         if !user::task_qualification_self_test(&mut frames, &disk_app[..disk_app_len]) { serial::line("TASK_QUAL_SELF_TEST_FAILED"); halt(); }
         if !unsafe { user::elf_self_test(&mut frames) } { serial::line("ELF_SELF_TEST_FAILED"); halt(); }
         serial::line("ELF_SELF_TEST_OK");

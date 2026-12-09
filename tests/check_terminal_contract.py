@@ -16,5 +16,5 @@ assert 'if row >= rows || col >= cols' in screen
 for m in ('TERMINAL_KEY_DECODE_SELF_TEST_OK','TERMINAL_EDITOR_SELF_TEST_OK','TERMINAL_COMMAND_SELF_TEST_OK','TERMINAL_SELF_TEST_OK','TERMINAL_PS2_READY','TERMINAL_READY'):
     assert m in term
     for n in ('smoke.py','smoke.ps1'): assert m in (root/n).read_text()
-assert len(re.findall(r"'([^']+)'", (root/'smoke.ps1').read_text().split('$markers = @(')[1].split(')\n')[0]))==420
-print('PASS: terminal source integration, bounds and 420 marker contract (static check, no Rust execution)')
+assert len(re.findall(r"'([^']+)'", (root/'smoke.ps1').read_text().split('$markers = @(')[1].split(')\n')[0]))==423
+print('PASS: terminal source integration, bounds and 423 marker contract (static check, no Rust execution)')
