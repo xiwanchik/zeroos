@@ -167,7 +167,49 @@ def intent_model():
     ordered(prep,('binary_intent_read(disk,&mut existing)?','life_recovery_state(disk,&stage,BINARY_INTENT_BLOCKS)?','disk.write_blocks(BINARY_INTENT_DATA','disk.flush()','disk.write_blocks(BINARY_INTENT_HEADER','disk.flush()','binary_intent_read(disk,&mut existing)?'))
     ordered(rec,('binary_intent_read(disk,&mut payload)?','lifecycle_stage_binary','life_recovery_state','life_restore_sectors','disk.flush()','life_recovery_state','disk.write_blocks(BINARY_INTENT_HEADER','disk.flush()','disk.write_blocks(BINARY_INTENT_DATA','disk.flush()','disk.read_blocks(BINARY_INTENT_HEADER,2'))
     assert 'if before==changed{changed}else{0}' in rec
-    assert 'BINARY_INTENT' not in (ROOT/'src/nvme.rs').read_text()
+    n=(ROOT/'src/nvme.rs').read_text()
+    assert 'self.write_target==EXT2_INTENT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}' in n
+    assert 'EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET' in n
+    assert 'const INTENT_NVME_HEADER:u64=8128;' in e and 'const INTENT_NVME_DATA:u64=8129;' in e
+    adapter=e.split('struct IntentNvmeVolume',1)[1].split('fn intent_nvme_admit',1)[0]
+    assert 'LIFE_WRITE_ORDER.contains(&lba)' in adapter and 'if !self.cut && src!=&raw[at..at+512]' in adapter
+    assert 'if !self.cut && lba>=2048 && src!=[0;512]' in adapter
+    assert 'if self.reject_only || count!=1 || src.len()!=512' in adapter
+    assert 'if self.reject_only{return Err(BlockError::Range);}self.disk.flush()?' in adapter
+    assert 'IntentNvmeVolume{disk,cut:false,reject_only:reject_probe,writes:0,flushes:0}' in e
+    cut=e.split('fn fixture_binary_intent_cut',1)[1].split('fn fixture_binary_intent_rollback',1)[0]
+    ordered(cut,('intent_nvme_admit(disk)?','empty!=[0;1024]','binary_intent_prepare(&mut volume,&data)?','LIFE_WRITE_ORDER[..5]','volume.write_blocks(lba,1,&p.bytes)'))
+    assert 'adapter.writes!=7 || adapter.flushes!=2' in cut
+    recover=e.split('fn fixture_binary_intent_rollback',1)[1].split('struct BinaryIntentDisk',1)[0]
+    assert 'binary_intent_recover(&mut volume)' in recover and 'adapter.writes!=0 || adapter.flushes!=0' in recover
+    disk=bytearray(gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes()))
+    assert sha(disk)==expected['base_disk_sha256'] and disk[8128*512:8130*512]==bytes(1024)
+    # Independently check both GPT tables as well as each live partition.
+    for here in (1,len(disk)//512-1):
+        gpt=disk[here*512:(here+1)*512]
+        assert gpt[:8]==b'EFI PART'
+        table=struct.unpack_from('<Q',gpt,72)[0]
+        count,size=struct.unpack_from('<II',gpt,80)
+        assert count==128 and size==128
+        for journal in (8128,8129):
+            assert journal!=here and not table<=journal<table+count*size//512
+        for i in range(count):
+            entry=disk[table*512+i*size:table*512+(i+1)*size]
+            if any(entry[:16]):
+                first,last=struct.unpack_from('<QQ',entry,32)
+                assert not first<=8128<=last and not first<=8129<=last
+    header,body=record(payload())
+    assert header[:20].hex()=='5a4f5342494e4a31940100006c74ebf517a2570e'
+    disk[8128*512:8130*512]=header+body
+    final=canonical(payload());start=expected['partition_start_lba']*512
+    for lba in order[:5]:disk[start+lba*512:start+(lba+1)*512]=final[lba*512:(lba+1)*512]
+    assert sha(disk)=='ffb58cb63bd8f08ea52241ecec936e41f33cfddefb1f71b87caf71d9beda6be4'
+    disk[start+2047*512]^=1
+    assert sha(disk)=='416b660df1ffada0c292b8049112f1b1fc2d8675beee69bbf05f74f5cc41973f'
+    ps=(ROOT/'persistence.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text()
+    assert 'Assert-ZeroIntentRecoveryLog' in ps and sha(disk) in ps
+    assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent' in smoke and 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption' in smoke
+    print('PASS: independent full disk binary intent cut and corruption oracles')
     mark='ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1'
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(mark)==1,path

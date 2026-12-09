@@ -225,12 +225,36 @@ function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites,[bo
     }
     if ([regex]::Matches($Data,('(?m)^ZEROOS_P3_EXT2_'+$prefix+'_')).Count -ne 4){throw "Recovery $Phase unexpected extra evidence"}
 }
-function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption) {
+function Assert-ZeroIntentRecoveryLog([string]$Data,[string]$Phase) {
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)|ZEROOS_P3_EXT2_PERSIST_|ZEROOS_P3_EXT2_(CUT_|ROLLBACK_)'){throw 'Intent recovery guest failure or wrong path'}
+    $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
+    $markers=if ($Phase -eq 'cut') {@('ZEROOS_P3_EXT2_INTENT_PREPARED BYTES=404','ZEROOS_P3_EXT2_INTENT_CUT_FUA MASK=31 WRITES=7 FLUSHES=2')} elseif ($Phase -eq 'recover') {@('ZEROOS_P3_EXT2_INTENT_ROLLBACK_OK BEFORE=31 AFTER=0 WRITES=7 FLUSHES=3')} elseif ($Phase -eq 'reject') {@('ZEROOS_P3_EXT2_INTENT_REJECT_OK WRITES=0 FLUSHES=0')} else {throw 'Unsupported intent phase'}
+    $patterns+=$markers
+    $patterns+=@('ZEROOS_P3_EXT2_INTENT_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_INTENT_STOP_OK')
+    if ($Phase -ne 'cut'){$patterns+='ZEROOS_P3_QUIESCE_STOP_OK'}
+    $ready=if ($Phase -eq 'cut') {'CUT'} elseif ($Phase -eq 'reject') {'REJECT'} else {'ROLLBACK'}
+    $patterns+="ZEROOS_P3_EXT2_INTENT_$($ready)_READY"
+    $last=-1
+    foreach ($pattern in $patterns){
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+        if ($hits.Count -ne 1 -or $hits[0].Index -le $last){throw "Intent $Phase invalid marker: $pattern"}
+        $last=$hits[0].Index
+    }
+    $count=if ($Phase -eq 'cut'){5}else{4}
+    if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_INTENT_').Count -ne $count){throw 'Extra intent markers'}
+}
+function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent) {
+    if ($BinaryIntent -and ($CutWrites -ne 5 -or $RepeatCut)){throw 'Invalid binary intent case'}
     if ($CutWrites -notin @(1,3,5,10) -or (($RepeatCut -or $RejectCorruption) -and $CutWrites -ne 5) -or ($RepeatCut -and $RejectCorruption)){throw 'Unsupported recovery cut count'}
     # Keep the five-sector report name for existing consumers.
     $caseName=if ($RejectCorruption) {'recovery-reject'} elseif ($RepeatCut) {'recovery-repeat'} elseif ($CutWrites -eq 5) {'recovery'} else {"recovery-$CutWrites"}
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
     $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    if ($BinaryIntent){
+        $caseName=if ($RejectCorruption){'recovery-binary-reject'}else{'recovery-binary'}
+        $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
+        $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    }
     $report="logs/$caseName-result.txt";$flash=$null;$proc=$null;$ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
     @('status=RUNNING','scope=independent_private_raw_nvme_copy',"cut=$($CutWrites)_fua_before_transaction_flush",'termination=host_process_kill', "base_sha256=$($expected.base_disk_sha256)") | Set-Content -LiteralPath $report
@@ -244,6 +268,16 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
         # Construct independent expected partial image from the existing
         # exact sector oracle, not the guest log or actual modified disk.
         $bytes=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $private).Path)
+        if ($BinaryIntent){
+            $header='5a4f5342494e4a31940100006c74ebf517a2570e'.PadRight(1024,'0')
+            $body=@($spec.sectors | Where-Object {$_.lba -eq 2040})
+            if ($body.Count -ne 1 -or $body[0].hex -cnotmatch '^[0-9a-f]{1024}$'){throw 'Invalid intent oracle'}
+            for ($i=0;$i -lt 1024;$i++){if ($bytes[8128*512+$i] -ne 0){throw 'Intent base journal not empty'}}
+            for ($i=0;$i -lt 512;$i++){
+                $bytes[8128*512+$i]=[Convert]::ToByte($header.Substring($i*2,2),16)
+                $bytes[8129*512+$i]=[Convert]::ToByte($body[0].hex.Substring($i*2,2),16)
+            }
+        }
         $cutOrder=@(2032,2040,24,32,35,1040,8,1032,2,1024,40)
         $cutLbas=if ($CutWrites -eq 3) {@($cutOrder[0],$cutOrder[2],$cutOrder[9])} else {$cutOrder[0..($CutWrites-1)]}
         foreach ($lba in $cutLbas) {
@@ -254,6 +288,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
         }
         $sha=[Security.Cryptography.SHA256]::Create()
         try {$partialHash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')} finally {$sha.Dispose()}
+        if ($BinaryIntent -and $partialHash -ne 'ffb58cb63bd8f08ea52241ecec936e41f33cfddefb1f71b87caf71d9beda6be4'){throw 'Independent binary intent cut hash mismatch'}
         $recutHash=$null
         if ($RepeatCut) {
             # Independently restore the first two sectors from the untouched fixture.
@@ -278,6 +313,7 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             $sha=[Security.Cryptography.SHA256]::Create()
             try {$rejectHash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')} finally {$sha.Dispose()}
             if ($rejectHash -eq $partialHash -or $rejectHash -eq $expected.base_disk_sha256 -or $rejectHash -eq $expected.result_disk_sha256){throw 'Reject oracle equals another state'}
+            if ($BinaryIntent -and $rejectHash -ne '416b660df1ffada0c292b8049112f1b1fc2d8675beee69bbf05f74f5cc41973f'){throw 'Independent binary intent rejection hash mismatch'}
             "expected_reject_sha256=$rejectHash" | Add-Content -LiteralPath $report
         }
         $bytes=$null
@@ -315,7 +351,8 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready){throw "Recovery $phase boot timeout"}
-            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites
+            if ($BinaryIntent){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -BinaryIntent}
+            else {Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites}
             if ($phase -in @('cut','recut')) {
                 if ($proc.HasExited){throw 'Cut QEMU exited before forced kill'}
                 $proc.Kill()
@@ -331,7 +368,8 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -in @('recover','reject') -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
-            Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut) ([bool]$RejectCorruption)
+            if ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase}
+            else {Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut) ([bool]$RejectCorruption)}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
             $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} else {$expected.base_disk_sha256}
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $want){throw "Recovery $phase full disk hash mismatch: $hash"}

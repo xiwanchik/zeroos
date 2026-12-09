@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistIntentCut, PersistIntentRecover, PersistIntentReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -31,6 +31,9 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"persistbinarywrite") { Command::PersistBinaryWrite }
     else if line.eq_ignore_ascii_case(b"persistbinaryread") { Command::PersistBinaryRead }
     else if line.eq_ignore_ascii_case(b"persistread") { Command::PersistRead }
+    else if line.eq_ignore_ascii_case(b"persistintentcut") { Command::PersistIntentCut }
+    else if line.eq_ignore_ascii_case(b"persistintentrecover") { Command::PersistIntentRecover }
+    else if line.eq_ignore_ascii_case(b"persistintentreject") { Command::PersistIntentReject }
     else if line.eq_ignore_ascii_case(b"persistcut") { Command::PersistCut }
     else if line.eq_ignore_ascii_case(b"persistcutone") { Command::PersistCutOne }
     else if line.eq_ignore_ascii_case(b"persistcutten") { Command::PersistCutTen }
@@ -720,6 +723,18 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else{
                             if !storage.ext2_recovery_rollback(false){serial::line("EXT2_ROLLBACK_SELF_TEST_FAILED");crate::halt();}
                             serial::line("ZEROOS_P3_EXT2_ROLLBACK_READY");crate::halt();
+                        }
+                    }
+                    Command::PersistIntentCut | Command::PersistIntentRecover | Command::PersistIntentReject => {
+                        if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some(){
+                            console.line("Intent probe requires diagnostic boot and idle storage/tasks.");
+                        }else if cmd==Command::PersistIntentCut{
+                            if !storage.ext2_intent_cut(){serial::line("EXT2_INTENT_CUT_SELF_TEST_FAILED");crate::halt();}
+                            serial::line("ZEROOS_P3_EXT2_INTENT_CUT_READY");crate::halt();
+                        }else{
+                            let reject=cmd==Command::PersistIntentReject;
+                            if !storage.ext2_intent_rollback(reject){serial::line("EXT2_INTENT_ROLLBACK_SELF_TEST_FAILED");crate::halt();}
+                            serial::line(if reject{"ZEROOS_P3_EXT2_INTENT_REJECT_READY"}else{"ZEROOS_P3_EXT2_INTENT_ROLLBACK_READY"});crate::halt();
                         }
                     }
                     Command::PersistBinaryWrite | Command::PersistBinaryRead => {

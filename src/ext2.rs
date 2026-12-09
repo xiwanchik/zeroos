@@ -1219,6 +1219,79 @@ fn binary_intent_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->R
     if empty!=[0;1024]{return Err(Error::Format);}
     Ok(Some((before,after)))
 }
+// Private diagnostic journal in the verified GPT fixture gap. Do not
+// expose these LBAs through a generic writable GPT volume.
+const INTENT_NVME_HEADER:u64=8128;
+const INTENT_NVME_DATA:u64=8129;
+pub(crate) fn fixture_intent_write_allowed(lba:u64)->bool{
+    lba==INTENT_NVME_HEADER || lba==INTENT_NVME_DATA || fixture_life_write_allowed(lba)
+}
+struct IntentNvmeVolume<'a,Bk>{disk:&'a mut Device<Bk>,cut:bool,reject_only:bool,writes:u16,flushes:u16}
+impl<Bk:Backend> Backend for IntentNvmeVolume<'_,Bk>{
+    fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=BINARY_INTENT_BLOCKS;g}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        let physical=if lba<2048 && count!=0 && u64::from(count)<=2048-lba{NVME_EXT2_FIRST+lba}
+            else if lba>=BINARY_INTENT_HEADER && lba<BINARY_INTENT_BLOCKS && count!=0 && u64::from(count)<=BINARY_INTENT_BLOCKS-lba{INTENT_NVME_HEADER+lba-BINARY_INTENT_HEADER}
+            else{return Err(BlockError::Range);};
+        self.disk.read_blocks(physical,count,dst)
+    }
+}
+impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for IntentNvmeVolume<'_,Bk>{
+    fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),BlockError>{
+        // Negative diagnostic must be read-only even on an accidental
+        // valid input: attempting to modify it is an I/O failure, not PASS.
+        if self.reject_only || count!=1 || src.len()!=512{return Err(BlockError::Range);}
+        let physical=if lba==BINARY_INTENT_HEADER{INTENT_NVME_HEADER}
+            else if lba==BINARY_INTENT_DATA{INTENT_NVME_DATA}
+            else if LIFE_WRITE_ORDER.contains(&lba){
+                let raw=include_bytes!("../fixtures/ext2-nvme-double.img");let at=lba as usize*512;
+                if !self.cut && src!=&raw[at..at+512]{return Err(BlockError::Range);}
+                NVME_EXT2_FIRST+lba
+            }else{return Err(BlockError::Range);};
+        if !self.cut && lba>=2048 && src!=[0;512]{return Err(BlockError::Range);}
+        self.disk.write_blocks(physical,1,src)?;self.writes+=1;Ok(())
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{if self.reject_only{return Err(BlockError::Range);}self.disk.flush()?;self.flushes+=1;Ok(())}
+}
+fn intent_nvme_admit<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    Ok(())
+}
+#[inline(never)]
+pub(crate) fn fixture_binary_intent_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut volume=Device::new(IntentNvmeVolume{disk,cut:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let mut empty=[0xa5u8;1024];
+    volume.read_blocks(BINARY_INTENT_HEADER,2,&mut empty).map_err(|_|Error::Io)?;
+    if empty!=[0;1024]{return Err(Error::Format);}
+    let mut data=[0u8;404];
+    for (i,b) in data[..193].iter_mut().enumerate(){*b=7u8.wrapping_add((i as u8).wrapping_mul(29));}
+    for (i,b) in data[193..].iter_mut().enumerate(){*b=203u8.wrapping_add((i as u8).wrapping_mul(17));}
+    binary_intent_prepare(&mut volume,&data)?;
+    serial::line("ZEROOS_P3_EXT2_INTENT_PREPARED BYTES=404");
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,&data,193)?;
+    for &lba in &LIFE_WRITE_ORDER[..5]{
+        let p=stage.pages[..stage.len].iter().find(|p|p.lba==lba).ok_or(Error::Format)?;
+        volume.write_blocks(lba,1,&p.bytes).map_err(|_|Error::Io)?;
+    }
+    let adapter=volume.into_inner();
+    if adapter.writes!=7 || adapter.flushes!=2{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_INTENT_CUT_FUA MASK=31 WRITES=7 FLUSHES=2");Ok(())
+}
+#[inline(never)]
+pub(crate) fn fixture_binary_intent_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject_probe:bool)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut volume=Device::new(IntentNvmeVolume{disk,cut:false,reject_only:reject_probe,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let result=binary_intent_recover(&mut volume);
+    let adapter=volume.into_inner();
+    if reject_probe{
+        if result!=Err(Error::Format) || adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
+        serial::line("ZEROOS_P3_EXT2_INTENT_REJECT_OK WRITES=0 FLUSHES=0");return Ok(());
+    }
+    if result?!=Some((31,0)) || adapter.writes!=7 || adapter.flushes!=3{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_INTENT_ROLLBACK_OK BEFORE=31 AFTER=0 WRITES=7 FLUSHES=3");Ok(())
+}
 // In-guest model of persisted whole sectors, with a genuine block-device
 // interface for the intent and rollback. No physical or NVMe writes here.
 struct BinaryIntentDisk<'a>{volume:LifeRecoveryDisk<'a>,header:[u8;512],data:[u8;512],journal_writes:u16}

@@ -1086,11 +1086,17 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS'){
 "binary_persistence=$binaryPersistenceStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "BINARY PERSISTENCE $binaryPersistenceStatus"
 $recoveryStatus='SKIPPED'
+foreach ($case in @('recovery-binary','recovery-binary-reject')){
+    Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
+    foreach ($phase in @('cut','recover','reject')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
+}
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
         foreach ($cut in @(1,3,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
         Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
         Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
+        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
+        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
         $recoveryStatus='PASS'
     }
     catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }
