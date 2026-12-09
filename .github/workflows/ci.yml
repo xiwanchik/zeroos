@@ -305,7 +305,7 @@ jobs:
           # Aggregation is explicit: do not present summed shard times as wall time.
           $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
           @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
-          @('final_status=PASS','source='+$manifest.source,'efi_sha256='+$manifest.efi,'matrix=6/6','persistence=3/3','recovery=16/16','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=16/16','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
           Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 16 recovery cases'
       - uses: actions/upload-artifact@v4
         if: success()

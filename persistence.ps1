@@ -227,7 +227,7 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[s
     $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    @('status=RUNNING','profile=ram256-cpu1','mode=two_separate_qemu_processes','scope=private_raw_nvme_copy',"source_sha256=$($expected.base_disk_sha256)","expected_disk_sha256=$($expected.result_disk_sha256)","expected_partition_sha256=$($expected.partition_sha256)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
+    @('status=RUNNING','profile=ram256-cpu1',$(if ($Batch){'mode=three_separate_qemu_processes'}else{'mode=two_separate_qemu_processes'}),'scope=private_raw_nvme_copy',"source_sha256=$($expected.base_disk_sha256)","expected_disk_sha256=$($expected.result_disk_sha256)","expected_partition_sha256=$($expected.partition_sha256)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
     try {
         if ($expected.base_disk_sha256 -ne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.partition_sha256 -cne $spec.result_sha256 -or $expected.disk_size -ne 74727936 -or $expected.partition_start_lba -ne 143872 -or @($spec.sectors).Count -ne 11) { throw 'Persistence pin mismatch' }
         $flash=New-ZeroFlash -Pair $Pair

@@ -64,7 +64,13 @@ def static():
     order=['if plan.consumed','file_stack_alias(space,ptr,64)','if op!=7','word(8)!=0','file_stack_alias(space,word(16),word(24))','payload.as_slice()!=PAYLOAD','plan.consumed=true','storage.ext2_user_mutation(&plan.data,&plan.steps,&plan.copy_data[..plan.copy_len],(src,dst),plan.copy_initial_len)','plan.committed=true']
     at=0
     for token in order:at=h.index(token,at)+len(token)
-    assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user and 't.file_mutation.as_ref().map_or(true,|p|p.committed)' in user
+    assert 't.owner.is_none() && t.process.state==ProcessState::Blocked' in user
+    done=user.split('fn file_probe_done(',1)[1].split('fn io_wait_request(',1)[0]
+    # The repeat capability adds cleanup and progress requirements without
+    # relaxing the existing committed predicate for any mutation task.
+    assert 't.owner.is_some() || !finished(t.process.state)' in done
+    assert 't.process.state==ProcessState::Exited && t.exit_status==Some(77)' in done
+    assert 't.file_mutation.as_ref().map_or(true,|p|p.committed && (!p.repeat || (p.repeat_fd.is_none() && p.repeat_batches==2 && p.repeat_writes==2 && p.repeat_seq==4 && p.repeat_next==4)))' in done
     assert 'if !diagnostic || storage.async_active()' in terminal and 'tasks.spawn_file_mutation(frames)' in terminal
     assert 'commit_fixture_lifecycle_plan(disk,payload,steps,copy_data,names,initial_len)' in nvme and 'lifecycle_stage_plan(&mut stage,payload,steps,copy_data,names,initial_len)' in ext
     assert 'stage.life_transaction_plan(payload,steps,copy_data,names,initial_len)' in ext and 'self.life_sequence(data,steps,copy_data,names,initial_len)' in life

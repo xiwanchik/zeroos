@@ -389,7 +389,7 @@ def batch_contract():
         (4,'draft-7.bin','other-9.bin',0,b''),(6,'draft-7.bin','',0,b''),
         (1,'work','',0,b''),(5,'other-9.bin','work/saved.bin',0,b'')]
     u=(ROOT/'src/user.rs').read_text();v=(ROOT/'src/vfs.rs').read_text();e=(ROOT/'src/ext2.rs').read_text()
-    h=u.split('fn serve_batch_mutation(',1)[1].split('fn serve_mutation_request(',1)[0]
+    h=u.split('fn serve_batch_mutation(',1)[1].split('fn serve_repeat_mutation(',1)[0]
     ordered(h,('file_stack_alias(space,word(16),len)','read_volatile','MutationBatch::parse(&bytes[..len as usize])','plan.consumed=true','storage.ext2_batch_mutation(&batch)','plan.committed=true'))
     assert 'if plan.consumed {return -1;}' in u and 'if plan.batch{return serve_batch_mutation' in u
     assert 'if at!=raw.len()' in v and 'valid_relative(a)' in v and 'offset.checked_add(data as u64)' in v
@@ -452,6 +452,8 @@ def repeat_contract():
     ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
     assert "Assert-Report $matrix 'persistence-batch' @('write','update','read')" in ci
     assert "Assert-ZeroRepeatMutationLog $evidence $spec" in ps and "if ($phase -ne 'write')" in ps
+    assert "mode=three_separate_qemu_processes" in ps and "mode=two_separate_qemu_processes" in ps
+    assert "('source='+$manifest.source)" in ci and "('efi_sha256='+$manifest.efi)" in ci
     assert 'Repeat exact sector readback' in ps and 'Repeat failed transaction stop evidence' in ps
     assert "($PersistencePhase -eq 'update')" in q
     assert '-RuntimeOnly:$PreparedEfi' in (ROOT/'start.ps1').read_text()
