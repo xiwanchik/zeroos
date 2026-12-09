@@ -144,8 +144,8 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
 
 # Independent crash-cut gate on a SECOND private raw disk. No change to
 # the original two clean persistence boots or their report.
-function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites) {
-    if ($CutWrites -notin @(1,5,10) -or $Phase -notin @('cut','recover')){throw 'Invalid recovery case'}
+function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites,[bool]$RepeatCut=$false) {
+    if ($CutWrites -notin @(1,5,10) -or $Phase -notin @('cut','recut','recover') -or ($RepeatCut -and $CutWrites -ne 5) -or ($Phase -eq 'recut' -and -not $RepeatCut)){throw 'Invalid recovery case'}
     $mask=(1 -shl $CutWrites)-1
     if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)|ZEROOS_P3_EXT2_PERSIST_') {throw "Recovery $Phase guest failure or wrong path"}
     $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
@@ -153,7 +153,12 @@ function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites) {
         $patterns+=@("ZEROOS_P3_EXT2_CUT_FUA WRITES=$CutWrites MASK=$mask",'ZEROOS_P3_EXT2_CUT_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_CUT_STOP_OK','ZEROOS_P3_EXT2_CUT_READY')
         if ($Data -match '(?m)^ZEROOS_P3_EXT2_ROLLBACK_') {throw 'Cut ran rollback'}
         $prefix='CUT'
+    } elseif ($Phase -eq 'recut') {
+        $patterns+=@('ZEROOS_P3_EXT2_ROLLBACK_CUT_FUA BEFORE=31 AFTER=28 WRITES=2','ZEROOS_P3_EXT2_ROLLBACK_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_ROLLBACK_STOP_OK','ZEROOS_P3_EXT2_ROLLBACK_CUT_READY')
+        if ($Data -match '(?m)^ZEROOS_P3_EXT2_CUT_' -or $Data -match '(?m)^ZEROOS_P3_QUIESCE_STOP_OK'){throw 'Recut unexpectedly finished recovery'}
+        $prefix='ROLLBACK'
     } else {
+        if ($RepeatCut){$mask=28}
         $patterns+=@("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=$mask AFTER=0",'ZEROOS_P3_EXT2_ROLLBACK_DMA: [1-9][0-9]{3,}','ZEROOS_P3_EXT2_ROLLBACK_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_EXT2_ROLLBACK_READY')
         if ($Data -match '(?m)^ZEROOS_P3_EXT2_CUT_') {throw 'Rollback ran cut'}
         $prefix='ROLLBACK'
@@ -166,10 +171,10 @@ function Assert-ZeroRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrites) {
     }
     if ([regex]::Matches($Data,('(?m)^ZEROOS_P3_EXT2_'+$prefix+'_')).Count -ne 4){throw "Recovery $Phase unexpected extra evidence"}
 }
-function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5) {
-    if ($CutWrites -notin @(1,5,10)){throw 'Unsupported recovery cut count'}
+function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut) {
+    if ($CutWrites -notin @(1,5,10) -or ($RepeatCut -and $CutWrites -ne 5)){throw 'Unsupported recovery cut count'}
     # Keep the five-sector report name for existing consumers.
-    $caseName=if ($CutWrites -eq 5) {'recovery'} else {"recovery-$CutWrites"}
+    $caseName=if ($RepeatCut) {'recovery-repeat'} elseif ($CutWrites -eq 5) {'recovery'} else {"recovery-$CutWrites"}
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
     $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
     $report="logs/$caseName-result.txt";$flash=$null;$proc=$null;$ok=$false
@@ -194,11 +199,26 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
         }
         $sha=[Security.Cryptography.SHA256]::Create()
         try {$partialHash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')} finally {$sha.Dispose()}
+        $recutHash=$null
+        if ($RepeatCut) {
+            # Independently restore the first two sectors from the untouched fixture.
+            $original=[IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $private).Path)
+            foreach ($lba in $cutOrder[0..1]) {
+                $offset=([int]$expected.partition_start_lba+$lba)*512
+                [Array]::Copy($original,$offset,$bytes,$offset,512)
+            }
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try {$recutHash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')} finally {$sha.Dispose()}
+            $original=$null
+            if ($recutHash -eq $partialHash -or $recutHash -eq $expected.base_disk_sha256 -or $recutHash -eq $expected.result_disk_sha256){throw 'Recut oracle equals another state'}
+            "expected_recut_sha256=$recutHash" | Add-Content -LiteralPath $report
+        }
         $bytes=$null
         if ($partialHash -eq $expected.base_disk_sha256 -or $partialHash -eq $expected.result_disk_sha256){throw 'Partial oracle equals endpoint'}
         "expected_partial_sha256=$partialHash" | Add-Content -LiteralPath $report
-        foreach ($phase in @('cut','recover')) {
-            if ($phase -eq 'recover') {
+        $phases=if ($RepeatCut) {@('cut','recut','recover')} else {@('cut','recover')}
+        foreach ($phase in $phases) {
+            if ($phase -ne 'cut') {
                 Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force
                 (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false
             }
@@ -222,10 +242,11 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             }
             if (-not $ready){throw "Recovery $phase boot timeout"}
             Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites
-            if ($phase -eq 'cut') {
+            if ($phase -in @('cut','recut')) {
                 if ($proc.HasExited){throw 'Cut QEMU exited before forced kill'}
                 $proc.Kill()
-                'cut_host_kill=1' | Add-Content -LiteralPath $report
+                if ($phase -eq 'cut') {'cut_host_kill=1' | Add-Content -LiteralPath $report}
+                else {'recut_host_kill=1' | Add-Content -LiteralPath $report}
             } else {'recover_qmp_quit_ack=1' | Add-Content -LiteralPath $report}
             $exited=$proc.WaitForExit(15000)
             "$($phase)_wait_for_exit=$exited" | Add-Content -LiteralPath $report
@@ -233,12 +254,12 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             $exitCode=$proc.ExitCode
             if ($null -eq $exitCode){throw "Recovery $phase exit code unavailable"}
             "$($phase)_exit_code=$exitCode" | Add-Content -LiteralPath $report
-            if (($phase -eq 'cut' -and $exitCode -eq 0) -or ($phase -eq 'recover' -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
+            if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -eq 'recover' -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
-            Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites
+            Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut)
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
-            $want=if ($phase -eq 'cut') {$partialHash} else {$expected.base_disk_sha256}
+            $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} else {$expected.base_disk_sha256}
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $want){throw "Recovery $phase full disk hash mismatch: $hash"}
             @("$($phase)_disk_sha256=$hash","$($phase)_status=PASS") | Add-Content -LiteralPath $report
             Write-Host "RECOVERY $CutWrites $phase PASS disk SHA256 $hash"

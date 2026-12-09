@@ -1080,6 +1080,11 @@ impl Runtime {
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         true
     }
+    pub(crate) fn ext2_recovery_recut(&mut self)->bool {
+        let result=self.with_session(EXT2_LIFE_ROLLBACK_TARGET,false,false,|disk|crate::ext2::fixture_recovery_recut(disk));
+        if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
+        true
+    }
     pub(crate) fn ext2_recovery_rollback(&mut self)->bool {
         let result=self.with_session(EXT2_LIFE_ROLLBACK_TARGET,false,false,|disk|crate::ext2::fixture_recovery_rollback(disk));
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}

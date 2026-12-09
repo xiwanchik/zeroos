@@ -59,6 +59,12 @@ foreach ($cut in @(1,10)) {
         }
     }
 }
+Remove-Item -LiteralPath 'logs/recovery-repeat-result.txt' -ErrorAction SilentlyContinue
+foreach ($phase in @('cut','recut','recover')) {
+    foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')) {
+        Remove-Item -LiteralPath "logs/recovery-repeat-$phase.$suffix" -ErrorAction SilentlyContinue
+    }
+}
 $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
 function Test-PersistentNvme([string]$Data,[bool]$Normal) {
     $expected=if ($Normal) {@(0,1,1,1,1)} else {@(0,1,1,1,1,0,1,0)}
@@ -1069,6 +1075,7 @@ $recoveryStatus='SKIPPED'
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
         foreach ($cut in @(1,5,10)) { Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout $cut }
+        Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RepeatCut
         $recoveryStatus='PASS'
     }
     catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }

@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistCut, PersistCutOne, PersistCutTen, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistCut, PersistCutOne, PersistCutTen, PersistRecut, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -32,6 +32,7 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"persistcut") { Command::PersistCut }
     else if line.eq_ignore_ascii_case(b"persistcutone") { Command::PersistCutOne }
     else if line.eq_ignore_ascii_case(b"persistcutten") { Command::PersistCutTen }
+    else if line.eq_ignore_ascii_case(b"persistrecut") { Command::PersistRecut }
     else if line.eq_ignore_ascii_case(b"persistrecover") { Command::PersistRecover }
     else if line.eq_ignore_ascii_case(b"stressstat") { Command::StressStat }
     else if line.eq_ignore_ascii_case(b"smp") { Command::Smp }
@@ -699,9 +700,12 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         console.write("IDLE WAIT TSC: "); console.number(idle.elapsed_tsc); console.line("");
                         if idle.wakes > 0 && idle.elapsed_tsc > 0 { serial::line("IDLE_STATS_OK"); }
                     }
-                    Command::PersistCut | Command::PersistCutOne | Command::PersistCutTen | Command::PersistRecover => {
+                    Command::PersistCut | Command::PersistCutOne | Command::PersistCutTen | Command::PersistRecut | Command::PersistRecover => {
                         if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some() {
                             console.line("Recovery probe requires diagnostic boot and idle storage/tasks.");
+                        }else if cmd==Command::PersistRecut{
+                            if !storage.ext2_recovery_recut(){serial::line("EXT2_RECUT_SELF_TEST_FAILED");crate::halt();}
+                            serial::line("ZEROOS_P3_EXT2_ROLLBACK_CUT_READY");crate::halt();
                         }else if cmd!=Command::PersistRecover{
                             let count=match cmd{Command::PersistCutOne=>1,Command::PersistCut=>5,Command::PersistCutTen=>10,_=>unreachable!()};
                             if !storage.ext2_recovery_cut(count){serial::line("EXT2_CUT_SELF_TEST_FAILED");crate::halt();}

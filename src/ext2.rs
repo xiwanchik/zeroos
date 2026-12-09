@@ -887,18 +887,29 @@ fn life_recovery_mask<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u
     }
     Ok(mask)
 }
+// Caller must finish the exact read-only image classification before
+// entering this shared write loop. Limit is a diagnostic interruption
+// boundary; ordinary recovery always requests all remaining sectors.
+fn life_restore_sectors<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,mask:u16,limit:u32)->Result<u16,Error>{
+    if mask==0 || mask>=LIFE_RECOVERY_FULL || limit==0 || limit>mask.count_ones(){return Err(Error::Format);}
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut remaining=mask;let mut restored=0;
+    for (bit,&lba) in LIFE_WRITE_ORDER.iter().enumerate(){
+        if mask&(1u16<<bit)==0{continue;}
+        let at=lba as usize*512;
+        disk.write_blocks(lba,1,&raw[at..at+512]).map_err(|_|Error::Io)?;
+        remaining&=!(1u16<<bit);restored+=1;
+        if restored==limit{break;}
+    }
+    if restored!=limit{return Err(Error::Format);}Ok(remaining)
+}
 #[inline(never)]
 fn life_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u16,Error>{
     // Finish the complete read-only scan before issuing any write. Old and
     // complete-new endpoints are preserved; unknown bytes fail closed.
     let mask=life_recovery_mask(disk,stage)?;
     if mask==0 || mask==LIFE_RECOVERY_FULL{return Ok(mask);}
-    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
-    for (bit,&lba) in LIFE_WRITE_ORDER.iter().enumerate(){
-        if mask&(1u16<<bit)==0{continue;}
-        let at=lba as usize*512;
-        disk.write_blocks(lba,1,&raw[at..at+512]).map_err(|_|Error::Io)?;
-    }
+    if life_restore_sectors(disk,mask,mask.count_ones())?!=0{return Err(Error::Format);}
     disk.flush().map_err(|_|Error::Io)?;
     if life_recovery_mask(disk,stage)?!=0{return Err(Error::Format);}
     Ok(0)
@@ -950,9 +961,24 @@ pub(crate) fn fixture_recovery_rollback<Bk:crate::block::WriteBackend>(disk:&mut
     let before=life_recovery_mask(&mut volume,&stage)?;
     // The external crash test must actually have interrupted this exact
     // transaction. Never report recovery success for an unmodified disk.
-    if !matches!(before,1|31|1023){return Err(Error::Format);}
+    if !matches!(before,1|31|1023|28){return Err(Error::Format);}
     if life_recover(&mut volume,&stage)?!=0{return Err(Error::Format);}
     serial::write("ZEROOS_P3_EXT2_ROLLBACK_OK BEFORE=");serial::number(u64::from(before));serial::line(" AFTER=0");Ok(())
+}
+
+// A deliberately interrupted rollback uses the same restoration loop,
+// but stops after two acknowledged FUA writes without a final Flush.
+// It is accepted only from the exact five-write cut image.
+#[inline(never)]
+pub(crate) fn fixture_recovery_recut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    if disk.geometry().blocks!=crate::nvme::BLOCKS{return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
+    let mut volume=Device::new(LifeRecoveryVolume{disk}).map_err(|_|Error::Io)?;
+    let before=life_recovery_mask(&mut volume,&stage)?;
+    if before!=31{return Err(Error::Format);}
+    if life_restore_sectors(&mut volume,before,2)?!=28 || life_recovery_mask(&mut volume,&stage)?!=28{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_ROLLBACK_CUT_FUA BEFORE=31 AFTER=28 WRITES=2");Ok(())
 }
 
 // In-guest fault-injecting block backend: represents ONLY whole old/new
