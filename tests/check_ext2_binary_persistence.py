@@ -518,19 +518,19 @@ def workspace_contract():
             print('PASS: workspace CRC-valid invalid endpoint SHA256='+sha(corrupt))
         cut[gap:gap+65*512]=bytes(65*512);cut[start:start+len(prior)]=new if n==3 else prior
         assert cut==seeded if n!=3 else cut[start:start+len(prior)]==new
-    j=(ROOT/'src/ext2_journal.rs').read_text();p=(ROOT/'persistence.ps1').read_text();s=(ROOT/'smoke.ps1').read_text();n=(ROOT/'src/nvme.rs').read_text()
+    j=(ROOT/'src/ext2_journal.rs').read_text();p=(ROOT/'persistence.ps1').read_text();s=(ROOT/'smoke.ps1').read_text();nvme_source=(ROOT/'src/nvme.rs').read_text()
     assert 'audit_endpoint(volume,&h,false)?' in j and 'audit_endpoint(volume,&h,true)?' in j
     assert 'for lba in PART+1+2*count(&h) as u64..END' in j and 'if tail!=[0;512]' in j
     assert 'let expected_after=if before==full(n){before}else{0}' in j
     assert 'before.count_ones()' in j and 'after!=expected_after || v.writes!=writes || v.flushes!=3' in j
-    for n in range(1,33):
-        all_bits=(1<<n)-1
+    for record_count in range(1,33):
+        all_bits=(1<<record_count)-1
         for mask in {0,1,all_bits>>1,all_bits}:
             after=mask if mask==all_bits else 0
             restored=(mask^after).bit_count()
-            assert 1+2*n+restored==1+2*n+(mask.bit_count() if mask!=all_bits else 0)
+            assert 1+2*record_count+restored==1+2*record_count+(mask.bit_count() if mask!=all_bits else 0)
     assert 'workspace_inspect(&mut volume).and_then(|_|recover(&mut volume))' in j and 'workspace:true,reject_only:reject' in j
-    assert '(NVME_EXT2_FIRST..NVME_EXT2_FIRST+PART).contains(&lba)' in j and 'self.write_target==EXT2_WORKSPACE_TARGET{crate::ext2::fixture_workspace_write_allowed(lba)}' in n
+    assert '(NVME_EXT2_FIRST..NVME_EXT2_FIRST+PART).contains(&lba)' in j and 'self.write_target==EXT2_WORKSPACE_TARGET{crate::ext2::fixture_workspace_write_allowed(lba)}' in nvme_source
     assert 'New-ZeroWorkspaceSpec $bytes $start $spec' in p and 'New-ZeroSectorJournalOracle $bytes $spec $start 3' in p
     assert 'New-ZeroWorkspaceRejection $bytes $spec' in p and 'host_journal_corruption=crc_valid_invalid_directory' in p
     assert 'ZEROOS_P3_WORKSPACE_CLASSIFIED' in j and 'ZEROOS_P3_WORKSPACE_OLD_AUDIT_OK' in j and 'ZEROOS_P3_WORKSPACE_NEW_AUDIT_OK' in j
