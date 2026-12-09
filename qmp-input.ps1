@@ -615,7 +615,14 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_READ_OK'
             } elseif ($BinaryIntent) {
                 if ($PersistencePhase -eq 'cut'){
-                    Send-Keys @('p','e','r','s','i','s','t','i','n','t','e','n','t','c','u','t','ret')
+                    $keys=@('p','e','r','s','i','s','t','i','n','t','e','n','t')
+                    switch ($RecoveryCutWrites){
+                        0 {$keys+=@('o','l','d')}
+                        5 {$keys+=@('c','u','t')}
+                        11 {$keys+=@('n','e','w')}
+                        default {throw 'Unsupported binary intent cut'}
+                    }
+                    Send-Keys ($keys+@('ret'))
                     Wait-Guest 'ZEROOS_P3_EXT2_INTENT_CUT_READY'
                     End-Stage 'intent_cut'
                     return # NO QMP quit.

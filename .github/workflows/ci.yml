@@ -125,7 +125,7 @@ jobs:
             if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Persistence not PASS' }
             if ((Get-Content logs/persistence-binary-result.txt) -notcontains 'final_status=PASS') { throw 'Binary persistence not PASS' }
           }
-          foreach ($case in @('recovery-binary','recovery-binary-reject')) {
+          foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data')) {
             if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
           }
           foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {

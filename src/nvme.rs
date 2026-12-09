@@ -17,6 +17,7 @@ const EXT2_LIFE_REOPEN_TARGET:u64=u64::MAX-5;
 const EXT2_LIFE_CUT_TARGET:u64=u64::MAX-6;
 const EXT2_LIFE_ROLLBACK_TARGET:u64=u64::MAX-7;
 const EXT2_INTENT_TARGET:u64=u64::MAX-8;
+const EXT2_INTENT_COMMIT_TARGET:u64=u64::MAX-9;
 fn log(label: &str, value: u64) { serial::write(label); serial::number(value); serial::line(""); }
 unsafe fn load(base: u64, offset: u64) -> u32 { read_volatile((base + offset) as *const u32) }
 unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset) as *mut u32, v); }
@@ -158,6 +159,7 @@ impl WriteBackend for Nvme<'_> {
         let permitted=if self.write_target==EXT2_WRITE_TARGET || self.write_target==EXT2_LIFE_RESET_TARGET{crate::ext2::fixture_write_allowed(lba)}
             else if matches!(self.write_target,EXT2_LIFE_WRITE_TARGET|EXT2_LIFE_CUT_TARGET|EXT2_LIFE_ROLLBACK_TARGET){crate::ext2::fixture_life_write_allowed(lba)}
             else if self.write_target==EXT2_INTENT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}
+            else if self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}
             else {lba==self.write_target};
         if self.cache.is_some() || !permitted || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}
@@ -583,7 +585,7 @@ impl Runtime {
                         else if target==EXT2_WRITE_TARGET {log("ZEROOS_P3_EXT2_COMMIT_DMA: ",backend.commands as u64);}
                         else if target==EXT2_REOPEN_TARGET {log("ZEROOS_P3_EXT2_REOPEN_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_RESET_TARGET {log("ZEROOS_P3_EXT2_LIFE_RESET_DMA: ",backend.commands as u64);}
-                        else if target==EXT2_LIFE_WRITE_TARGET {log("ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: ",backend.commands as u64);}
+                        else if matches!(target,EXT2_LIFE_WRITE_TARGET|EXT2_INTENT_COMMIT_TARGET) {log("ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_REOPEN_TARGET {log("ZEROOS_P3_EXT2_LIFE_REOPEN_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_CUT_TARGET {log("ZEROOS_P3_EXT2_CUT_DMA: ",backend.commands as u64);}
                         else if target==EXT2_LIFE_ROLLBACK_TARGET {log("ZEROOS_P3_EXT2_ROLLBACK_DMA: ",backend.commands as u64);}
@@ -623,7 +625,7 @@ impl Runtime {
             serial::line("ZEROOS_P3_EXT2_REOPEN_STOP_OK");
         } else if target==EXT2_LIFE_RESET_TARGET {
             serial::line("ZEROOS_P3_EXT2_LIFE_RESET_STOP_OK");
-        } else if target==EXT2_LIFE_WRITE_TARGET {
+        } else if matches!(target,EXT2_LIFE_WRITE_TARGET|EXT2_INTENT_COMMIT_TARGET) {
             serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_STOP_OK");
         } else if target==EXT2_LIFE_CUT_TARGET {
             serial::line("ZEROOS_P3_EXT2_CUT_STOP_OK");
@@ -1095,8 +1097,8 @@ impl Runtime {
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         self.quiesce().is_ok()
     }
-    pub(crate) fn ext2_intent_cut(&mut self)->bool{
-        if self.with_session(EXT2_INTENT_TARGET,false,false,|disk|crate::ext2::fixture_binary_intent_cut(disk)).is_err(){
+    pub(crate) fn ext2_intent_cut(&mut self,count:usize)->bool{
+        if self.with_session(EXT2_INTENT_TARGET,false,false,|disk|crate::ext2::fixture_binary_intent_cut(disk,count)).is_err(){
             self.invalidate_cache();self.failed=true;return false;
         }
         true
@@ -1110,7 +1112,7 @@ impl Runtime {
     // The binary path borrows exactly the same prevalidated diagnostic
     // partition and write target. Readback uses a separate read-only session.
     pub(crate) fn ext2_binary_mutation(&mut self,payload:&[u8],initial_len:usize)->bool{
-        if self.with_session(EXT2_LIFE_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary(disk,payload,initial_len)).is_err(){
+        if self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary(disk,payload,initial_len)).is_err(){
             self.invalidate_cache();self.failed=true;return false;
         }
         self.ext2_binary_read(payload)

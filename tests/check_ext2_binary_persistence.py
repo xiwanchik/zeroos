@@ -47,7 +47,7 @@ def static():
     stage=e.split('fn lifecycle_stage_binary(',1)[1].split('pub(crate) fn commit_fixture_binary',1)[0]
     assert 'Device::new(&mut *stage)' in stage and 'dev.read_blocks(2040,1,&mut actual)' in stage
     assert 'stage.read_raw(' not in stage
-    assert 'self.with_session(EXT2_LIFE_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary' in n
+    assert 'self.with_session(EXT2_INTENT_COMMIT_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary' in n
     assert 'self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_binary' in n
     assert 'tasks.spawn_file_mutation_binary(frames)' in t and 'storage.ext2_binary_read_cold()' in t
     assert 'binary_probe_payload' not in e and 'binary_probe_payload' not in t
@@ -178,8 +178,8 @@ def intent_model():
     assert 'if self.reject_only{return Err(BlockError::Range);}self.disk.flush()?' in adapter
     assert 'IntentNvmeVolume{disk,cut:false,reject_only:reject_probe,writes:0,flushes:0}' in e
     cut=e.split('fn fixture_binary_intent_cut',1)[1].split('fn fixture_binary_intent_rollback',1)[0]
-    ordered(cut,('intent_nvme_admit(disk)?','empty!=[0;1024]','binary_intent_prepare(&mut volume,&data)?','LIFE_WRITE_ORDER[..5]','volume.write_blocks(lba,1,&p.bytes)'))
-    assert 'adapter.writes!=7 || adapter.flushes!=2' in cut
+    ordered(cut,('intent_nvme_admit(disk)?','empty!=[0;1024]','binary_intent_prepare(&mut volume,&data)?','LIFE_WRITE_ORDER[..count]','volume.write_blocks(lba,1,&p.bytes)'))
+    assert 'usize::from(adapter.writes)!=count+2 || adapter.flushes!=2' in cut
     recover=e.split('fn fixture_binary_intent_rollback',1)[1].split('struct BinaryIntentDisk',1)[0]
     assert 'binary_intent_recover(&mut volume)' in recover and 'adapter.writes!=0 || adapter.flushes!=0' in recover
     disk=bytearray(gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes()))
@@ -209,7 +209,37 @@ def intent_model():
     ps=(ROOT/'persistence.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text()
     assert 'Assert-ZeroIntentRecoveryLog' in ps and sha(disk) in ps
     assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent' in smoke and 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption' in smoke
-    print('PASS: independent full disk binary intent cut and corruption oracles')
+    # The actual CPL3 transaction publishes and clears a durable journal.
+    user=e.split('fn commit_fixture_binary<',1)[1].split('fn commit_fixture_binary_stage<',1)[0]
+    ordered(user,('compare_disk(disk,None)?','fixture_binary_journal_prepare(disk,payload)?','ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED','commit_fixture_binary_stage(disk,payload,initial_len)?','fixture_binary_journal_finish(disk)?','ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED'))
+    finish=e.split('fn fixture_binary_journal_finish<',1)[1].split('fn fixture_binary_intent_cut<',1)[0]
+    assert 'binary_intent_recover(&mut volume)?' in finish and 'before==after && before!=0' in finish
+    assert 'adapter.writes!=2 || adapter.flushes!=3' in finish
+    assert 'self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_intent_write_allowed(lba)}' in n
+    assert 'ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED' in ps and 'ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED' in ps
+    # Compute independent endpoint and journal-only corruption image oracles.
+    original=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
+    for count in (0,5,11):
+        image=bytearray(original)
+        image[8128*512:8130*512]=header+body
+        for lba in order[:count]:
+            image[start+lba*512:start+(lba+1)*512]=final[lba*512:(lba+1)*512]
+        assert sha(image) not in (expected['base_disk_sha256'],expected['result_disk_sha256'])
+        if count in (0,11):
+            image[8128*512:8130*512]=bytes(1024)
+            assert sha(image)==(expected['base_disk_sha256'] if count==0 else expected['result_disk_sha256'])
+        else:
+            for sector in (8128,8129):
+                corrupt=bytearray(image);corrupt[sector*512]^=1
+                try:parse(corrupt[8128*512:8129*512],corrupt[8129*512:8130*512])
+                except ValueError:pass
+                else:raise AssertionError('journal corruption accepted')
+                assert sha(corrupt)!=sha(image)
+    for count in (0,11):
+        assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout {count} -BinaryIntent' in smoke
+    for part in ('header','data'):
+        assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption -IntentCorruption {part}' in smoke
+    print('PASS: independent full disk binary intent cut, endpoint, user commit and corruption oracles')
     mark='ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1'
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(mark)==1,path

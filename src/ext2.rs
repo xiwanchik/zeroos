@@ -828,6 +828,17 @@ pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Dev
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     compare_disk(disk,None)?;
     serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
+    // User data is already copied into kernel-owned memory. Publish its
+    // durable intent before any filesystem sector can be written.
+    fixture_binary_journal_prepare(disk,payload)?;
+    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
+    commit_fixture_binary_stage(disk,payload,initial_len)?;
+    fixture_binary_journal_finish(disk)?;
+    serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED");
+    Ok(())
+}
+#[inline(never)]
+fn commit_fixture_binary_stage<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,initial_len)?;
     let hash=payload.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
     serial::write("ZEROOS_P3_EXT2_BINARY_STAGED FROM=");serial::number(initial_len as u64);
@@ -1258,8 +1269,33 @@ fn intent_nvme_admit<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
     crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     Ok(())
 }
+// Separate stack frames: the 32-sector stage used by the user writer
+// must not coexist with another large stage in the journal routines.
 #[inline(never)]
-pub(crate) fn fixture_binary_intent_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+fn fixture_binary_journal_prepare<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
+    let mut volume=Device::new(IntentNvmeVolume{disk,cut:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let mut empty=[0xa5u8;1024];
+    volume.read_blocks(BINARY_INTENT_HEADER,2,&mut empty).map_err(|_|Error::Io)?;
+    if empty!=[0;1024]{return Err(Error::Format);}
+    binary_intent_prepare(&mut volume,payload)?;
+    let adapter=volume.into_inner();
+    if adapter.writes!=2 || adapter.flushes!=2{return Err(Error::Format);}
+    Ok(())
+}
+#[inline(never)]
+fn fixture_binary_journal_finish<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    // Reuse the cold recovery verifier and journal clearing protocol.
+    // Success requires the complete-new endpoint and no rollback writes.
+    let mut volume=Device::new(IntentNvmeVolume{disk,cut:false,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let result=binary_intent_recover(&mut volume)?;
+    let adapter=volume.into_inner();
+    if !matches!(result,Some((before,after)) if before==after && before!=0)
+        || adapter.writes!=2 || adapter.flushes!=3{return Err(Error::Format);}
+    Ok(())
+}
+#[inline(never)]
+pub(crate) fn fixture_binary_intent_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{
+    if !matches!(count,0|5|11){return Err(Error::Unsupported);}
     intent_nvme_admit(disk)?;
     let mut volume=Device::new(IntentNvmeVolume{disk,cut:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
     let mut empty=[0xa5u8;1024];
@@ -1271,13 +1307,14 @@ pub(crate) fn fixture_binary_intent_cut<Bk:crate::block::WriteBackend>(disk:&mut
     binary_intent_prepare(&mut volume,&data)?;
     serial::line("ZEROOS_P3_EXT2_INTENT_PREPARED BYTES=404");
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,&data,193)?;
-    for &lba in &LIFE_WRITE_ORDER[..5]{
+    for &lba in &LIFE_WRITE_ORDER[..count]{
         let p=stage.pages[..stage.len].iter().find(|p|p.lba==lba).ok_or(Error::Format)?;
         volume.write_blocks(lba,1,&p.bytes).map_err(|_|Error::Io)?;
     }
     let adapter=volume.into_inner();
-    if adapter.writes!=7 || adapter.flushes!=2{return Err(Error::Format);}
-    serial::line("ZEROOS_P3_EXT2_INTENT_CUT_FUA MASK=31 WRITES=7 FLUSHES=2");Ok(())
+    if usize::from(adapter.writes)!=count+2 || adapter.flushes!=2{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_EXT2_INTENT_CUT_FUA MASK=");serial::number((1u64<<count)-1);
+    serial::write(" WRITES=");serial::number((count+2) as u64);serial::line(" FLUSHES=2");Ok(())
 }
 #[inline(never)]
 pub(crate) fn fixture_binary_intent_rollback<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject_probe:bool)->Result<(),Error>{
@@ -1289,8 +1326,16 @@ pub(crate) fn fixture_binary_intent_rollback<Bk:crate::block::WriteBackend>(disk
         if result!=Err(Error::Format) || adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
         serial::line("ZEROOS_P3_EXT2_INTENT_REJECT_OK WRITES=0 FLUSHES=0");return Ok(());
     }
-    if result?!=Some((31,0)) || adapter.writes!=7 || adapter.flushes!=3{return Err(Error::Format);}
-    serial::line("ZEROOS_P3_EXT2_INTENT_ROLLBACK_OK BEFORE=31 AFTER=0 WRITES=7 FLUSHES=3");Ok(())
+    let (before,after)=result?.ok_or(Error::Format)?;
+    let writes=match (before,after){
+        (0,0)|(2047,2047)=>2,
+        (31,0)=>7,
+        _=>return Err(Error::Format),
+    };
+    if adapter.writes!=writes || adapter.flushes!=3{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_EXT2_INTENT_ROLLBACK_OK BEFORE=");serial::number(u64::from(before));
+    serial::write(" AFTER=");serial::number(u64::from(after));serial::write(" WRITES=");
+    serial::number(u64::from(writes));serial::line(" FLUSHES=3");Ok(())
 }
 // In-guest model of persisted whole sectors, with a genuine block-device
 // interface for the intent and rollback. No physical or NVMe writes here.
