@@ -812,7 +812,12 @@ fn lifecycle_stage_binary(stage:&mut Scratch,payload:&[u8],initial_len:usize)->R
     if stage.pages[..stage.len].iter().any(|p|changed(p) && !LIFE_WRITE_ORDER.contains(&p.lba))
         || LIFE_WRITE_ORDER.iter().filter(|&&n|n!=2040).any(|n|!stage.pages[..stage.len].iter().any(|p|p.lba==*n && changed(p))){return Err(Error::Format);}
     let mut actual=[0u8;512];
-    stage.read_raw(2040,1,&mut actual).map_err(|_|Error::Io)?;
+    {
+        // Backend is implemented for &mut Scratch, not Scratch. Borrow
+        // the overlay explicitly and validate the sector through Device.
+        let mut dev=Device::new(&mut *stage).map_err(|_|Error::Io)?;
+        dev.read_blocks(2040,1,&mut actual).map_err(|_|Error::Io)?;
+    }
     if actual[..payload.len()]!=payload[..] || actual[payload.len()..].iter().any(|&b|b!=0){return Err(Error::Format);}
     stage.patch(2040*512,&actual)?;
     Ok(())

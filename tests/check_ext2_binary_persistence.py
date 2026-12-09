@@ -44,6 +44,9 @@ def static():
     assert 'self.stage_direct_inner(source,initial_len as u64,&data[initial_len..])?' in l
     assert 'self.life_copy("copy-source.bin",2,"copy-target.bin")?' in l and 'self.life_move_file(2,"copy-target.bin",dir,"saved.bin")?!=target' in l
     assert 'write_lifecycle_stage(disk,&stage)' in e and 'verify_lifecycle_disk(disk,part,&stage,payload)' in e
+    stage=e.split('fn lifecycle_stage_binary(',1)[1].split('pub(crate) fn binary_probe_payload(',1)[0]
+    assert 'Device::new(&mut *stage)' in stage and 'dev.read_blocks(2040,1,&mut actual)' in stage
+    assert 'stage.read_raw(' not in stage
     assert 'self.with_session(EXT2_LIFE_WRITE_TARGET,false,false,|disk|crate::ext2::commit_fixture_binary' in n
     assert 'self.with_session(EXT2_LIFE_REOPEN_TARGET,false,false,|disk|crate::ext2::reopen_fixture_binary' in n
     assert 'tasks.spawn_file_mutation_binary(frames)' in t and 'storage.ext2_binary_read(&crate::ext2::binary_probe_payload())' in t
