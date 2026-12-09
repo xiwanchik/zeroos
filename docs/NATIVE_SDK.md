@@ -1,0 +1,34 @@
+# Native ZeroOS ABI 1.0 — P4 candidate
+
+This is the first versioned native contract, **not Linux or POSIX compatibility**. ABI discovery is scalar and cannot grant privileges. The base is deliberately small: PID, bounded console output, exit and version negotiation. File, graphics, raw I/O, scheduling extensions and future IPC remain capability-specific; no permission may be inferred from this version.
+
+## Calling convention
+
+x86-64 native ELF, INT 0x80. RAX = syscall number / result, RDX = first argument, R8 = second argument. Returning calls preserve other GPRs. Negative signed 64-bit results are errno values; nonnegative values are success. Exit does not return. User pointers are validated by the kernel for the operation; do not assume arbitrary buffers, cross-page pointers or AP output capacity.
+
+| Number | RDX | R8 | Result |
+| --- | --- | --- | --- |
+| 0x5b00 | selector 0 | 0 | packed ABI major/minor, 0x00010000 |
+| 0x5b00 | selector 1 | 0 | feature bitmap: 1 console, 2 PID, 4 exit |
+| 0x5b00 | selector 2 | 0 | maximum bytes per console write (128) |
+| 1 | readable buffer | byte count 0..128 | bytes written or negative errno |
+| 39 | 0 | 0 | PID |
+| 60 | exit status | 0 | no return |
+
+Other query selectors or nonzero reserved R8 return -22; older kernels without the query return -38. Unknown syscall -38. Invalid pointers -14. Unsupported ABI/version -95 in SDK. Major mismatch is refused; 1.x may add features without changing the existing base. AP output is buffered with a 128-byte total budget in the existing AP job, not a full stdout stream. The SDK does not retry or hide errors.
+
+## Compile independently
+
+Copy apps/native.rs, apps/sdk.rs, apps/abi.rs and apps/native.ld to an application directory (native.rs is an example, not a required library). With the Rust x86_64-unknown-none target installed, run from that directory:
+
+```sh
+rustc --edition=2021 --crate-name zeroos_app --target x86_64-unknown-none -C panic=abort -C opt-level=s -C relocation-model=static -C code-model=large -C no-redzone=yes -C link-arg=-Tnative.ld -C link-arg=-no-pie -C link-arg=-static -C link-arg=--build-id=none -C link-arg=-z -C link-arg=max-page-size=4096 native.rs -o native.elf
+```
+
+The example uses the standalone SDK to discover the ABI, read the PID, write a message, validate initialized data/BSS and exit. It retains the bounded loader's RX/R/RW mapping and uses no kernel Rust symbols. The compiled example is exposed by the read-only boot VFS at /apps/native.elf; existing EXEC accepts native ELF from admitted disk paths as well. Loading a separate SDK-built utility from a writable package volume, shell and background service is a later P4 gate, not established by this candidate.
+
+## Evidence contract
+
+The native Rust test must exit with its actual PID (46 in the prior direct probe), verify old syscall counters, data/BSS, segment permissions and page reclaim. The independent ordinary scheduled ABI ELF and BSP/AP paired ELF test must succeed on three discovery selectors and reject two malformed queries before their existing exit/fault/cleanup evidence. Source and binary hashes, exact exit/fault offsets, ELF mapping, old FULL markers and persistence regressions remain mandatory. New code is pending exact-source CI. SDK file/IPC/service, stdio descriptors and user permissions are not yet qualified.
+
+Additional qualification in the existing diagnostic task-table gate loads the separately compiled Rust example via /apps/native.elf, admits it through the same scheduler loader as EXEC, checks PID 20009, 9 owned pages, data/BSS, successful exit and exact page/table reclaim before the existing TASK_QUAL_RECLAIM_OK marker. CI explicitly runs both independent ABI probe rebuilds and validates the real Linux-built native ELF layout. No additional boots or fixture changes.

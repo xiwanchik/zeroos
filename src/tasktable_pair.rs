@@ -8,9 +8,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const SYSCALL: u64 = 0x5a01;
 pub(crate) const AP_ELF: &[u8] = include_bytes!("../apps/tasktable_c_ap.elf");
-pub(crate) const AP_EXIT: u64 = crate::elf::BASE + 0x9a;
+pub(crate) const AP_EXIT: u64 = crate::elf::BASE + 0x10f;
 const BSP_ELF: &[u8] = include_bytes!("../apps/tasktable_c_bsp.elf");
-const BSP_FAULT: u64 = crate::elf::BASE + 0x4e;
+const BSP_FAULT: u64 = crate::elf::BASE + 0xb7;
 const BSP_PID: u64 = 43;
 const AP_PID: u64 = 44;
 const INVALID: u64 = (-22i64) as u64;

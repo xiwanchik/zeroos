@@ -515,15 +515,18 @@ unsafe extern "efiapi" fn elf_syscall(number:u64, ptr:u64, len:u64) -> u64 {
     if ELF_STATE[index].load(Ordering::Acquire)!=ELF_RUNNING {return (-38i64) as u64;}
     let Some(job)=core::ptr::addr_of!(ELF_JOB).cast::<Option<ElfJob>>().add(index).read() else {return (-38i64) as u64;};
     if job.key.apic!=id || paging::current_cr3()!=job.key.root {return (-38i64) as u64;}
+    // Discovery is available only after this AP's actual running job/root
+    // are validated. No BSP state, user pointer or privilege is involved.
+    if number==crate::user::abi::QUERY {return crate::user::abi::query(ptr,len);}
     let out=&mut *addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index);
     if job.pair && number==crate::user::pair::SYSCALL {
         return crate::user::pair::ap_step(job,ptr,len,out.since,out.rate);
     }
     match number {
-        39 => { out.pid_calls=out.pid_calls.saturating_add(1); job.key.pid }
-        1 if len==0 => 0,
-        1 if len>128 => (-22i64) as u64,
-        1 => {
+        crate::user::abi::GETPID => { out.pid_calls=out.pid_calls.saturating_add(1); job.key.pid }
+        crate::user::abi::WRITE if len==0 => 0,
+        crate::user::abi::WRITE if len>crate::user::abi::MAX_WRITE => (-22i64) as u64,
+        crate::user::abi::WRITE => {
             let Some(end)=ptr.checked_add(len) else { return (-14i64) as u64; };
             if !(ptr..end).all(|p|elf_read_phys(job,p).is_some()) { return (-14i64) as u64; }
             let Some(next)=out.len.checked_add(len as usize).filter(|&n|n<=out.bytes.len()) else { return (-22i64) as u64; };

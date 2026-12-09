@@ -21,6 +21,35 @@
     jmp 1b
 2:
 .endm
+.macro check_abi
+    mov eax, 0x5b00
+    xor edx, edx
+    xor r8d, r8d
+    int 0x80
+    cmp rax, 65536
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 1
+    int 0x80
+    cmp rax, 7
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 2
+    int 0x80
+    cmp rax, 128
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 3
+    int 0x80
+    cmp rax, -22
+    jne fail
+    mov eax, 0x5b00
+    xor edx, edx
+    mov r8d, 1
+    int 0x80
+    cmp rax, -22
+    jne fail
+.endm
 _start:
     mov eax, 39
     int 0x80
@@ -28,6 +57,7 @@ _start:
     cmp rax, 44
     jne fail
     mov [rsp-16], rax
+    check_abi
     step 1
     cmp rax, 1
     jne fail
@@ -48,6 +78,7 @@ pair_exit_return:
     cmp rax, 43
     jne fail
     mov [rsp-16], rax
+    check_abi
     step 1
     cmp rax, 2
     jne fail

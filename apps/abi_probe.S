@@ -1,6 +1,35 @@
 .intel_syntax noprefix
 .text
 .global _start
+.macro check_abi
+    mov eax, 0x5b00
+    xor edx, edx
+    xor r8d, r8d
+    int 0x80
+    cmp rax, 65536
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 1
+    int 0x80
+    cmp rax, 7
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 2
+    int 0x80
+    cmp rax, 128
+    jne fail
+    mov eax, 0x5b00
+    mov edx, 3
+    int 0x80
+    cmp rax, -22
+    jne fail
+    mov eax, 0x5b00
+    xor edx, edx
+    mov r8d, 1
+    int 0x80
+    cmp rax, -22
+    jne fail
+.endm
 _start:
     # Reject pointer overflow, supervisor/null address and unmapped guard.
     mov eax, 1
@@ -51,6 +80,7 @@ _start:
     int 0x80
     cmp rax, 20008
     jne fail
+    check_abi
     mov edx, 77
     jmp done
 fail:

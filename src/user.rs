@@ -3,6 +3,10 @@
 use core::{arch::{asm, naked_asm}, ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}};
 use crate::{cpu, memory::EarlyAllocator, paging, serial};
 
+// Kernel and independently compiled user SDK share numeric ABI constants.
+#[path = "../apps/abi.rs"]
+pub(crate) mod abi;
+
 #[path = "tasktable_pair.rs"]
 pub(crate) mod pair;
 #[path = "tasktable_migration.rs"]
@@ -36,6 +40,8 @@ fn valid_user_read(base: u64, ptr: u64, len: u64, phys: &[u64; 2], extra: &[u64;
 }
 
 unsafe extern "efiapi" fn syscall_dispatch(number: u64, ptr: u64, len: u64) -> u64 {
+    // Scalar-only, before legacy diagnostic syscall counters; no grants.
+    if number == abi::QUERY { return abi::query(ptr, len); }
     let base = read_volatile(addr_of!(CODE_VA));
     let phys = read_volatile(addr_of!(USER_PHYS));
     let extra = read_volatile(addr_of!(USER_EXTRA));
@@ -59,11 +65,11 @@ unsafe extern "efiapi" fn syscall_dispatch(number: u64, ptr: u64, len: u64) -> u
     }
     if number==pair::SYSCALL { if let Some(result)=pair::bsp_step(ptr,len) { return result; } }
     let (result, bucket) = match number {
-        39 => (read_volatile(addr_of!(ACTIVE_PID)), 0),
-        1 if len == 0 => (0, 2),
-        1 if len > 128 => (-22i64 as u64, 4),
-        1 if !valid_user_read(base, ptr, len, &phys, &extra) => (-14i64 as u64, 3),
-        1 => {
+        abi::GETPID => (read_volatile(addr_of!(ACTIVE_PID)), 0),
+        abi::WRITE if len == 0 => (0, 2),
+        abi::WRITE if len > abi::MAX_WRITE => (-22i64 as u64, 4),
+        abi::WRITE if !valid_user_read(base, ptr, len, &phys, &extra) => (-14i64 as u64, 3),
+        abi::WRITE => {
             // Copy from the supervisor-only identity alias of the validated page.
             // No direct user dereference (including when SMAP is enabled).
             for i in 0..len {
@@ -2160,8 +2166,10 @@ pub fn task_qualification_self_test(frames: &mut crate::allocator::Frames, disk:
     if !unsafe { cpu::user_abi_bounded() } { return false; }
     let mut table = TaskTable::new();
     table.next_pid = 20000;
-    let mut raw = [0u8; 8192];
-    if disk.len() > raw.len() || disk.len() < 4096 + 16 { return false; }
+    // Reuse a single bounded buffer for the old fault fixtures and the
+    // independently built multi-segment SDK application from boot VFS.
+    let mut raw = [0u8; 24576];
+    if disk.len() > 8192 || disk.len() < 4096 + 16 { return false; }
     // Existing fixture layout is verified by the narrow ELF parser. Replace
     // only its first instructions and entry; keep the RX segment metadata.
     let probes: [(u64, &[u8]); 8] = [
@@ -2194,6 +2202,22 @@ pub fn task_qualification_self_test(frames: &mut crate::allocator::Frames, disk:
     if table.reap(frames) != 1 || frames.remaining() != before || table.list().count() != 0
         || frames.audit_allocated() != Some(allocated) || !cpu::default_entry_stack_selected()
         || unsafe { paging::current_cr3() } != table.kernel_root { return false; }
+    // Same VFS and ELF admission as the interactive EXEC command. Exercise
+    // the SDK through a real scheduled task, not only the direct boot probe.
+    let Ok(n)=crate::vfs::read_boot_app("/apps/native.elf",&mut raw) else {return false;};
+    if &raw[..n]!=crate::elf::NATIVE {return false;}
+    let Some(pid)=table.spawn_elf(frames,&raw[..n]) else {return false;};
+    if pid!=20009 || frames.remaining()!=before-9 {return false;}
+    for _ in 0..8 { if table.dispatch()==Some((pid,"EXITED")) {break;} }
+    let Some(task)=table.slots[0].as_ref() else {return false;};
+    if task.process.state!=ProcessState::Exited || task.exit_status!=Some(pid)
+        || task.process.space.extra[..3].contains(&0) {return false;}
+    if unsafe {read_volatile(task.process.space.extra[1] as *const u64)}!=0x1234+1496
+        || unsafe {read_volatile(task.process.space.extra[2] as *const u64)}!=1496 {return false;}
+    if table.reap(frames)!=1 || frames.remaining()!=before || table.list().count()!=0
+        || frames.audit_allocated()!=Some(allocated) || !cpu::default_entry_stack_selected()
+        || unsafe {paging::current_cr3()}!=table.kernel_root {return false;}
+    serial::line("ZEROOS_P4_SDK_VFS_EXEC_OK");
     serial::line("TASK_QUAL_RECLAIM_OK"); true
 }
 

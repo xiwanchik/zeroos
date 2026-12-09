@@ -40,7 +40,7 @@ def check_uart(raw, expected):
 def fixture_and_source():
     with tempfile.TemporaryDirectory() as td:
         payloads=[]
-        for role,stop in (('bsp',0x4e),('ap',0x9a)):
+        for role,stop in (('bsp',0xb7),('ap',0x10f)):
             obj=Path(td)/f'{role}.o'; out=Path(td)/f'{role}.elf'
             args=['clang','-c','-target','x86_64-unknown-linux-gnu']
             if role=='ap': args+=['-Wa,-defsym,C_AP=1']
@@ -55,8 +55,9 @@ def fixture_and_source():
             code=b[off:off+size]; payloads.append(code)
             assert code[stop:stop+2]==b'\x0f\x0b' and code.startswith(b'\xb8\x27\x00\x00\x00\xcd\x80')
             assert code.count(b'\xb8\x01\x5a\x00\x00')==(4 if role=='ap' else 2)
+            assert code.count(b'\xb8\x00\x5b\x00\x00')==5
             assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(out)],text=True)
-        assert payloads[0]!=payloads[1] and payloads[1][0x98:0x9a]==b'\xcd\x80'
+        assert payloads[0]!=payloads[1] and payloads[1][0x10d:0x10f]==b'\xcd\x80'
     p=(ROOT/'src/tasktable_pair.rs').read_text(); u=(ROOT/'src/user.rs').read_text(); a=(ROOT/'src/ap_ring3.rs').read_text(); t=(ROOT/'src/terminal.rs').read_text()
     assert 'self.spawn_elf(frames,BSP_ELF)' in p and 'self.spawn_elf(frames,AP_ELF)' in p
     assert p.index('ap.owner=Some(ap_lease)')<p.index('SPEC).write(Some(spec))')<p.index('crate::smp::post_elf(job)')
@@ -70,8 +71,8 @@ def fixture_and_source():
     assert 'if number==pair::SYSCALL' in u and 'if ack.pair || ack.key!=key' in u
     assert 'job.pair && number==crate::user::pair::SYSCALL' in a and 'crate::user::pair::ap_finished(job)' in a
     run=a.split('fn run_elf_job',1)[1]
-    assert run.index('paging::switch_test_root(old)')<run.index('crate::user::pair::ap_finished(job)')<run.index('ELF_STATE.store(if ok { ELF_DONE }')
-    assert t.index('if diagnostic && crate::smp::has_runtime_ap()')<t.index('tasks.poll_ap_elf')<t.index('tasks.start_ap_pair')<t.index('tasks.poll_ap_pair')<t.index('keyboard::poll_byte()')
+    assert run.index('paging::switch_test_root(old)')<run.index('crate::user::pair::ap_finished(job)')<run.index('ELF_STATE[index].store(if ok {ELF_DONE} else {ELF_FAILED},Ordering::Release)')
+    assert t.index('if diagnostic && crate::smp::has_runtime_ap()')<t.index('tasks.poll_ap_elf')<t.index('tasks.start_ap_pair')<t.index('tasks.poll_ap_pair')<t.index('events.pump(ps2,mouse_ready)')
     # Synthetic checker self-tests: these strings are NOT guest evidence.
     prefix='TASKTABLE_B_APIC: 1\nTASKTABLE_B_BSP_APIC: 0\nTASKTABLE_B_GENERATION: 1\nTASKTABLE_B_END\nTASKTABLE_C_BEGIN\n'
     rows=[f'TASKTABLE_AP_EVENT {n} APIC={1 if n.startswith("AP_") else 0} PID={44 if n.startswith("AP_") else 43} GEN={2 if n.startswith("AP_") else 3} ROOT={4096 if n.startswith("AP_") else 8192} VALUE={v}' for n,v in EVENTS]

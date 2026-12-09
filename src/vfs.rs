@@ -283,7 +283,7 @@ static FAULT_ELF:[u8;4098]=lifecycle_elf(&FAULT_CODE);
 // filesystem; permission to issue file syscalls is a separate task property.
 static WORKSPACE_ELF:[u8;4096+3791]=lifecycle_elf(include_bytes!("../apps/file_mutation_workspace.bin"));
 static WORKSPACE_READER_ELF:[u8;4096+661]=lifecycle_elf(include_bytes!("../apps/workspace_reader.bin"));
-const BOOT_APPS: [(&str, &[u8]); 7] = [
+const BOOT_APPS: [(&str, &[u8]); 8] = [
     ("wait.elf", &WAIT_ELF),
     ("fault.elf", &FAULT_ELF),
     ("hello.elf", crate::elf::HELLO),
@@ -291,6 +291,7 @@ const BOOT_APPS: [(&str, &[u8]); 7] = [
     ("b.elf", include_bytes!("../apps/worker_b.elf")),
     ("workspace.elf", &WORKSPACE_ELF),
     ("workspace-reader.elf", &WORKSPACE_READER_ELF),
+    ("native.elf", crate::elf::NATIVE),
 ];
 impl Filesystem for BootApps {
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error> {

@@ -1,15 +1,11 @@
 #![no_std]
 #![no_main]
 
-use core::{arch::{asm, naked_asm}, panic::PanicInfo, ptr::{addr_of, addr_of_mut, read_volatile, write_volatile}};
+use core::{arch::{asm, naked_asm}, panic::PanicInfo, ptr::{addr_of_mut, read_volatile, write_volatile}};
 
-// Native ZeroOS ABI, not Linux: RAX=number, RDX=pointer/status, R8=length.
-#[inline(always)]
-fn syscall(number: u64, arg: u64, len: u64) -> u64 {
-    let result: u64;
-    unsafe { asm!("int 0x80", inlateout("rax") number => result, in("rdx") arg, in("r8") len, options(nostack)); }
-    result
-}
+// Standalone application: no kernel symbols, only the published SDK.
+#[path = "sdk.rs"]
+pub mod sdk;
 
 #[used]
 #[link_section = ".rodata.message"]
@@ -26,13 +22,20 @@ static mut BSS: u64 = 0;
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub unsafe extern "C" fn _start() -> ! {
-    naked_asm!("call {main}", "mov rdx, rax", "mov eax, 60", "int 0x80", "ud2", main = sym app_main);
+    naked_asm!("call {main}", "mov rdx, rax", "mov eax, {exit_number}", "int 0x80", "ud2",
+               main = sym app_main, exit_number = const sdk::abi::EXIT);
 }
 
 #[inline(never)]
 extern "C" fn app_main() -> u64 {
-    if syscall(39, 0, 0) != 46 { return 1; }
-    if syscall(0xffff, 0, 0) != (-38i64) as u64 { return 2; }
+    let Ok(info) = sdk::discover() else { return 6; };
+    if info.version != sdk::abi::VERSION || info.features != sdk::abi::BASE_FEATURES
+        || info.max_write != 128 { return 7; }
+    // Test malformed requests independently of the safe wrappers.
+    if unsafe { sdk::raw_syscall(sdk::abi::QUERY, 3, 0) } != -22
+        || unsafe { sdk::raw_syscall(sdk::abi::QUERY, 0, 1) } != -22 { return 8; }
+    let Ok(pid) = sdk::pid() else { return 1; };
+    if unsafe { sdk::raw_syscall(0xffff, 0, 0) } != -38 { return 2; }
     unsafe {
         let data = addr_of_mut!(DATA);
         let bss = addr_of_mut!(BSS);
@@ -44,8 +47,9 @@ extern "C" fn app_main() -> u64 {
         if sum != 1496 { return 4; }
         write_volatile(data, read_volatile(data) + sum);
     }
-    if syscall(1, addr_of!(MESSAGE) as u64, MESSAGE.len() as u64) != MESSAGE.len() as u64 { return 5; }
-    46
+    if sdk::console_write(&MESSAGE) != Ok(MESSAGE.len()) { return 5; }
+    // The existing direct probe expects PID 46; normal EXEC may assign any PID.
+    pid
 }
 
 #[panic_handler]

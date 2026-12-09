@@ -86,15 +86,17 @@ expected_added = {
     "fixtures/ext2-nvme-double.img",
     "apps/workspace_reader.S",
     "apps/workspace_reader.bin",
+    "apps/abi.rs",
+    "apps/sdk.rs",
 }
 added = set(actual) - set(manifest)
 missing = set(manifest) - set(actual)
 assert added == expected_added, f"Core additions differ: unexpected={sorted(added-expected_added)}, absent={sorted(expected_added-added)}"
 assert not missing, f"Missing SMART baseline files: {sorted(missing)}"
 # Both reader artifacts are core inputs, never a SMART exception.
-for path in ("apps/workspace_reader.S", "apps/workspace_reader.bin"):
+for path in ("apps/workspace_reader.S", "apps/workspace_reader.bin", "apps/abi.rs", "apps/sdk.rs"):
     assert path in added and path not in allowed and path not in manifest
-assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp_preempt.rs","src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh"}
+assert {k for k in manifest if manifest[k]!=actual[k]}=={"src/smp_preempt.rs","src/smp.rs","src/terminal.rs","firmware.ps1","src/ap_ring3.rs","src/cpu.rs","src/paging.rs","src/user.rs","src/runtime_context.rs","src/thread.rs","src/keyboard.rs","src/timer.rs","src/main.rs","src/vfs.rs","src/nvme.rs","src/fat16.rs","src/fat32.rs","src/ntfs.rs","src/exfat.rs","src/gpt.rs","run.sh","apps/native.rs","apps/abi_probe.S","apps/abi_probe.elf"}
 # P2-RUNTIME-4b: both test runners must reject legacy fallback in AVX diagnostics.
 assert "-cpu qemu64,+xsave,+avx,+xgetbv1,enforce=on -fw_cfg" in s
 assert "$ExpectedXstateMode -and $xsMode -cne $ExpectedXstateMode" in s

@@ -29,6 +29,38 @@ def check(raw):
     assert raw[segs[1][2]:segs[1][2]+25] == b'Hello from native Rust!\r\n'
     assert struct.unpack_from('<Q',raw,segs[2][2])[0] == 0x1234
 
+# Version negotiation is independent of CPU and has no pointer or grant.
+contract=(root/'apps/abi.rs').read_text()
+sdk=(root/'apps/sdk.rs').read_text()
+native=(root/'apps/native.rs').read_text()
+u=(root/'src/user.rs').read_text();ap=(root/'src/ap_ring3.rs').read_text()
+assert 'QUERY: u64 = 0x5b00' in contract and 'VERSION: u64 = 0x0001_0000' in contract
+assert 'BASE_FEATURES: u64 = CONSOLE | PID | PROCESS_EXIT' in contract and 'MAX_WRITE: u64 = 128' in contract
+assert 'if reserved != 0 { return (-22i64) as u64; }' in contract
+assert all(x in contract for x in ('0 => VERSION','1 => BASE_FEATURES','2 => MAX_WRITE','_ => (-22i64) as u64'))
+assert 'if number == abi::QUERY { return abi::query(ptr, len); }' in u
+assert ap.index('paging::current_cr3()!=job.key.root')<ap.index('if number==crate::user::abi::QUERY')
+assert 'return crate::user::abi::query(ptr,len)' in ap
+assert 'version >> 16 != abi::VERSION >> 16' in sdk and 'features & abi::BASE_FEATURES != abi::BASE_FEATURES' in sdk
+assert 'limit != abi::MAX_WRITE' in sdk and 'if n > bytes.len() as u64' in sdk
+assert 'sdk::discover()' in native and 'sdk::pid()' in native and 'sdk::console_write(&MESSAGE)' in native
+assert '("native.elf", crate::elf::NATIVE)' in (root/'src/vfs.rs').read_text()
+# Independently rebuild the ordinary scheduled BSP negative/positive ABI
+# probe, keeping the previous malformed address and syscall checks.
+if not a.image:
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'abi_probe.o'; elf=Path(td)/'abi_probe.elf'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(root/'apps/abi_probe.S'),'-o',str(obj)],check=True)
+        subprocess.run([('ld.lld.exe' if os.name == 'nt' else 'ld.lld'),'-m','elf_x86_64','-z','max-page-size=4096','-T',str(root/'apps/hello.ld'),str(obj),'-o',str(elf)],check=True)
+        raw=elf.read_bytes()
+        assert raw==(root/'apps/abi_probe.elf').read_bytes()
+        size=struct.unpack_from('<Q',raw,96)[0]
+        assert raw[4096:4096+size].count(b'\xb8\x00\x5b\x00\x00')==5
+assert 'include_bytes!("../apps/abi_probe.elf")' in u
+assert 'read_boot_app("/apps/native.elf",&mut raw)' in u
+assert 'task.exit_status!=Some(pid)' in u and 'ZEROOS_P4_SDK_VFS_EXEC_OK' in u
+print('PASS: shared native version contract and scheduled BSP ABI probe rebuild (static, no VM claim)')
+
 if a.image:
     check(a.image.read_bytes())
     print('PASS: native Rust ELF headers, RX/R/RW mapping, data and BSS layout')
