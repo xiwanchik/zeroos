@@ -124,6 +124,32 @@ impl Scratch{
         let (ino,kind)=remove(&mut buf,old)?;insert(&mut buf,new,ino,kind)?;self.life_block(p.blocks[0],&buf)?;
         if self.life_check()?!=plan{return Err(Error::Format);}Ok(())
     }
+    // Cross-directory rename of a regular file. Both directory edits are
+    // prepared in memory before staging either; the enclosing transaction
+    // discards all staged sectors if any subsequent operation fails.
+    #[inline(never)]
+    fn life_move_file(&mut self,source_parent:u32,old:&str,destination_parent:u32,new:&str)->Result<u32,Error>{
+        if !name_ok(old)||!name_ok(new){return Err(Error::Path);}
+        if source_parent==destination_parent{return Err(Error::Unsupported);}
+        let (source_block,plan)={let (_,p,plan)=self.life_layout(source_parent)?;(p.blocks[0],plan)};
+        let dest_block={let (_,p,other)=self.life_layout(destination_parent)?;
+            if other!=plan{return Err(Error::Format);}p.blocks[0]};
+        if source_block==dest_block{return Err(Error::Format);}
+        let mut src=[0u8;4096];let mut dst=[0u8;4096];
+        self.life_read(u64::from(source_block)*B,&mut src)?;
+        self.life_read(u64::from(dest_block)*B,&mut dst)?;
+        let (_,_,ino,kind)=find(&src,old)?.ok_or(Error::Missing)?;
+        if kind!=1{return Err(Error::Unsupported);}
+        {
+            let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;
+            let mut fs=Ext2::mount(&mut d)?;let i=fs.inode(ino)?;
+            if i.mode!=0x8000 || i.links!=1{return Err(Error::Unsupported);}
+        }
+        insert(&mut dst,new,ino,kind)?;
+        if remove(&mut src,old)?!=(ino,kind){return Err(Error::Format);}
+        self.life_block(source_block,&src)?;self.life_block(dest_block,&dst)?;
+        if self.life_check()?!=plan{return Err(Error::Format);}Ok(ino)
+    }
     fn life_unlink(&mut self,parent:u32,name:&str,directory:bool)->Result<(),Error>{
         if !name_ok(name){return Err(Error::Path);}let (l,p,mut plan)=self.life_layout(parent)?;
         let mut buf=[0u8;4096];self.life_read(u64::from(p.blocks[0])*B,&mut buf)?;
@@ -201,9 +227,30 @@ impl Scratch{
             self.life_missing("copy-target.bin")?;self.life_missing("copy-extra.bin")?;
             if self.life_check()?!=original{return Err(Error::Format);}
         }
-        // Retain a new directory and renamed file for independent verification.
-        take(8)?;let dir=self.life_create(2,"work",true,&[])?;take(9)?;let file=self.life_create(dir,"draft.bin",false,data)?;
-        if dir!=14 || file!=15{return Err(Error::Format);}take(10)?;self.life_rename(dir,"draft.bin","saved.bin")?;
+        // Keep the original boot regression unchanged. For the CPL3 plan,
+        // retain the actual copied inode and move it into the final directory.
+        if steps==LIFE_COPY_STEPS {
+            take(9)?;let source=self.life_create(2,"copy-source.bin",false,data)?;
+            take(14)?;let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
+            if source!=14 || target!=15{return Err(Error::Format);}
+            self.life_payload("copy-source.bin",data)?;self.life_payload("copy-target.bin",data)?;
+            take(11)?;self.life_unlink(2,"copy-source.bin",false)?;
+            self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?;
+            take(8)?;let dir=self.life_create(2,"work",true,&[])?;
+            if dir!=source{return Err(Error::Format);}
+            let before=self.life_check()?;let len=self.len;
+            if self.life_move_file(2,"copy-missing.bin",dir,"saved.bin")!=Err(Error::Missing)
+                || self.life_move_file(2,"work",dir,"saved.bin")!=Err(Error::Unsupported)
+                || self.life_move_file(2,"copy-target.bin",2,"saved.bin")!=Err(Error::Unsupported)
+                || self.life_move_file(2,"copy-target.bin",dir,"..")!=Err(Error::Path)
+                || self.len!=len || self.life_check()?!=before{return Err(Error::Format);}
+            self.life_payload("copy-target.bin",data)?;
+            take(15)?;if self.life_move_file(2,"copy-target.bin",dir,"saved.bin")?!=target{return Err(Error::Format);}
+            self.life_missing("copy-target.bin")?;self.life_missing("copy-source.bin")?;
+        }else{
+            take(8)?;let dir=self.life_create(2,"work",true,&[])?;take(9)?;let file=self.life_create(dir,"draft.bin",false,data)?;
+            if dir!=14 || file!=15{return Err(Error::Format);}take(10)?;self.life_rename(dir,"draft.bin","saved.bin")?;
+        }
         self.life_missing("work/draft.bin")?;self.life_payload("work/saved.bin",data)?;
         if commands.next().is_some(){return Err(Error::Format);}Ok(())
     }

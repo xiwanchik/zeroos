@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;14],len:usize,data:[u8;24],copy_data:[u8;512],copy_len:usize,consumed:bool,committed:bool}
+struct MutationPlan {steps:[u8;16],len:usize,data:[u8;24],copy_data:[u8;512],copy_len:usize,consumed:bool,committed:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;14],len:0,data:[0;24],copy_data:[0;512],copy_len:0,consumed:false,committed:false}}
+    const fn new()->Self{Self{steps:[0;16],len:0,data:[0;24],copy_data:[0;512],copy_len:0,consumed:false,committed:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -800,17 +800,19 @@ fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u6
         if word(8)!=0 || word(16)!=0 || word(24)!=0 || word(32)!=0 {return -22;}
         *plan=MutationPlan::new();return 0;
     }
-    if (8..=12).contains(&op) || op==14 {
+    if (8..=12).contains(&op) || op==14 || op==15 {
         // Request paths are relative to the isolated ext2 capability. Rename
         // destination selectors 1/2 mean renamed-long.bin/saved.bin;
-        // copy selector 3 means the separate root file copy-target.bin.
-        const COMMANDS:[(u64,&[u8],u64);14]=[
+        // copy selector 3 means the separate root file copy-target.bin;
+        // move selector 4 means work/saved.bin (regular file only).
+        const COMMANDS:[(u64,&[u8],u64);16]=[
             (8,b"work",0),(9,b"work/draft.bin",0),(10,b"work/draft.bin",1),
             (11,b"work/renamed-long.bin",0),(9,b"work/saved.bin",0),
             (11,b"work/saved.bin",0),(12,b"work",0),
             (9,b"copy-source.bin",0),(14,b"copy-source.bin",3),
-            (11,b"copy-source.bin",0),(11,b"copy-target.bin",0),(8,b"work",0),
-            (9,b"work/draft.bin",0),(10,b"work/draft.bin",2)];
+            (11,b"copy-source.bin",0),(11,b"copy-target.bin",0),
+            (9,b"copy-source.bin",0),(14,b"copy-source.bin",3),
+            (11,b"copy-source.bin",0),(8,b"work",0),(15,b"copy-target.bin",4)];
         let Some(&(expected,path,arg))=COMMANDS.get(plan.len) else{return -22;};
         if op!=expected || word(8)!=arg || word(32)!=path.len() as u64 || &raw[40..40+path.len()]!=path {return -22;}
         if op==9 && plan.len==7 {

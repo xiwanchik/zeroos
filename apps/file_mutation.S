@@ -68,7 +68,7 @@ _start:
     stage 8, work, 0, 0, 0, 4
     stage 13, empty, 0, 0, 0, 0
     stage 9, draft, 0, 24, -22, 14
-    # 10-30. Separate user requests queue the namespace operations.
+    # 10-35. Separate user requests queue the namespace operations.
     stage 8, work, 0, 0, 0, 4
     stage 9, draft, 0, 24, 0, 14
     stage 10, draft, 1, 0, 0, 14
@@ -104,12 +104,18 @@ fill_copy:
     stage 14, copy_source, 3, 0, 0, 15
     stage 11, copy_source, 0, 0, 0, 15
     stage 11, copy_target, 0, 0, 0, 15
+    # Persist a separately allocated copy, not a recreated payload.
+    stage 9, copy_source, 0, 24, 0, 15
+    stage 14, copy_source, 3, 0, 0, 15
+    stage 11, copy_source, 0, 0, 0, 15
+    stage 15, copy_target, 4, 0, -22, 15
     stage 8, work, 0, 0, 0, 4
-    stage 9, draft, 0, 24, 0, 14
-    stage 10, draft, 2, 0, 0, 14
-    # 31. Commit uses the original exact fixture path and payload.
+    stage 15, copy_target, 3, 0, -22, 15
+    stage 15, copy_source, 4, 0, -22, 15
+    stage 15, copy_target, 4, 0, 0, 15
+    # 36. Commit uses the original exact fixture path and payload.
     stage 7, path, 0, 24, 24, 20
-    # 32. Capability consumed; no second disk write.
+    # 37. Capability consumed; no second disk write.
     mov r13,-1
     call request
     mov edx,77

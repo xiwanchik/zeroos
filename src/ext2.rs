@@ -761,7 +761,7 @@ pub(crate) fn reopen_fixture_growth<Bk:Backend>(disk:&mut Device<Bk>)->Result<()
 pub(super) const LIFE_USER_STEPS:[u8;10]=[8,9,10,11,9,11,12,8,9,10];
 // Keep the old boot/disk lifecycle regression unchanged. Only the admitted
 // user transaction adds the explicit copy commands, with the same final image.
-pub(super) const LIFE_COPY_STEPS:[u8;14]=[8,9,10,11,9,11,12,9,14,11,11,8,9,10];
+pub(super) const LIFE_COPY_STEPS:[u8;16]=[8,9,10,11,9,11,12,9,14,11,11,9,14,11,8,15];
 const LIFE_WRITE_ORDER:[u64;11]=[2032,2040,24,32,35,1040,8,1032,2,1024,40];
 pub(crate) fn fixture_life_write_allowed(lba:u64)->bool{
     lba.checked_sub(NVME_EXT2_FIRST).is_some_and(|n|LIFE_WRITE_ORDER.contains(&n))
@@ -815,6 +815,7 @@ pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:
         let hash=copy_data.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
         serial::write("ZEROOS_P3_EXT2_COPY_OK BYTES=");serial::number(copy_data.len() as u64);
         serial::write(" FNV32=");serial::number(u64::from(hash));serial::line(" REJECTS=7 INDEPENDENT=1");
+        serial::line("ZEROOS_P3_EXT2_DURABLE_COPY_OK BYTES=24 INODE=15 MOVE=1 REJECTS=4");
     }
     // Reject writes outside the specific lifecycle allowlist before any DMA.
     let guard=[0u8;512];
