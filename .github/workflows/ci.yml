@@ -128,6 +128,9 @@ jobs:
           foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data')) {
             if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
           }
+          foreach ($case in @('recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')) {
+            if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
+          }
           foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {
             if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }
           }

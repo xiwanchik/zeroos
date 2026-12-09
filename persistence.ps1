@@ -288,16 +288,87 @@ function Assert-ZeroIntentRecoveryLog([string]$Data,[string]$Phase,[int]$CutWrit
     $count=if ($Phase -eq 'cut'){5}else{4}
     if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_INTENT_').Count -ne $count){throw 'Extra intent markers'}
 }
-function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption) {
+# Independent host encoder: bitwise IEEE CRC32, not the guest nibble table.
+function New-ZeroSectorJournalOracle([byte[]]$Bytes,$Spec,[int]$Start) {
+    if (-not ('ZeroSectorOracle' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+public static class ZeroSectorOracle {
+    public static uint Crc(byte[] a, int offset, int len) {
+        uint crc=0xffffffffu;
+        for(int i=0;i<len;i++){crc^=a[offset+i];for(int bit=0;bit<8;bit++)crc=(crc>>1)^((crc&1)!=0?0xedb88320u:0u);}
+        return ~crc;
+    }
+}
+'@
+    }
+    $gap=110976*512
+    for ($i=0;$i -lt 65*512;$i++){if ($Bytes[$gap+$i] -ne 0){throw 'Sector journal gap not empty'}}
+    $old=New-Object byte[] (2048*512);[Array]::Copy($Bytes,$Start,$old,0,$old.Length)
+    $new=[byte[]]$old.Clone()
+    $rows=@($Spec.sectors|Sort-Object {[int]$_.lba})
+    if ($rows.Count -ne 11){throw 'Sector journal oracle count'}
+    $header=New-Object byte[] 512
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('ZOSSECJ1'),0,$header,0,8)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]$rows.Count),0,$header,8,2)
+    $last=-1
+    for($i=0;$i -lt $rows.Count;$i++){
+        $r=$rows[$i];$lba=[int]$r.lba
+        if ($lba -le $last -or $lba -ge 2048 -or $r.hex -cnotmatch '^[0-9a-f]{1024}$'){throw 'Sector journal oracle target'}
+        $last=$lba;$off=$lba*512;$at=20+12*$i
+        for($k=0;$k -lt 512;$k++){$new[$off+$k]=[Convert]::ToByte($r.hex.Substring(2*$k,2),16)}
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$lba),0,$header,$at,4)
+        [Array]::Copy([BitConverter]::GetBytes([ZeroSectorOracle]::Crc($old,$off,512)),0,$header,($at+4),4)
+        [Array]::Copy([BitConverter]::GetBytes([ZeroSectorOracle]::Crc($new,$off,512)),0,$header,($at+8),4)
+        [Array]::Copy($old,$off,$Bytes,($gap+512+1024*$i),512)
+        [Array]::Copy($new,$off,$Bytes,($gap+1024+1024*$i),512)
+    }
+    [Array]::Copy([BitConverter]::GetBytes([ZeroSectorOracle]::Crc($old,0,$old.Length)),0,$header,12,4)
+    [Array]::Copy([BitConverter]::GetBytes([ZeroSectorOracle]::Crc($new,0,$new.Length)),0,$header,16,4)
+    [Array]::Copy([BitConverter]::GetBytes([ZeroSectorOracle]::Crc($header,0,508)),0,$header,508,4)
+    [Array]::Copy($header,0,$Bytes,$gap,512)
+}
+function Assert-ZeroSectorColdLog([string]$Data,[string]$Phase,[int]$CutWrites){
+    if ($Data -match 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|ZEROOS_P3_EXT2_LIFE_(BASE_OK|COMMIT_|RESET_)|ZEROOS_P3_EXT2_PERSIST_|ZEROOS_P3_EXT2_INTENT_'){throw 'Sector journal cold guest failure or wrong path'}
+    $patterns=@('BOOT_MODE_DIAGNOSTIC','ZEROOS_KERNEL_READY')
+    $mask=(1 -shl $CutWrites)-1
+    $after=if ($CutWrites -eq 11){2047}else{0}
+    $writes=if ($CutWrites -eq 5){28}else{23}
+    if ($Phase -eq 'cut'){
+        $patterns+=@('ZEROOS_P3_SECTOR_COLD_PREPARED RECORDS=11',"ZEROOS_P3_SECTOR_COLD_CUT MASK=$mask WRITES=$($CutWrites+23) FLUSHES=2","ZEROOS_P3_SECTOR_COLD_DMA: $(3210+2*$CutWrites)",'ZEROOS_P3_SECTOR_COLD_STOP_OK','ZEROOS_P3_SECTOR_COLD_CUT_READY')
+        $count=5
+    }elseif ($Phase -eq 'recover'){
+        $dma=if ($CutWrites -eq 5){3223}else{3213}
+        $patterns+=@("ZEROOS_P3_SECTOR_COLD_RECOVER BEFORE=$mask AFTER=$after WRITES=$writes FLUSHES=3","ZEROOS_P3_SECTOR_COLD_DMA: $dma",'ZEROOS_P3_SECTOR_COLD_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_SECTOR_COLD_RECOVER_READY')
+        $count=4
+    }elseif ($Phase -eq 'reject'){
+        $patterns+=@('ZEROOS_P3_SECTOR_COLD_REJECT WRITES=0 FLUSHES=0','ZEROOS_P3_SECTOR_COLD_DMA: 1103','ZEROOS_P3_SECTOR_COLD_STOP_OK','ZEROOS_P3_QUIESCE_STOP_OK','ZEROOS_P3_SECTOR_COLD_REJECT_READY')
+        $count=4
+    }else{throw 'Unsupported sector journal phase'}
+    $last=-1
+    foreach($pattern in $patterns){
+        $hits=@([regex]::Matches($Data,('(?m)^'+$pattern+'\r?$')))
+        if ($hits.Count -ne 1 -or $hits[0].Index -le $last){throw "Sector journal $Phase invalid marker: $pattern"}
+        $last=$hits[0].Index
+    }
+    if ([regex]::Matches($Data,'(?m)^ZEROOS_P3_SECTOR_COLD_').Count -ne $count){throw 'Extra cold journal evidence'}
+}
+function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]$CutWrites=5,[switch]$RepeatCut,[switch]$RejectCorruption,[switch]$BinaryIntent,[ValidateSet('header','data')][string]$IntentCorruption,[switch]$SectorJournal) {
+    if ($SectorJournal -and ($BinaryIntent -or $RepeatCut -or $IntentCorruption -or $CutWrites -notin @(0,5,11) -or ($RejectCorruption -and $CutWrites -ne 5))){throw 'Invalid sector journal case'}
     if ($IntentCorruption -and (-not $BinaryIntent -or -not $RejectCorruption)){throw 'Invalid journal corruption mode'}
     if ($BinaryIntent -and ($CutWrites -notin @(0,5,11) -or $RepeatCut -or ($RejectCorruption -and $CutWrites -ne 5))){throw 'Invalid binary intent case'}
-    if (-not $BinaryIntent -and ($CutWrites -notin @(1,3,5,10) -or (($RepeatCut -or $RejectCorruption) -and $CutWrites -ne 5) -or ($RepeatCut -and $RejectCorruption))){throw 'Unsupported recovery cut count'}
+    if (-not $BinaryIntent -and -not $SectorJournal -and ($CutWrites -notin @(1,3,5,10) -or (($RepeatCut -or $RejectCorruption) -and $CutWrites -ne 5) -or ($RepeatCut -and $RejectCorruption))){throw 'Unsupported recovery cut count'}
     # Keep the five-sector report name for existing consumers.
     $caseName=if ($RejectCorruption) {'recovery-reject'} elseif ($RepeatCut) {'recovery-repeat'} elseif ($CutWrites -eq 5) {'recovery'} else {"recovery-$CutWrites"}
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
     $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
     if ($BinaryIntent){
         $caseName=if ($IntentCorruption){"recovery-binary-$IntentCorruption"}elseif ($RejectCorruption){'recovery-binary-reject'}elseif ($CutWrites -eq 0){'recovery-binary-old'}elseif ($CutWrites -eq 11){'recovery-binary-new'}else{'recovery-binary'}
+        $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
+        $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    }
+    if ($SectorJournal){
+        $caseName=if ($RejectCorruption){'recovery-sector-reject'}elseif ($CutWrites -eq 0){'recovery-sector-old'}elseif ($CutWrites -eq 11){'recovery-sector-new'}else{'recovery-sector'}
         $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
         $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
     }
@@ -325,6 +396,10 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             }
         }
         $cutOrder=@(2032,2040,24,32,35,1040,8,1032,2,1024,40)
+        if ($SectorJournal){
+            New-ZeroSectorJournalOracle $bytes $spec ([int]$expected.partition_start_lba*512)
+            $cutOrder=@($spec.sectors|ForEach-Object {[int]$_.lba}|Sort-Object)
+        }
         $cutLbas=if ($CutWrites -eq 0) {@()} elseif ($CutWrites -eq 3) {@($cutOrder[0],$cutOrder[2],$cutOrder[9])} else {$cutOrder[0..($CutWrites-1)]}
         foreach ($lba in $cutLbas) {
             $row=@($spec.sectors | Where-Object {$_.lba -eq $lba})
@@ -398,7 +473,8 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready){throw "Recovery $phase boot timeout"}
-            if ($BinaryIntent){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -BinaryIntent}
+            if ($SectorJournal){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -SectorJournal}
+            elseif ($BinaryIntent){Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites -BinaryIntent}
             else {Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -RecoveryCutWrites $CutWrites}
             if ($phase -in @('cut','recut')) {
                 if ($proc.HasExited){throw 'Cut QEMU exited before forced kill'}
@@ -415,10 +491,11 @@ function Invoke-ZeroRecoveryTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[int]
             if (($phase -in @('cut','recut') -and $exitCode -eq 0) -or ($phase -in @('recover','reject') -and $exitCode -ne 0)){throw "Recovery $phase unexpected exit code $exitCode"}
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0){throw "Recovery $phase stderr nonempty"}
-            if ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites $IntentCorruption}
+            if ($SectorJournal){Assert-ZeroSectorColdLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites}
+            elseif ($BinaryIntent){Assert-ZeroIntentRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites $IntentCorruption}
             else {Assert-ZeroRecoveryLog ([string](Get-Content -LiteralPath $log -Raw)) $phase $CutWrites ([bool]$RepeatCut) ([bool]$RejectCorruption)}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
-            $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} elseif ($BinaryIntent -and $CutWrites -eq 11) {$expected.result_disk_sha256} else {$expected.base_disk_sha256}
+            $want=if ($phase -eq 'cut') {$partialHash} elseif ($phase -eq 'recut') {$recutHash} elseif ($phase -eq 'reject') {$rejectHash} elseif (($BinaryIntent -or $SectorJournal) -and $CutWrites -eq 11) {$expected.result_disk_sha256} else {$expected.base_disk_sha256}
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $want){throw "Recovery $phase full disk hash mismatch: $hash"}
             @("$($phase)_disk_sha256=$hash","$($phase)_status=PASS") | Add-Content -LiteralPath $report
             Write-Host "RECOVERY $CutWrites $phase PASS disk SHA256 $hash"

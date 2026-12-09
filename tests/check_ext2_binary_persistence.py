@@ -333,5 +333,35 @@ def sector_record_model():
     assert 'ZEROOS_P3_EXT2_LIFE_COMMIT_DMA: 5343' in (ROOT/'persistence.ps1').read_text()
     for path in ('src/ext2_journal.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count('ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3')==1,path
+    # Cold cut now uses the same records with no payload regeneration on recovery.
+    raw=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes());start=143872*512;gap=110976*512
+    for n in (0,5,11):
+        image=bytearray(raw);image[gap:gap+512]=header;image[gap+512:gap+512+len(body)]=body
+        for i,a,b in changes[:n]:image[start+i*512:start+(i+1)*512]=b
+        assert image[:gap]==raw[:gap] and image[gap+65*512:start]==raw[gap+65*512:start]
+        endpoint=recover_record(image[start:start+len(base)],header,body)
+        assert endpoint==(final if n==11 else base)
+        if n==5:
+            bad=bytearray(image);bad[start+2047*512]^=1
+            assert recover_record(bad[start:start+len(base)],header,body) is None
+            print('PASS: independent sector journal corrupt disk SHA256='+sha(bad))
+        print(f'PASS: independent sector journal cold cut {n} SHA256={sha(image)}')
+        image[start:start+len(base)]=endpoint;image[gap:gap+65*512]=bytes(65*512)
+        assert sha(image)==(json.loads((ROOT/'tests/ext2-binary-persistence-expected.json').read_text())['result_disk_sha256'] if n==11 else sha(raw))
+    j=(ROOT/'src/ext2_journal.rs').read_text();ps=(ROOT/'persistence.ps1').read_text();q=(ROOT/'qmp-input.ps1').read_text();s=(ROOT/'smoke.ps1').read_text()
+    cut=j.split('fn cold_cut<',1)[1].split('fn cold_recover<',1)[0]
+    assert 'apply_prefix(&mut volume,&h,n)?' in cut and 'adapter.flushes!=2' in cut and 'flush(&mut volume)' not in cut
+    recovery=j.split('fn cold_recover<',1)[1].split('struct Ram',1)[0]
+    assert 'physical_record(&mut volume).and_then(|_|recover(&mut volume))' in recovery and 'reject_only:reject' in recovery
+    assert 'adapter.writes!=0 || adapter.flushes!=0' in recovery and 'lifecycle_stage_binary' not in recovery
+    admission=j.split('fn physical_record<',1)[1].split('fn cold_cut<',1)[0]
+    assert 'fixture_life_write_allowed(NVME_EXT2_FIRST+entry(&h,i).0)' in admission and 'row[..512]!=*old' in admission and 'else if current!=old' in admission
+    assert 'New-ZeroSectorJournalOracle $bytes $spec' in ps and 'Assert-ZeroSectorColdLog' in ps
+    assert '3210+2*$CutWrites' in ps and '3223}else{3213}' in ps and 'ZEROOS_P3_SECTOR_COLD_DMA: 1103' in ps
+    assert 67+1024+33+prepare==3210 and 67+3*inspect+37+1==3213
+    assert 67+inspect==1103
+    for n in (0,5,11):assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout {n} -SectorJournal' in s
+    assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption' in s
+    assert 'Wait-Guest \'ZEROOS_P3_SECTOR_COLD_CUT_READY\'' in q
     print('PASS: independent generic sector journal endpoint, corruption, physical gap and DMA oracle')
 if __name__=='__main__':model_binary();static();cold_model();intent_model()

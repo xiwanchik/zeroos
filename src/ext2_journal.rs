@@ -132,7 +132,7 @@ const GAP:u64=110976;
 pub(super) fn allowed(lba:u64)->bool{
     fixture_life_write_allowed(lba) || (GAP..GAP+END-PART).contains(&lba)
 }
-struct Volume<'a,Bk>{disk:&'a mut Device<Bk>}
+struct Volume<'a,Bk>{disk:&'a mut Device<Bk>,reject_only:bool,writes:u32,flushes:u32}
 impl<Bk:Backend> Backend for Volume<'_,Bk>{
     fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=END;g}
     fn read_raw(&mut self,lba:u64,n:u32,dst:&mut [u8])->Result<(),BlockError>{
@@ -145,22 +145,21 @@ impl<Bk:Backend> Backend for Volume<'_,Bk>{
 impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for Volume<'_,Bk>{
     fn write_raw(&mut self,lba:u64,n:u32,src:&[u8])->Result<(),BlockError>{
         let physical=if lba<PART{NVME_EXT2_FIRST+lba}else if lba<END{GAP+lba-PART}else{return Err(BlockError::Range);};
-        if n!=1 || !allowed(physical){return Err(BlockError::Range);}
-        self.disk.write_blocks(physical,n,src)
+        if self.reject_only || n!=1 || !allowed(physical){return Err(BlockError::Range);}
+        self.disk.write_blocks(physical,n,src)?;self.writes+=1;Ok(())
     }
-    fn flush_raw(&mut self)->Result<(),BlockError>{self.disk.flush()}
+    fn flush_raw(&mut self)->Result<(),BlockError>{
+        if self.reject_only{return Err(BlockError::Range);}
+        self.disk.flush()?;self.flushes+=1;Ok(())
+    }
 }
 #[inline(never)]
 pub(super) fn commit<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<(),Error>{
     if stage.aborted{return Err(Error::Format);}
     // Caller has already verified the full fixture and both GPT tables.
     // Require a virgin journal area; never overwrite an active/unknown record.
-    let mut volume=Device::new(Volume{disk}).map_err(|_|Error::Io)?;
-    let mut buf=[0;1024];
-    for lba in (PART..END).step_by(2){
-        let n=(END-lba).min(2) as usize*512;get(&mut volume,lba,&mut buf[..n])?;
-        if buf[..n].iter().any(|&b|b!=0){return Err(Error::Format);}
-    }
+    let mut volume=Device::new(Volume{disk,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    virgin(&mut volume)?;
     let h=prepare(&mut volume,&stage.pages[..stage.len])?;
     serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
     serial::write("ZEROOS_P3_EXT2_SECTOR_JOURNAL_RECORDS=");serial::number(count(&h) as u64);serial::line("");
@@ -169,6 +168,72 @@ pub(super) fn commit<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&
     let mask=full(count(&h));
     if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
     serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED");Ok(())
+}
+fn virgin<Bk:Backend>(volume:&mut Device<Bk>)->Result<(),Error>{
+    let mut buf=[0;1024];
+    for lba in (PART..END).step_by(2){
+        let n=(END-lba).min(2) as usize*512;get(volume,lba,&mut buf[..n])?;
+        if buf[..n].iter().any(|&b|b!=0){return Err(Error::Format);}
+    }Ok(())
+}
+// Recover only the explicitly admitted disposable volume. Unlike the
+// generic CRC classifier, physical admission checks the entire old endpoint
+// byte-for-byte, all current sectors against old/new, and every target LBA
+// against the hardware scope before *any* recovery write.
+fn physical_record<Bk:Backend>(volume:&mut Device<Bk>)->Result<(),Error>{
+    let mut h=[0;512];get(volume,PART,&mut h)?;parse(&h)?;
+    for i in 0..count(&h){if !fixture_life_write_allowed(NVME_EXT2_FIRST+entry(&h,i).0){return Err(Error::Format);}}
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let mut actual=[0;1024];let mut row=[0;1024];let mut i=0;
+    for start in (0..PART).step_by(2){
+        get(volume,start,&mut actual)?;
+        for (k,current) in actual.chunks_exact(512).enumerate(){
+            let lba=start+k as u64;let at=lba as usize*512;let old=&raw[at..at+512];
+            if i<count(&h) && entry(&h,i).0==lba{
+                pair(volume,&h,i,&mut row)?;
+                if row[..512]!=*old || (current!=old && current!=&row[512..]){return Err(Error::Format);}
+                i+=1;
+            }else if current!=old{return Err(Error::Format);}
+        }
+    }
+    if i!=count(&h){return Err(Error::Format);}Ok(())
+}
+#[inline(never)]
+pub(super) fn cold_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,n:usize)->Result<(),Error>{
+    if !matches!(n,0|5|11){return Err(Error::Unsupported);}
+    intent_nvme_admit(disk)?;compare_disk(disk,None)?;
+    let mut data=[0u8;404];
+    for (i,b) in data[..193].iter_mut().enumerate(){*b=7u8.wrapping_add((i as u8).wrapping_mul(29));}
+    for (i,b) in data[193..].iter_mut().enumerate(){*b=203u8.wrapping_add((i as u8).wrapping_mul(17));}
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,&data,193)?;
+    let mut volume=Device::new(Volume{disk,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    virgin(&mut volume)?;
+    let h=prepare(&mut volume,&stage.pages[..stage.len])?;
+    if count(&h)!=11{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_SECTOR_COLD_PREPARED RECORDS=11");
+    apply_prefix(&mut volume,&h,n)?;
+    let adapter=volume.into_inner();
+    if adapter.writes!=23+n as u32 || adapter.flushes!=2{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_SECTOR_COLD_CUT MASK=");serial::number(((1u32<<n)-1) as u64);
+    serial::write(" WRITES=");serial::number(adapter.writes as u64);serial::line(" FLUSHES=2");Ok(())
+}
+#[inline(never)]
+pub(super) fn cold_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject:bool)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut volume=Device::new(Volume{disk,reject_only:reject,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    // Reject even a structurally valid but out-of-scope journal before
+    // touching any ext2 or journal sector. Negative mode cannot write.
+    let result=physical_record(&mut volume).and_then(|_|recover(&mut volume));
+    let adapter=volume.into_inner();
+    if reject{
+        if result!=Err(Error::Format) || adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
+        serial::line("ZEROOS_P3_SECTOR_COLD_REJECT WRITES=0 FLUSHES=0");return Ok(());
+    }
+    let (before,after,n)=result?.ok_or(Error::Format)?;
+    let writes=match (before,after,n){(0,0,11)|(2047,2047,11)=>23,(31,0,11)=>28,_=>return Err(Error::Format)};
+    if adapter.writes!=writes || adapter.flushes!=3{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_SECTOR_COLD_RECOVER BEFORE=");serial::number(before as u64);
+    serial::write(" AFTER=");serial::number(after as u64);serial::write(" WRITES=");serial::number(writes as u64);serial::line(" FLUSHES=3");Ok(())
 }
 // Sector-accurate fault model: two actual changed sectors from the ext2
 // overwrite path, outside the old lifecycle allowlist. No physical writes.

@@ -6,6 +6,8 @@ mod lifecycle;
 #[path="ext2_journal.rs"]
 mod sector_journal;
 pub(crate) fn fixture_sector_journal_write_allowed(lba:u64)->bool{sector_journal::allowed(lba)}
+pub(crate) fn fixture_sector_cold_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,count:usize)->Result<(),Error>{sector_journal::cold_cut(disk,count)}
+pub(crate) fn fixture_sector_cold_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject:bool)->Result<(),Error>{sector_journal::cold_recover(disk,reject)}
 const B:u64=4096;
 const MAX_FILE_BLOCKS:usize=12+1024;
 const MAX_LOGICAL_BLOCKS:usize=MAX_FILE_BLOCKS+1024*1024;

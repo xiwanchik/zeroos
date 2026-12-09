@@ -1,7 +1,9 @@
 <!-- zeroos-state-v1:begin -->
 # ZeroOS — current verified state
 
-Active phase: **P3 — general sector undo journal (P3.15); qualification pending.** P0/P1/P2 CLOSED. Latest CI-qualified source: 439c7b67b3801b5c97978d2d89754e450a17c632, CI 48294695092 all three jobs PASS. P3 open; no Direct/READY.
+Active phase: **P3 — cold physical sector journal recovery (P3.16); qualification pending.** P0/P1/P2 CLOSED. Latest CI-qualified source: d01ae4b0316e6e0e3c6208c3de3a9dad34bc6e7d, CI 48302603882 all three jobs PASS, persistence and recovery PASS, smoke 488.47 s. P3 open; no Direct/READY.
+
+P3.16 candidate: generic sector journal on actual disposable NVMe, four new independent cold pairs (zero/new/mixed and corruption rejection), actual FUA writes without transaction flush, host kill with nonzero exit, separate cold boot using only persisted old/new sector records. Exact physical recovery admission checks all target LBAs against unchanged eleven-sector scope, every old record against immutable old partition, and all current sectors against exact old/new bytes; negative mode denies all writes and flushes. Independent host bitwise CRC encoder and full disk SHA256, independent Python cut image model, precise DMA counts, per-case reports, protected fixtures unchanged, all previous gates preserved. Four extra pairs add runtime; no physical power-loss/torn-sector or general writable production mount claim. Next: bounded arbitrary CPL3 request ABI on the admitted writable transaction. New candidate qualification pending.
 
 P3.15 follow-up: source 19ca2157b969c255cf765d1f50a1dd82e223a9ec, CI 48301223383, Rust/UEFI PASS. Independent job 148293726992 confirmed binary image, ELF, cold read, generic sector journal endpoint/corruption/physical gap/DMA oracle, and all prior recovery models PASS. Remaining independent failure at tests/check_test_modes.py:54: exact new-core-file inventory lacks src/ext2_journal.rs. Add only this path to the expected inventory; immutable SMART baseline, FULL requirement and all marker counts unchanged. Windows FULL still running at time of fix; new revision pending qualification.
 
