@@ -82,7 +82,7 @@ def main():
     at=0
     for token in ('life_recovery_mask(disk,stage)?','mask==0 || mask==LIFE_RECOVERY_FULL','life_finish_recovery(disk,stage,mask)','life_restore_sectors(disk,mask,mask.count_ones())?','disk.flush()','life_recovery_mask(disk,stage)?!=0'):
         at=recovery.index(token,at)+len(token)
-    assert 'lifecycle::probe()?;life_recovery_probe()?;Ok(())' in source
+    assert 'lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;Ok(())' in source
     for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
         assert (ROOT/path).read_text().count(MARK)==1,path
     assert 'python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt' in (ROOT/'.github/workflows/ci.yml').read_text()

@@ -19,7 +19,7 @@ fn crc_update(mut state:u32,b:&[u8])->u32 {
     for &v in b {state^=u32::from(v);for _ in 0..8 {state=(state>>1)^(0xedb8_8320 & 0u32.wrapping_sub(state&1));}}
     state
 }
-fn crc32(b:&[u8])->u32 {!crc_update(u32::MAX,b)}
+pub(crate) fn crc32(b:&[u8])->u32 {!crc_update(u32::MAX,b)}
 fn header(mut b:[u8;512],here:u64,blocks:u64)->Result<Header,Error>{
     if blocks<68 || (here!=1 && here!=blocks-1) || &b[..8]!=b"EFI PART" || u32at(&b,8)!=0x0001_0000 || u32at(&b,12)!=92 || u32at(&b,20)!=0 {return Err(Error::Format);}
     let expected=u32at(&b,16);b[16..20].fill(0);

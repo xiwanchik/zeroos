@@ -948,11 +948,13 @@ fn verify_lifecycle_disk<Bk:Backend>(disk:&mut Device<Bk>,part:crate::gpt::Parti
 // disk admission, journal, or torn-sector repair. The caller must exclusively
 // own the exact 1 MiB volume and supply the independently checked final stage.
 const LIFE_RECOVERY_FULL:u16=(1u16<<LIFE_WRITE_ORDER.len())-1;
-fn life_recovery_mask<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u16,Error>{
+// A data sector can be identical to its original bytes (e.g. all-zero
+// binary content). Such a sector is neutral, never evidence of a write.
+fn life_recovery_state<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch,blocks:u64)->Result<(u16,u16),Error>{
     let g=disk.geometry();
-    if g.blocks!=2048 || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}
+    if g.blocks!=blocks || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}
     let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
-    let mut pair=[0u8;1024];let mut mask=0u16;
+    let mut pair=[0u8;1024];let mut mask=0u16;let mut changed=0u16;
     for lba in (0u64..2048).step_by(2){
         disk.read_blocks(lba,2,&mut pair).map_err(|_|Error::Io)?;
         for j in 0..2usize{
@@ -960,12 +962,23 @@ fn life_recovery_mask<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u
             let old=&raw[at..at+512];let got=&pair[j*512..(j+1)*512];
             if let Some(bit)=LIFE_WRITE_ORDER.iter().position(|&x|x==n){
                 let new=&stage.pages[..stage.len].iter().find(|p|p.lba==n).ok_or(Error::Format)?.bytes;
-                if new.as_slice()==old{return Err(Error::Format);}
+                if new.as_slice()==old{
+                    if got!=old{return Err(Error::Format);}
+                    continue;
+                }
+                changed|=1u16<<bit;
                 if got==new.as_slice(){mask|=1u16<<bit;}
                 else if got!=old{return Err(Error::Format);}
             }else if got!=old{return Err(Error::Format);}
         }
     }
+    if changed==0{return Err(Error::Format);}
+    Ok((mask,changed))
+}
+fn life_recovery_mask<Bk:Backend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<u16,Error>{
+    let (mask,changed)=life_recovery_state(disk,stage,2048)?;
+    // Preserve the original exact eleven-changed-sector contract.
+    if changed!=LIFE_RECOVERY_FULL{return Err(Error::Format);}
     Ok(mask)
 }
 // Caller must finish the exact read-only image classification before
@@ -1127,6 +1140,181 @@ impl crate::block::WriteBackend for LifeRecoveryDisk<'_>{
         self.flushes+=1;if self.fail_flush{Err(BlockError::Io)}else{Ok(())}
     }
 }
+// Logical test device: ext2 [0,2048), private intent header and data after
+// it. These are NOT physical NVMe LBAs. Mapping/authority is a separate
+// qualification task; the existing NVMe allowlists remain unchanged.
+const BINARY_INTENT_HEADER:u64=2048;
+const BINARY_INTENT_DATA:u64=2049;
+const BINARY_INTENT_BLOCKS:u64=2050;
+const BINARY_INTENT_MAGIC:&[u8;8]=b"ZOSBINJ1";
+fn binary_intent_header(payload:&[u8])->Result<([u8;512],[u8;512]),Error>{
+    if !(2..=512).contains(&payload.len()){return Err(Error::Unsupported);}
+    let mut header=[0u8;512];let mut data=[0u8;512];
+    data[..payload.len()].copy_from_slice(payload);
+    header[..8].copy_from_slice(BINARY_INTENT_MAGIC);
+    header[8..10].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    header[12..16].copy_from_slice(&crate::gpt::crc32(&data).to_le_bytes());
+    let crc=crate::gpt::crc32(&header[..16]);
+    header[16..20].copy_from_slice(&crc.to_le_bytes());
+    Ok((header,data))
+}
+fn binary_intent_geometry<Bk:Backend>(disk:&Device<Bk>)->Result<(),Error>{
+    let g=disk.geometry();
+    if g.blocks!=BINARY_INTENT_BLOCKS || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}
+    Ok(())
+}
+fn binary_intent_read<Bk:Backend>(disk:&mut Device<Bk>,data:&mut [u8;512])->Result<Option<usize>,Error>{
+    binary_intent_geometry(disk)?;
+    let mut header=[0u8;512];
+    disk.read_blocks(BINARY_INTENT_HEADER,1,&mut header).map_err(|_|Error::Io)?;
+    // An unpublished or already invalidated header grants no write authority.
+    // Orphan data is ignored, not interpreted as an interrupted transaction.
+    if header==[0;512]{return Ok(None);}
+    if &header[..8]!=BINARY_INTENT_MAGIC || header[10..12]!=[0;2] || header[20..].iter().any(|&b|b!=0)
+        || u32at(&header,16)!=crate::gpt::crc32(&header[..16]){return Err(Error::Format);}
+    let len=u16::from_le_bytes([header[8],header[9]]) as usize;
+    if !(2..=512).contains(&len){return Err(Error::Format);}
+    disk.read_blocks(BINARY_INTENT_DATA,1,data).map_err(|_|Error::Io)?;
+    if data[len..].iter().any(|&b|b!=0) || u32at(&header,12)!=crate::gpt::crc32(data){return Err(Error::Format);}
+    Ok(Some(len))
+}
+#[inline(never)]
+fn binary_intent_prepare<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
+    binary_intent_geometry(disk)?;
+    let (header,data)=binary_intent_header(payload)?;
+    let mut existing=[0u8;512];
+    if binary_intent_read(disk,&mut existing)?.is_some(){return Err(Error::Format);}
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,1)?;
+    if life_recovery_state(disk,&stage,BINARY_INTENT_BLOCKS)?.0!=0{return Err(Error::Format);}
+    // Persist payload first, then publish the checksummed header. No ext2
+    // write may start before both flushes and verification of the record.
+    disk.write_blocks(BINARY_INTENT_DATA,1,&data).map_err(|_|Error::Io)?;
+    disk.flush().map_err(|_|Error::Io)?;
+    disk.write_blocks(BINARY_INTENT_HEADER,1,&header).map_err(|_|Error::Io)?;
+    disk.flush().map_err(|_|Error::Io)?;
+    if binary_intent_read(disk,&mut existing)?!=Some(payload.len()) || existing!=data{return Err(Error::Format);}
+    Ok(())
+}
+#[inline(never)]
+fn binary_intent_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<Option<(u16,u16)>,Error>{
+    let mut payload=[0u8;512];
+    let Some(len)=binary_intent_read(disk,&mut payload)? else{return Ok(None);};
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,&payload[..len],1)?;
+    let (before,changed)=life_recovery_state(disk,&stage,BINARY_INTENT_BLOCKS)?;
+    let after=if before==changed{changed}else{0};
+    // Preserve either endpoint. Only a recognized mixed state is rolled back.
+    // No writes occur before the entire volume and intent are classified.
+    if before!=after && life_restore_sectors(disk,before,before.count_ones())?!=0{return Err(Error::Format);}
+    disk.flush().map_err(|_|Error::Io)?;
+    if life_recovery_state(disk,&stage,BINARY_INTENT_BLOCKS)?!=(after,changed){return Err(Error::Format);}
+    // Invalidate only after a flushed, verified endpoint. A crash between
+    // these two wipes leaves an inert orphan, not a new active intent.
+    let zero=[0u8;512];
+    disk.write_blocks(BINARY_INTENT_HEADER,1,&zero).map_err(|_|Error::Io)?;
+    disk.flush().map_err(|_|Error::Io)?;
+    disk.write_blocks(BINARY_INTENT_DATA,1,&zero).map_err(|_|Error::Io)?;
+    disk.flush().map_err(|_|Error::Io)?;
+    let mut empty=[0xa5u8;1024];
+    disk.read_blocks(BINARY_INTENT_HEADER,2,&mut empty).map_err(|_|Error::Io)?;
+    if empty!=[0;1024]{return Err(Error::Format);}
+    Ok(Some((before,after)))
+}
+// In-guest model of persisted whole sectors, with a genuine block-device
+// interface for the intent and rollback. No physical or NVMe writes here.
+struct BinaryIntentDisk<'a>{volume:LifeRecoveryDisk<'a>,header:[u8;512],data:[u8;512],journal_writes:u16}
+impl<'a> BinaryIntentDisk<'a>{
+    fn new(stage:&'a Scratch)->Self{Self{volume:LifeRecoveryDisk::new(stage,0),header:[0;512],data:[0;512],journal_writes:0}}
+    fn restart(&mut self,mask:u16){
+        self.volume.mask=mask;self.volume.writes=0;self.volume.flushes=0;self.journal_writes=0;
+    }
+}
+impl Backend for BinaryIntentDisk<'_>{
+    fn geometry(&self)->Geometry{Geometry{blocks:BINARY_INTENT_BLOCKS,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
+        if lba<2048{return self.volume.read_raw(lba,count,dst);}
+        match (lba,count,dst.len()){
+            (BINARY_INTENT_HEADER,1,512)=>dst.copy_from_slice(&self.header),
+            (BINARY_INTENT_DATA,1,512)=>dst.copy_from_slice(&self.data),
+            (BINARY_INTENT_HEADER,2,1024)=>{dst[..512].copy_from_slice(&self.header);dst[512..].copy_from_slice(&self.data);}
+            _=>return Err(BlockError::Range),
+        }
+        Ok(())
+    }
+}
+impl crate::block::WriteBackend for BinaryIntentDisk<'_>{
+    fn write_raw(&mut self,lba:u64,count:u32,src:&[u8])->Result<(),BlockError>{
+        if lba<2048{return self.volume.write_raw(lba,count,src);}
+        if count!=1 || src.len()!=512{return Err(BlockError::Range);}
+        match lba{
+            BINARY_INTENT_HEADER=>self.header.copy_from_slice(src),
+            BINARY_INTENT_DATA=>self.data.copy_from_slice(src),
+            _=>return Err(BlockError::Range),
+        }
+        self.journal_writes+=1;Ok(())
+    }
+    fn flush_raw(&mut self)->Result<(),BlockError>{self.volume.flush_raw()}
+}
+#[inline(never)]
+fn binary_intent_probe()->Result<(),Error>{
+    let mut data=[0u8;512];
+    for case in 0..3{
+        let len=match case{0=>2,1=>512,_=>404};
+        if case==2{for (i,b) in data[..len].iter_mut().enumerate(){*b=(i*17+93) as u8;}}
+        let payload=&data[..len];
+        let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,1)?;
+        let changed=if case==2{LIFE_RECOVERY_FULL}else{LIFE_RECOVERY_FULL&!(1<<1)};
+        for before in [0,changed&0x555,changed]{
+            let mut disk=Device::new(BinaryIntentDisk::new(&stage)).map_err(|_|Error::Io)?;
+            binary_intent_prepare(&mut disk,payload)?;
+            let mut d=disk.into_inner();
+            if d.journal_writes!=2 || d.volume.flushes!=2 || d.volume.writes!=0{return Err(Error::Format);}
+            d.restart(before); // controlled persisted subset, not actual NVMe
+            let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+            let after=if before==changed{changed}else{0};
+            if binary_intent_recover(&mut disk)?!=Some((before,after)){return Err(Error::Format);}
+            let d=disk.into_inner();
+            if d.volume.mask!=after || u32::from(d.volume.writes)!=(before^after).count_ones()
+                || d.volume.flushes!=3 || d.journal_writes!=2 || d.header!=[0;512] || d.data!=[0;512]{return Err(Error::Format);}
+        }
+    }
+    let payload=&data[..404];let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,1)?;
+    let (header,bytes)=binary_intent_header(payload)?;
+    // Corrupt header, payload, or a late non-transaction sector: no writes,
+    // no flushes, and the original active record remains available.
+    for case in 0..3{
+        let mut d=BinaryIntentDisk::new(&stage);d.restart(31);d.header=header;d.data=bytes;
+        match case{0=>d.header[16]^=1,1=>d.data[0]^=1,_=>d.volume.bad_lba=Some(2047)}
+        let old_header=d.header;let old_data=d.data;
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        if binary_intent_recover(&mut disk)!=Err(Error::Format){return Err(Error::Format);}
+        let d=disk.into_inner();
+        if d.volume.mask!=31 || d.volume.writes!=0 || d.volume.flushes!=0 || d.journal_writes!=0 || d.header!=old_header || d.data!=old_data{return Err(Error::Format);}
+    }
+    // Flush failure or late readback mismatch must keep the active record.
+    // Reopen the already restored base and finish cleanup on retry.
+    for readback in [false,true]{
+        let mut d=BinaryIntentDisk::new(&stage);d.restart(31);d.header=header;d.data=bytes;
+        d.volume.fail_flush=!readback;d.volume.bad_readback=readback;
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        let expected=if readback{Error::Format}else{Error::Io};
+        if binary_intent_recover(&mut disk)!=Err(expected){return Err(Error::Format);}
+        let mut d=disk.into_inner();
+        if d.volume.mask!=0 || d.journal_writes!=0 || d.header!=header || d.data!=bytes{return Err(Error::Format);}
+        d.volume.fail_flush=false;d.volume.bad_readback=false;d.restart(0);
+        let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+        if binary_intent_recover(&mut disk)?!=Some((0,0)){return Err(Error::Format);}
+        let d=disk.into_inner();
+        if d.volume.writes!=0 || d.journal_writes!=2 || d.header!=[0;512] || d.data!=[0;512]{return Err(Error::Format);}
+    }
+    // Crash before publication or after invalidation: orphan bytes alone
+    // are not an intent; do not even read or mutate the filesystem.
+    let mut d=BinaryIntentDisk::new(&stage);d.data=bytes;d.volume.fail_read=true;
+    let mut disk=Device::new(d).map_err(|_|Error::Io)?;
+    if binary_intent_recover(&mut disk)?!=None{return Err(Error::Format);}
+    let d=disk.into_inner();
+    if d.journal_writes!=0 || d.volume.writes!=0 || d.volume.flushes!=0 || d.data!=bytes{return Err(Error::Format);}
+    serial::line("ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1");Ok(())
+}
 #[inline(never)]
 fn life_recovery_probe()->Result<(),Error>{
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
@@ -1246,7 +1434,7 @@ fn double_test()->Result<(),Error>{
     serial::line("ZEROOS_P3_EXT2_METADATA_OK CASES=6");
     allocation_probe(&mut fs)?;
     serial::line("ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
-    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;Ok(())
+    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;Ok(())
 }
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{

@@ -1,6 +1,6 @@
 """Independent binary disk oracle and CPL3 source/evidence tests; no VM execution."""
 from pathlib import Path
-import gzip, hashlib, json, re, struct, subprocess, tempfile
+import gzip, hashlib, json, re, struct, subprocess, tempfile, zlib
 from check_ext2_lifecycle import BASE, model
 from check_ext2_persistence import expected, START, WRITE, END
 ROOT=Path(__file__).resolve().parents[1]
@@ -105,4 +105,71 @@ def cold_model():
     for malformed in (base,old[:-1],old+b'\0'):
         assert inspect(malformed) is None;rejected+=1
     print(f'PASS: cold read structural model {len(cases)} payload variants, {rejected} malformed images rejected; external digest required')
-if __name__=='__main__':model_binary();static();cold_model()
+def intent_model():
+    base=BASE.read_bytes();old,legacy=model();order=(2032,2040,24,32,35,1040,8,1032,2,1024,40)
+    def record(data):
+        assert 2<=len(data)<=512
+        padded=data.ljust(512,b'\0')
+        prefix=struct.pack('<8sHHI',b'ZOSBINJ1',len(data),0,zlib.crc32(padded))
+        return (prefix+struct.pack('<I',zlib.crc32(prefix))).ljust(512,b'\0'),padded
+    def parse(header,data):
+        if header==bytes(512):return None
+        magic,length,reserved,crc,headcrc=struct.unpack_from('<8sHHII',header)
+        if magic!=b'ZOSBINJ1' or reserved or not 2<=length<=512 or any(header[20:]) or headcrc!=zlib.crc32(header[:16]) or crc!=zlib.crc32(data) or any(data[length:]):raise ValueError
+        return data[:length]
+    def canonical(data):
+        final=bytearray(old);struct.pack_into('<I',final,4*4096+14*128+4,len(data))
+        final[255*4096:256*4096]=data.ljust(4096,b'\0')
+        return bytes(final)
+    def classify(image,final):
+        mask=changed=0;start=0
+        for bit,lba in sorted(enumerate(order),key=lambda p:p[1]):
+            off=lba*512;end=off+512
+            if image[start:off]!=base[start:off]:raise ValueError
+            a,b,g=base[off:end],final[off:end],image[off:end]
+            if a!=b:changed|=1<<bit
+            if g==b and a!=b:mask|=1<<bit
+            elif g!=a:raise ValueError
+            start=end
+        if image[start:]!=base[start:]:raise ValueError
+        return mask,changed
+    cases=(b'\0\0',b'\0'*512,bytes(range(256))*2,payload(),b'\xff\x01',b'ZeroOS lifecycle payload')
+    distinct=0;invalid=0
+    for data in cases:
+        header,body=record(data);assert parse(header,body)==data and parse(bytes(512),body) is None
+        final=canonical(data);changed=sum(1<<i for i,lba in enumerate(order) if base[lba*512:(lba+1)*512]!=final[lba*512:(lba+1)*512])
+        assert changed==(2045 if not any(data) else 2047)
+        for mask in range(2048):
+            if mask&~changed:continue
+            image=bytearray(base)
+            for bit,lba in enumerate(order):
+                if mask&(1<<bit):image[lba*512:(lba+1)*512]=final[lba*512:(lba+1)*512]
+            assert classify(image,final)==(mask,changed)
+            result=bytearray(image)
+            if mask not in (0,changed):
+                for bit,lba in enumerate(order):
+                    if mask&(1<<bit):result[lba*512:(lba+1)*512]=base[lba*512:(lba+1)*512]
+            assert result==(final if mask==changed else base)
+            distinct+=1
+        for sector in (0,1):
+            for i in range(512):
+                pair=[bytearray(header),bytearray(body)];pair[sector][i]^=1
+                try:parse(*pair)
+                except ValueError:invalid+=1
+                else:raise AssertionError((sector,i))
+    assert distinct==10240 and invalid==6144
+    e=(ROOT/'src/ext2.rs').read_text()
+    prep=e.split('fn binary_intent_prepare<',1)[1].split('fn binary_intent_recover<',1)[0]
+    rec=e.split('fn binary_intent_recover<',1)[1].split('struct BinaryIntentDisk',1)[0]
+    def ordered(src,tokens):
+        at=0
+        for token in tokens:at=src.index(token,at)+len(token)
+    ordered(prep,('binary_intent_read(disk,&mut existing)?','life_recovery_state(disk,&stage,BINARY_INTENT_BLOCKS)?','disk.write_blocks(BINARY_INTENT_DATA','disk.flush()','disk.write_blocks(BINARY_INTENT_HEADER','disk.flush()','binary_intent_read(disk,&mut existing)?'))
+    ordered(rec,('binary_intent_read(disk,&mut payload)?','lifecycle_stage_binary','life_recovery_state','life_restore_sectors','disk.flush()','life_recovery_state','disk.write_blocks(BINARY_INTENT_HEADER','disk.flush()','disk.write_blocks(BINARY_INTENT_DATA','disk.flush()','disk.read_blocks(BINARY_INTENT_HEADER,2'))
+    assert 'if before==changed{changed}else{0}' in rec
+    assert 'BINARY_INTENT' not in (ROOT/'src/nvme.rs').read_text()
+    mark='ZEROOS_P3_EXT2_BINARY_INTENT_OK CASES=9 REJECTS=3 RETRY=2 ORPHAN=1'
+    for path in ('src/ext2.rs','smoke.py','smoke.ps1','qmp-input.ps1','tests/qmp_input.py'):
+        assert (ROOT/path).read_text().count(mark)==1,path
+    print(f'PASS: binary intent model {distinct} distinct old/new images, {invalid} single-byte journal corruptions; no NVMe execution')
+if __name__=='__main__':model_binary();static();cold_model();intent_model()
