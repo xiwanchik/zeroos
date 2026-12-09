@@ -290,7 +290,10 @@ def original_gap_is_zero():
                 assert last<a or first>b
     return True
 def sector_record_model():
-    base=BASE.read_bytes();final=canonical(payload())
+    base=BASE.read_bytes();old,_=model();result=bytearray(old);data=payload()
+    struct.pack_into('<I',result,4*4096+14*128+4,len(data))
+    result[255*4096:256*4096]=data.ljust(4096,b'\0')
+    final=bytes(result)
     changes=[(i,base[i*512:(i+1)*512],final[i*512:(i+1)*512]) for i in range(2048) if base[i*512:(i+1)*512]!=final[i*512:(i+1)*512]]
     assert len(changes)==11
     crc=zlib.crc32;header=bytearray(512);header[:8]=b'ZOSSECJ1'

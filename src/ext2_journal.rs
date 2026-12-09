@@ -165,7 +165,7 @@ pub(super) fn commit<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&
     serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
     serial::write("ZEROOS_P3_EXT2_SECTOR_JOURNAL_RECORDS=");serial::number(count(&h) as u64);serial::line("");
     apply_prefix(&mut volume,&h,count(&h))?;flush(&mut volume)?;
-    serial::line("ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11");
+    serial::write("ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=");serial::number(count(&h) as u64);serial::line("");
     let mask=full(count(&h));
     if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
     serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_CLEARED");Ok(())
