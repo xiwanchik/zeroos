@@ -184,6 +184,35 @@ impl Scratch{
         if (steps==LIFE_USER_STEPS && names!=("","")) || (steps==LIFE_COPY_STEPS && (!fixture_copy_name(names.0) || !fixture_copy_name(names.1) || names.0==names.1)){return Err(Error::Unsupported);}
         let r=self.life_sequence(data,steps,copy_data,names,initial_len);if r.is_err(){self.len=0;}r
     }
+    // Separate bounded binary transaction. No fixed content, no overwrite,
+    // no writable production mount. The exact initial image is checked by
+    // the caller; any staged failure discards the entire scratch overlay.
+    pub(super) fn life_binary_transaction(&mut self,data:&[u8],initial_len:usize)->Result<(),Error>{
+        if self.len!=0 || !(2..=512).contains(&data.len()) || initial_len==0 || initial_len>=data.len(){return Err(Error::Unsupported);}
+        let result=self.life_binary_sequence(data,initial_len);
+        if result.is_err(){self.len=0;}result
+    }
+    #[inline(never)]
+    fn life_binary_sequence(&mut self,data:&[u8],initial_len:usize)->Result<(),Error>{
+        let source=self.life_create(2,"copy-source.bin",false,&data[..initial_len])?;
+        if source!=14{return Err(Error::Format);}
+        self.life_payload("copy-source.bin",&data[..initial_len])?;
+        let before=self.life_check()?;
+        self.stage_direct_inner(source,initial_len as u64,&data[initial_len..])?;
+        if self.life_check()?!=before{return Err(Error::Format);}
+        self.life_payload("copy-source.bin",data)?;
+        let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
+        if target!=15{return Err(Error::Format);}
+        self.life_payload("copy-target.bin",data)?;
+        self.life_unlink(2,"copy-source.bin",false)?;
+        self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?;
+        let dir=self.life_create(2,"work",true,&[])?;
+        if dir!=source || self.life_move_file(2,"copy-target.bin",dir,"saved.bin")?!=target{return Err(Error::Format);}
+        self.life_missing("copy-target.bin")?;self.life_payload("work/saved.bin",data)?;
+        let final_plan=self.life_check()?;
+        if final_plan.blocks.iter().any(|&b|b) || final_plan.inodes.iter().filter(|&&b|b).count()!=43{return Err(Error::Format);}
+        Ok(())
+    }
     fn life_sequence(&mut self,data:&[u8],steps:&[u8],copy_data:&[u8],names:(&str,&str),initial_len:usize)->Result<(),Error>{
         let mut commands=steps.iter().copied();
         let mut take=|op|if commands.next()==Some(op){Ok(())}else{Err(Error::Format)};

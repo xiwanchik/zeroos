@@ -20,6 +20,7 @@ function Assert-ZeroPersistenceLog([string]$Data,[string]$Phase,$Spec) {
     if ($Data -match ('(?m)^ZEROOS_P3_EXT2_PERSIST_'+$(if ($Phase -eq 'write') {'READ'} else {'WRITE'})+'_OK\r?$')) { throw 'Unexpected persistence phase' }
 }
 function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
+    if ($Data -match '(?m)^ZEROOS_P3_EXT2_BINARY_STAGED'){throw 'Binary transaction ran on legacy disk'}
     $prefix='ZEROOS_P3_USER_MUTATION_'
     $all=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
     $grow=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_GROW_OK FROM=512 TO=1024 PREFIX_FNV32=2258809285 INODE=14 REJECTS=2\r?$'))
@@ -65,10 +66,50 @@ function Assert-ZeroUserMutationLog([string]$Data,[string]$Phase) {
     }
     if ($all[53].Value -cne "${prefix}REAP PID=$pidText HANDLES=0" -or $all[54].Value -cne "${prefix}CLEAN PID=$pidText FREE=$freeText" -or $exits[0].Index -le $all[52].Index -or $exits[0].Index -ge $all[53].Index -or $all[54].Index -ge $done.Index) { throw 'CPL3 mutation cleanup/exit mismatch' }
 }
-function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
+function Assert-ZeroBinaryMutationLog([string]$Data,[string]$Phase) {
+    $rows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_MUTATION_[^\r\n]*'))
+    $staged=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_EXT2_BINARY_STAGED[^\r\n]*'))
+    if ($Data -match '(?m)^ZEROOS_P3_EXT2_(GROW_OK|COPY_OK|COPY_NAMES_OK|DURABLE_GROW_OK|DURABLE_COPY_OK)'){throw 'Legacy mutation ran on binary disk'}
+    if ($Phase -eq 'read'){
+        if ($rows.Count -ne 0 -or $staged.Count -ne 0){throw 'Binary read performed mutation'}
+        return
+    }
+    if ($rows.Count -ne 20 -or $staged.Count -ne 1 -or $staged[0].Value -cne 'ZEROOS_P3_EXT2_BINARY_STAGED FROM=193 TO=404 FNV32=4046591636'){throw 'Binary evidence count/hash'}
+    $begin=[regex]::Match($rows[0].Value,'^ZEROOS_P3_USER_MUTATION_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)$')
+    if (-not $begin.Success){throw 'Binary begin'}
+    $pidText=$begin.Groups[1].Value;$freeText=$begin.Groups[2].Value
+    $base=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048\r?$')
+    $flush=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_LIFE_COMMIT_FLUSH SECTORS=11\r?$')
+    $stop=[regex]::Match($Data,'(?m)^ZEROOS_P3_QUIESCE_STOP_OK\r?$')
+    $ready=[regex]::Match($Data,'(?m)^ZEROOS_KERNEL_READY\r?$')
+    $done=[regex]::Match($Data,'(?m)^ZEROOS_P3_EXT2_PERSIST_WRITE_OK\r?$')
+    if (-not ($base.Success -and $flush.Success -and $stop.Success -and $ready.Success -and $done.Success) -or $staged[0].Index -le $base.Index -or $staged[0].Index -ge $flush.Index -or $rows[0].Index -le $ready.Index){throw 'Binary stage order'}
+    $blocks=@([regex]::Matches($Data,('(?m)^(?:zero> )?TASK BLOCK: '+$pidText+'\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    $exits=@([regex]::Matches($Data,('(?m)^TASK ELF EXIT: '+$pidText+' STATUS: ([0-9]+)\r?$')) | Where-Object {$_.Index -gt $rows[0].Index})
+    if ($blocks.Count -ne 17 -or $exits.Count -ne 1 -or $exits[0].Groups[1].Value -cne '77'){throw 'Binary task evidence'}
+    $want=@('18446744073709551594','18446744073709551594','18446744073709551594','18446744073709551594','18446744073709551602','18446744073709551594','0','18446744073709551594','18446744073709551594','18446744073709551594','18446744073709551594','18446744073709551602','0','18446744073709551594','18446744073709551594','404','18446744073709551615')
+    [UInt64]$last=0
+    for ($i=0;$i -lt 17;$i++){
+        $row=$rows[$i+1];$m=[regex]::Match($row.Value,('^ZEROOS_P3_USER_MUTATION_RET PID='+$pidText+' TOKEN=([1-9][0-9]*) RESULT='+$want[$i]+'$'))
+        [UInt64]$token=0
+        if (-not $m.Success -or -not [UInt64]::TryParse($m.Groups[1].Value,[ref]$token) -or $token -le $last){throw 'Binary request result/token'}
+        $last=$token
+        if ($blocks[$i].Index -le $rows[$i].Index -or $blocks[$i].Index -ge $row.Index){throw 'Binary block order'}
+        if ($i -lt 15 -and $row.Index -ge $base.Index){throw 'Binary early write'}
+        if ($i -eq 15 -and ($blocks[$i].Index -ge $base.Index -or $row.Index -le $stop.Index)){throw 'Binary premature commit return'}
+    }
+    if ($rows[18].Value -cne "ZEROOS_P3_USER_MUTATION_REAP PID=$pidText HANDLES=0" -or $rows[19].Value -cne "ZEROOS_P3_USER_MUTATION_CLEAN PID=$pidText FREE=$freeText" -or $exits[0].Index -le $rows[17].Index -or $exits[0].Index -ge $rows[18].Index -or $rows[19].Index -ge $done.Index){throw 'Binary cleanup'}
+}
+function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[switch]$Binary) {
     $expected=Get-Content -LiteralPath 'tests/ext2-persistence-expected.json' -Raw | ConvertFrom-Json
     $spec=Get-Content -LiteralPath 'tests/ext2-lifecycle-expected.json' -Raw | ConvertFrom-Json
-    $report='logs/persistence-result.txt'
+    $caseName='persistence'
+    if ($Binary){
+        $caseName='persistence-binary'
+        $expected=Get-Content -LiteralPath 'tests/ext2-binary-persistence-expected.json' -Raw | ConvertFrom-Json
+        $spec=Get-Content -LiteralPath 'tests/ext2-binary-lifecycle-expected.json' -Raw | ConvertFrom-Json
+    }
+    $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
     @('status=RUNNING','profile=ram256-cpu1','mode=two_separate_qemu_processes','scope=private_raw_nvme_copy',"source_sha256=$($expected.base_disk_sha256)","expected_disk_sha256=$($expected.result_disk_sha256)","expected_partition_sha256=$($expected.partition_sha256)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
@@ -83,7 +124,7 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
         foreach ($phase in @('write','read')) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
             if ($phase -eq 'read') { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
-            $name="persistence-$phase"; $log="logs/$name.serial.log"; $err="logs/$name.stderr.log"; $out="logs/$name.stdout.log"
+            $name="$caseName-$phase"; $log="logs/$name.serial.log"; $err="logs/$name.stderr.log"; $out="logs/$name.stdout.log"
             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
             $listener.Start()
             try { $port=([Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
@@ -105,7 +146,7 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready) { throw "Persistence $phase boot timeout" }
-            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase
+            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -BinaryPersistence:$Binary
             # Invoke-ZeroInputTest returns only after a successful QMP quit reply.
             "${phase}_qmp_quit_ack=1" | Add-Content -LiteralPath $report
             $exitWatch=[Diagnostics.Stopwatch]::StartNew()
@@ -123,7 +164,7 @@ function Invoke-ZeroPersistenceTest($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Persistence $phase QEMU stderr is not empty" }
             $evidence=[string](Get-Content -LiteralPath $log -Raw)
             Assert-ZeroPersistenceLog $evidence $phase $spec
-            Assert-ZeroUserMutationLog $evidence $phase
+            if ($Binary){Assert-ZeroBinaryMutationLog $evidence $phase}else{Assert-ZeroUserMutationLog $evidence $phase}
             $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
             if ((Get-Item -LiteralPath $private).Length -ne $expected.disk_size -or $hash -ne $expected.result_disk_sha256) { throw "Persistence $phase full disk SHA256 mismatch: $hash" }
             @("${phase}_disk_sha256=$hash","${phase}_status=PASS") | Add-Content -LiteralPath $report

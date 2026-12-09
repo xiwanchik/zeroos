@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -28,6 +28,8 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"iofile") { Command::IoFile }
     else if line.eq_ignore_ascii_case(b"iouserfile") { Command::IoUserFile }
     else if line.eq_ignore_ascii_case(b"persistwrite") { Command::PersistWrite }
+    else if line.eq_ignore_ascii_case(b"persistbinarywrite") { Command::PersistBinaryWrite }
+    else if line.eq_ignore_ascii_case(b"persistbinaryread") { Command::PersistBinaryRead }
     else if line.eq_ignore_ascii_case(b"persistread") { Command::PersistRead }
     else if line.eq_ignore_ascii_case(b"persistcut") { Command::PersistCut }
     else if line.eq_ignore_ascii_case(b"persistcutone") { Command::PersistCutOne }
@@ -718,6 +720,23 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else{
                             if !storage.ext2_recovery_rollback(false){serial::line("EXT2_ROLLBACK_SELF_TEST_FAILED");crate::halt();}
                             serial::line("ZEROOS_P3_EXT2_ROLLBACK_READY");crate::halt();
+                        }
+                    }
+                    Command::PersistBinaryWrite | Command::PersistBinaryRead => {
+                        if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some(){
+                            console.line("Binary persistence requires diagnostic boot and idle storage/tasks.");
+                        }else if cmd==Command::PersistBinaryWrite{
+                            let free=frames.remaining();
+                            let Some(pid)=tasks.spawn_file_mutation_binary(frames) else {serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();};
+                            if frames.remaining()!=free-6{serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();}
+                            file_mutation=Some((pid,free));
+                            serial::line("");serial::write("ZEROOS_P3_USER_MUTATION_BEGIN PID=");serial::number(pid);
+                            serial::write(" FREE=");serial::number(free);serial::line("");
+                        }else{
+                            // Independent test expectation, never a write-path
+                            // requirement. The actual user task chose the bytes.
+                            if !storage.ext2_binary_read(&crate::ext2::binary_probe_payload()){serial::line("EXT2_BINARY_SELF_TEST_FAILED");crate::halt();}
+                            serial::line("ZEROOS_P3_EXT2_PERSIST_READ_OK");crate::halt();
                         }
                     }
                     Command::PersistWrite | Command::PersistRead => {

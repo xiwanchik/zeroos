@@ -72,6 +72,7 @@ jobs:
           python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
           python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
           python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt
+          python3 tests/check_ext2_binary_persistence.py | tee evidence/binary-persistence-model.txt
           python3 tests/check_test_modes.py | tee evidence/test-modes.txt
           python3 tests/check_smp_runtime_failure.py | tee evidence/smp-runtime-failure.txt
       - name: Verify raw fixtures and all preserved read-only gates
@@ -122,6 +123,7 @@ jobs:
           if ($rows.Count -ne 6 -or @($rows | Where-Object { $_ -notmatch ' PASS ' }).Count -ne 0) { throw 'FULL matrix not 6/6 PASS' }
           if (Test-Path persistence.ps1) {
             if ((Get-Content logs/persistence-result.txt) -notcontains 'final_status=PASS') { throw 'Persistence not PASS' }
+            if ((Get-Content logs/persistence-binary-result.txt) -notcontains 'final_status=PASS') { throw 'Binary persistence not PASS' }
           }
           foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject')) {
             if ((Get-Content "logs/$case-result.txt") -notcontains 'final_status=PASS') { throw "Recovery $case not PASS" }

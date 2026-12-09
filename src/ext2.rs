@@ -801,6 +801,46 @@ fn lifecycle_stage_plan(stage:&mut Scratch,payload:&[u8],steps:&[u8],copy_data:&
         || LIFE_WRITE_ORDER.iter().any(|n|!stage.pages[..stage.len].iter().any(|p|p.lba==*n && changed(p))){return Err(Error::Format);}
     Ok(())
 }
+// The binary variant has identical metadata placement. An all-zero file
+// may leave the data sector equal to the base; stage it explicitly without
+// widening the eleven-sector write authority or fabricating a changed byte.
+#[inline(never)]
+fn lifecycle_stage_binary(stage:&mut Scratch,payload:&[u8],initial_len:usize)->Result<(),Error>{
+    stage.life_binary_transaction(payload,initial_len)?;
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let changed=|p:&StagedSector|{let at=p.lba as usize*512;p.bytes[..]!=raw[at..at+512]};
+    if stage.pages[..stage.len].iter().any(|p|changed(p) && !LIFE_WRITE_ORDER.contains(&p.lba))
+        || LIFE_WRITE_ORDER.iter().filter(|&&n|n!=2040).any(|n|!stage.pages[..stage.len].iter().any(|p|p.lba==*n && changed(p))){return Err(Error::Format);}
+    let mut actual=[0u8;512];
+    stage.read_raw(2040,1,&mut actual).map_err(|_|Error::Io)?;
+    if actual[..payload.len()]!=payload[..] || actual[payload.len()..].iter().any(|&b|b!=0){return Err(Error::Format);}
+    stage.patch(2040*512,&actual)?;
+    Ok(())
+}
+pub(crate) fn binary_probe_payload()->[u8;404]{
+    let mut data=[0u8;404];
+    for (i,b) in data[..193].iter_mut().enumerate(){*b=7u8.wrapping_add((i as u8).wrapping_mul(29));}
+    for (i,b) in data[193..].iter_mut().enumerate(){*b=203u8.wrapping_add((i as u8).wrapping_mul(17));}
+    data
+}
+#[inline(never)]
+pub(crate) fn commit_fixture_binary<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,payload:&[u8],initial_len:usize)->Result<(),Error>{
+    if !(2..=512).contains(&payload.len()) || initial_len==0 || initial_len>=payload.len(){return Err(Error::Unsupported);}
+    crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    compare_disk(disk,None)?;
+    serial::line("ZEROOS_P3_EXT2_LIFE_BASE_OK BLOCKS=2048");
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,initial_len)?;
+    let hash=payload.iter().fold(2166136261u32,|h,&b|(h^u32::from(b)).wrapping_mul(16777619));
+    serial::write("ZEROOS_P3_EXT2_BINARY_STAGED FROM=");serial::number(initial_len as u64);
+    serial::write(" TO=");serial::number(payload.len() as u64);serial::write(" FNV32=");serial::number(u64::from(hash));serial::line("");
+    write_lifecycle_stage(disk,&stage)
+}
+#[inline(never)]
+pub(crate) fn reopen_fixture_binary<Bk:Backend>(disk:&mut Device<Bk>,payload:&[u8])->Result<(),Error>{
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,payload,1)?;
+    verify_lifecycle_disk(disk,part,&stage,payload)
+}
 #[inline(never)]
 pub(crate) fn commit_fixture_lifecycle<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
     commit_fixture_lifecycle_payload(disk,b"ZeroOS lifecycle payload")
@@ -831,6 +871,9 @@ pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:
         serial::line("ZEROOS_P3_EXT2_DURABLE_GROW_OK FROM=12 TO=24 INODE=14");
         serial::line("ZEROOS_P3_EXT2_DURABLE_COPY_OK BYTES=24 INODE=15 MOVE=1 REJECTS=4");
     }
+    write_lifecycle_stage(disk,&stage)
+}
+fn write_lifecycle_stage<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&Scratch)->Result<(),Error>{
     // Reject writes outside the specific lifecycle allowlist before any DMA.
     let guard=[0u8;512];
     for lba in [NVME_EXT2_FIRST-1,NVME_EXT2_FIRST,NVME_EXT2_FIRST+2048,NVME_EXT2_FIRST+73,8190]{
@@ -846,11 +889,16 @@ pub(crate) fn commit_fixture_lifecycle_plan<Bk:crate::block::WriteBackend>(disk:
 #[inline(never)]
 pub(crate) fn reopen_fixture_lifecycle<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
     let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
-    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;compare_disk(disk,Some(&stage))?;
+    let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage(&mut stage)?;
+    verify_lifecycle_disk(disk,part,&stage,b"ZeroOS lifecycle payload")
+}
+fn verify_lifecycle_disk<Bk:Backend>(disk:&mut Device<Bk>,part:crate::gpt::Partition,stage:&Scratch,payload:&[u8])->Result<(),Error>{
+    if !(2..=512).contains(&payload.len()){return Err(Error::Unsupported);}
+    compare_disk(disk,Some(stage))?;
     {
         let mut dev=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut dev)?;
         fs.audit_ownership()?;fs.audit_backup_metadata()?;
-        let plan=fs.free_plan()?;let payload=b"ZeroOS lifecycle payload";let mut buf=[0u8;64];
+        let plan=fs.free_plan()?;let mut buf=[0u8;512];
         if plan.blocks.iter().any(|&b|b) || plan.inodes.iter().filter(|&&b|b).count()!=43
             || fs.stat_file("hello.bin")!=Ok(5000) || fs.stat_file("work/saved.bin")!=Ok(payload.len() as u64)
             || fs.read_range("work/saved.bin",0,&mut buf)!=Ok(payload.len()) || buf[..payload.len()]!=payload[..]

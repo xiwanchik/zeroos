@@ -1070,12 +1070,21 @@ $results | Set-Content 'logs/results.txt'
 # Keep all six prior profiles and their result rows; persistence has its own
 # explicit report and cannot convert a failed or reduced matrix into a PASS.
 $persistenceStatus='SKIPPED'
+$binaryPersistenceStatus='SKIPPED'
+Remove-Item -LiteralPath 'logs/persistence-binary-result.txt' -ErrorAction SilentlyContinue
+foreach ($phase in @('write','read')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/persistence-binary-$phase.$suffix" -ErrorAction SilentlyContinue}}
 if ($effectiveMode -eq 'FULL' -and @($results | Where-Object { $_ -match ' FAIL ' }).Count -eq 0) {
     try { Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout; $persistenceStatus='PASS' }
     catch { $persistenceStatus='FAIL'; Write-Host ('PERSISTENCE FAIL: '+$_.Exception.Message) }
 }
 "persistence=$persistenceStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "PERSISTENCE $persistenceStatus"
+if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS'){
+    try {Invoke-ZeroPersistenceTest $pair $pin $efiHash $Timeout -Binary;$binaryPersistenceStatus='PASS'}
+    catch {$binaryPersistenceStatus='FAIL';Write-Host ('BINARY PERSISTENCE FAIL: '+$_.Exception.Message)}
+}
+"binary_persistence=$binaryPersistenceStatus" | Add-Content 'logs/test-mode.txt'
+Write-Host "BINARY PERSISTENCE $binaryPersistenceStatus"
 $recoveryStatus='SKIPPED'
 if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     try {
@@ -1090,4 +1099,4 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
 Write-Host "RECOVERY $recoveryStatus"
 ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
 Write-Host ("SMOKE TOTAL: {0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds)
-if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }
+if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }

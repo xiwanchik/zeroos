@@ -664,9 +664,9 @@ impl UserFiles {
     fn index(&self,id:u64)->Option<usize>{self.slots.iter().position(|f|f.is_some_and(|f|f.id==id))}
 }
 // Only the explicitly admitted diagnostic task owns this bounded command plan.
-struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool}
+struct MutationPlan {steps:[u8;18],len:usize,data:[u8;24],copy_data:[u8;1024],copy_len:usize,copy_initial_len:usize,copy_src:[u8;24],copy_src_len:usize,copy_dst:[u8;24],copy_dst_len:usize,consumed:bool,committed:bool,binary:bool}
 impl MutationPlan {
-    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false}}
+    const fn new()->Self{Self{steps:[0;18],len:0,data:[0;24],copy_data:[0;1024],copy_len:0,copy_initial_len:0,copy_src:[0;24],copy_src_len:0,copy_dst:[0;24],copy_dst_len:0,consumed:false,committed:false,binary:false}}
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
     blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, exit_status: Option<u64>,
@@ -787,11 +787,38 @@ fn serve_file_request(space:&paging::UserSpace,files:&mut UserFiles,ptr:u64,stor
 // Dedicated diagnostic capability: an exact fixture namespace transaction.
 // Copy both the request and its data through the task-owned stack alias.
 // No raw LBA, writable mount, or mutation privilege for ordinary file probes.
+// Separate capability, admitted only for the diagnostic binary ELF. The
+// fixed destination is not an arbitrary write path. Retain bytes from two
+// user snapshots; the commit request carries no data or user pointer.
+fn serve_binary_mutation(space:&paging::UserSpace,plan:&mut MutationPlan,raw:&[u8;64],storage:&mut crate::nvme::Runtime)->i64{
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    const PATH:&[u8]=b"/ext2/work/saved.bin";
+    let op=word(0);
+    if word(8)!=0 || word(32)!=PATH.len() as u64 || &raw[40..40+PATH.len()]!=PATH{return -22;}
+    if op==7{
+        if plan.len!=2 || word(16)!=0 || word(24)!=0{return -22;}
+        plan.consumed=true;
+        if !storage.ext2_binary_mutation(&plan.copy_data[..plan.copy_len],plan.copy_initial_len){return -5;}
+        plan.committed=true;return plan.copy_len as i64;
+    }
+    let count=word(24);
+    let offset=match (op,plan.len){
+        (9,0) if (1..=511).contains(&count)=>0,
+        (16,1) if count!=0 && count<=512-plan.copy_len as u64=>plan.copy_len,
+        (9|16,_)=>return -22,_=>return -38,
+    };
+    let Some(source)=file_stack_alias(space,word(16),count) else{return -14;};
+    let end=offset+count as usize;
+    for (i,b) in plan.copy_data[offset..end].iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    if op==9{plan.copy_initial_len=end;}
+    plan.copy_len=end;plan.len+=1;0
+}
 fn serve_mutation_request(space:&paging::UserSpace,plan:&mut MutationPlan,ptr:u64,storage:&mut crate::nvme::Runtime)->i64 {
     if plan.consumed {return -1;}
     let Some(source)=file_stack_alias(space,ptr,64) else {return -14;};
     let mut raw=[0u8;64];
     for (i,b) in raw.iter_mut().enumerate(){*b=unsafe {read_volatile((source+i as u64) as *const u8)};}
+    if plan.binary{return serve_binary_mutation(space,plan,&raw,storage);}
     let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
     const PATH:&[u8]=b"/ext2/work/saved.bin";
     const PAYLOAD:&[u8]=b"ZeroOS lifecycle payload";
@@ -1069,6 +1096,14 @@ impl TaskTable {
         let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_mutation.elf"))?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
         t.file_probe=true;t.file_mutation=Some(MutationPlan::new());Some(pid)
+    }
+    pub(crate) fn spawn_file_mutation_binary(&mut self,frames:&mut crate::allocator::Frames)->Option<u64> {
+        self.guard();
+        if self.slots.iter().any(Option::is_some){return None;}
+        let pid=self.spawn_runtime_elf(frames,include_bytes!("../apps/file_mutation_binary.elf"))?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        let mut plan=MutationPlan::new();plan.binary=true;
+        t.file_probe=true;t.file_mutation=Some(plan);Some(pid)
     }
     // Two actual BSP jobs, each with a fresh private address space and
     // descriptor table. Admission is atomic from the scheduler's perspective.
