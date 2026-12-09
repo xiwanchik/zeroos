@@ -132,7 +132,13 @@ const GAP:u64=110976;
 pub(super) fn allowed(lba:u64)->bool{
     fixture_life_write_allowed(lba) || (GAP..GAP+END-PART).contains(&lba)
 }
-struct Volume<'a,Bk>{disk:&'a mut Device<Bk>,reject_only:bool,writes:u32,flushes:u32}
+// Separate diagnostic authority for a complete admitted ext2 partition.
+// The legacy eleven-sector target remains exactly unchanged.
+pub(super) fn workspace_allowed(lba:u64)->bool{
+    (NVME_EXT2_FIRST..NVME_EXT2_FIRST+PART).contains(&lba)
+        || (GAP..GAP+END-PART).contains(&lba)
+}
+struct Volume<'a,Bk>{disk:&'a mut Device<Bk>,workspace:bool,reject_only:bool,writes:u32,flushes:u32}
 impl<Bk:Backend> Backend for Volume<'_,Bk>{
     fn geometry(&self)->Geometry{let mut g=self.disk.geometry();g.blocks=END;g}
     fn read_raw(&mut self,lba:u64,n:u32,dst:&mut [u8])->Result<(),BlockError>{
@@ -145,7 +151,8 @@ impl<Bk:Backend> Backend for Volume<'_,Bk>{
 impl<Bk:crate::block::WriteBackend> crate::block::WriteBackend for Volume<'_,Bk>{
     fn write_raw(&mut self,lba:u64,n:u32,src:&[u8])->Result<(),BlockError>{
         let physical=if lba<PART{NVME_EXT2_FIRST+lba}else if lba<END{GAP+lba-PART}else{return Err(BlockError::Range);};
-        if self.reject_only || n!=1 || !allowed(physical){return Err(BlockError::Range);}
+        let permitted=if self.workspace{workspace_allowed(physical)}else{allowed(physical)};
+        if self.reject_only || n!=1 || !permitted{return Err(BlockError::Range);}
         self.disk.write_blocks(physical,n,src)?;self.writes+=1;Ok(())
     }
     fn flush_raw(&mut self)->Result<(),BlockError>{
@@ -158,7 +165,7 @@ pub(super) fn commit<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,stage:&
     if stage.aborted{return Err(Error::Format);}
     // Caller has already verified the full fixture and both GPT tables.
     // Require a virgin journal area; never overwrite an active/unknown record.
-    let mut volume=Device::new(Volume{disk,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let mut volume=Device::new(Volume{disk,workspace:false,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
     virgin(&mut volume)?;
     let h=prepare(&mut volume,&stage.pages[..stage.len])?;
     serial::line("ZEROOS_P3_EXT2_BINARY_JOURNAL_PREPARED");
@@ -206,7 +213,7 @@ pub(super) fn cold_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,n:usi
     for (i,b) in data[..193].iter_mut().enumerate(){*b=7u8.wrapping_add((i as u8).wrapping_mul(29));}
     for (i,b) in data[193..].iter_mut().enumerate(){*b=203u8.wrapping_add((i as u8).wrapping_mul(17));}
     let mut stage=Scratch::new(STAGE_SECTORS);lifecycle_stage_binary(&mut stage,&data,193)?;
-    let mut volume=Device::new(Volume{disk,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let mut volume=Device::new(Volume{disk,workspace:false,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
     virgin(&mut volume)?;
     let h=prepare(&mut volume,&stage.pages[..stage.len])?;
     if count(&h)!=11{return Err(Error::Format);}
@@ -220,7 +227,7 @@ pub(super) fn cold_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,n:usi
 #[inline(never)]
 pub(super) fn cold_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject:bool)->Result<(),Error>{
     intent_nvme_admit(disk)?;
-    let mut volume=Device::new(Volume{disk,reject_only:reject,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let mut volume=Device::new(Volume{disk,workspace:false,reject_only:reject,writes:0,flushes:0}).map_err(|_|Error::Io)?;
     // Reject even a structurally valid but out-of-scope journal before
     // touching any ext2 or journal sector. Negative mode cannot write.
     let result=physical_record(&mut volume).and_then(|_|recover(&mut volume));
@@ -234,6 +241,113 @@ pub(super) fn cold_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,r
     if adapter.writes!=writes || adapter.flushes!=3{return Err(Error::Format);}
     serial::write("ZEROOS_P3_SECTOR_COLD_RECOVER BEFORE=");serial::number(before as u64);
     serial::write(" AFTER=");serial::number(after as u64);serial::write(" WRITES=");serial::number(writes as u64);serial::line(" FLUSHES=3");Ok(())
+}
+// Read-only reconstruction of either journal endpoint. The recovery
+// operation must never mount a partially updated namespace directly.
+struct Endpoint<'a,Bk>{volume:&'a mut Device<Bk>,header:&'a Header,new:bool}
+impl<Bk:Backend> Backend for Endpoint<'_,Bk>{
+    fn geometry(&self)->Geometry{Geometry{blocks:PART,block_bytes:512,max_transfer:2}}
+    fn read_raw(&mut self,lba:u64,n:u32,dst:&mut [u8])->Result<(),BlockError>{
+        if n==0 || n>2 || lba>=PART || u64::from(n)>PART-lba || dst.len()!=n as usize*512{return Err(BlockError::Range);}
+        self.volume.read_blocks(lba,n,dst)?;
+        let mut row=[0;1024];
+        for i in 0..count(self.header){
+            let at=entry(self.header,i).0;
+            if at>=lba && at-lba<u64::from(n){
+                pair(self.volume,self.header,i,&mut row).map_err(|_|BlockError::Io)?;
+                let k=(at-lba) as usize*512;
+                let start=if self.new{512}else{0};
+                dst[k..k+512].copy_from_slice(&row[start..start+512]);
+            }
+        }Ok(())
+    }
+}
+#[inline(never)]
+fn audit_endpoint<Bk:Backend>(volume:&mut Device<Bk>,h:&Header,new:bool)->Result<(),Error>{
+    let mut view=Device::new(Endpoint{volume,header:h,new}).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut view)?;
+    fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
+    Ok(())
+}
+#[inline(never)]
+fn workspace_inspect<Bk:Backend>(volume:&mut Device<Bk>)->Result<(Header,u32),Error>{
+    let (h,mask)=inspect(volume)?.ok_or(Error::Format)?;
+    // Unused journal sectors must remain zero. Do not silently clear an
+    // unknown trailing record, even when the published prefix is valid.
+    let mut tail=[0;512];
+    for lba in PART+1+2*count(&h) as u64..END{
+        get(volume,lba,&mut tail)?;
+        if tail!=[0;512]{return Err(Error::Format);}
+    }
+    // All physical journal targets are relative to the admitted partition.
+    // Reject malformed endpoints before any recovery write or flush.
+    serial::line("ZEROOS_P3_WORKSPACE_CLASSIFIED");
+    audit_endpoint(volume,&h,false)?;
+    serial::line("ZEROOS_P3_WORKSPACE_OLD_AUDIT_OK");
+    audit_endpoint(volume,&h,true)?;
+    serial::line("ZEROOS_P3_WORKSPACE_NEW_AUDIT_OK");
+    Ok((h,mask))
+}
+#[inline(never)]
+pub(super) fn workspace_cut<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,n:usize)->Result<(),Error>{
+    if !matches!(n,0|1|3){return Err(Error::Unsupported);}
+    intent_nvme_admit(disk)?;
+    // First admission must prove a known persisted prior transaction, not
+    // just a plausible ext2 superblock. Subsequent recovery reads only
+    // the record and does not regenerate the prior transaction.
+    reopen_fixture_binary_cold(disk)?;
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let stage={
+        let mut stage=Scratch::with_source(crate::gpt::volume(disk,part).map_err(|_|Error::Io)?.into_inner(),STAGE_SECTORS)?;
+        stage.apply_mutation(crate::vfs::Mutation::Rename("work/saved.bin","work/other.bin"))?;
+        stage.apply_mutation(crate::vfs::Mutation::Write("hello.bin",4090,&[0x5a;12]))?;
+        let mut n=0;let mut old=[0;512];
+        for i in 0..stage.len{
+            let page=stage.pages[i];stage.source.read_raw(page.lba,1,&mut old).map_err(|_|Error::Io)?;
+            if page.bytes==old{continue;}
+            if page.lba>=PART{return Err(Error::Format);}
+            stage.pages[n]=page;n+=1;
+        }
+        if n!=3 || stage.aborted || stage.pages[..n].iter().filter(|p|!fixture_life_write_allowed(NVME_EXT2_FIRST+p.lba)).count()!=2{return Err(Error::Format);}
+        Scratch{source:DoubleFixture{fault:0},pages:stage.pages,len:n,limit:STAGE_SECTORS,aborted:false}
+    };
+    let guard=[0;512];
+    // The widened target is still strictly partition+reserved journal:
+    // neither GPT, neighbouring filesystems nor old journal is writable.
+    for lba in [0,1,8128,8190,GAP-1,GAP+END-PART,NVME_EXT2_FIRST-1,NVME_EXT2_FIRST+PART,crate::nvme::BLOCKS-1]{
+        if disk.write_blocks(lba,1,&guard)!=Err(BlockError::Range){return Err(Error::Io);}
+    }
+    let mut volume=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    virgin(&mut volume)?;
+    let h=prepare(&mut volume,&stage.pages[..stage.len])?;
+    if workspace_inspect(&mut volume)?!=(h,0){return Err(Error::Format);}
+    serial::line("ZEROOS_P3_WORKSPACE_PREPARED RECORDS=3 EXPANDED=2");
+    apply_prefix(&mut volume,&h,n)?;
+    let v=volume.into_inner();
+    if v.writes!=7+n as u32 || v.flushes!=2{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_WORKSPACE_CUT MASK=");serial::number(((1u32<<n)-1) as u64);
+    serial::write(" WRITES=");serial::number(v.writes as u64);serial::line(" FLUSHES=2");Ok(())
+}
+#[inline(never)]
+pub(super) fn workspace_recover<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,reject:bool)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut volume=Device::new(Volume{disk,workspace:true,reject_only:reject,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let result=workspace_inspect(&mut volume).and_then(|_|recover(&mut volume));
+    let v=volume.into_inner();
+    if reject{
+        if result!=Err(Error::Format) || v.writes!=0 || v.flushes!=0{return Err(Error::Format);}
+        serial::line("ZEROOS_P3_WORKSPACE_REJECT WRITES=0 FLUSHES=0");return Ok(());
+    }
+    let (before,after,n)=result?.ok_or(Error::Format)?;
+    // The test scenario uses three records, but recovery must account for
+    // every valid bounded mask, not special-case its diagnostic cut points.
+    if !(1..=COUNT).contains(&n) || before&!full(n)!=0{return Err(Error::Format);}
+    let expected_after=if before==full(n){before}else{0};
+    let writes=1+2*n as u32+if before!=expected_after{before.count_ones()}else{0};
+    if after!=expected_after || v.writes!=writes || v.flushes!=3{return Err(Error::Format);}
+    serial::write("ZEROOS_P3_WORKSPACE_RECOVER BEFORE=");serial::number(before as u64);
+    serial::write(" AFTER=");serial::number(after as u64);serial::write(" WRITES=");serial::number(writes as u64);
+    serial::line(" FLUSHES=3");Ok(())
 }
 // Sector-accurate fault model: two actual changed sectors from the ext2
 // overwrite path, outside the old lifecycle allowlist. No physical writes.

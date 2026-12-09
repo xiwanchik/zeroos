@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -43,6 +43,11 @@ fn command(line: &[u8]) -> Command {
     else if line.eq_ignore_ascii_case(b"persistsectornew") { Command::PersistSectorNew }
     else if line.eq_ignore_ascii_case(b"persistsectorrecover") { Command::PersistSectorRecover }
     else if line.eq_ignore_ascii_case(b"persistsectorreject") { Command::PersistSectorReject }
+    else if line.eq_ignore_ascii_case(b"persistworkold") { Command::PersistWorkOld }
+    else if line.eq_ignore_ascii_case(b"persistworkcut") { Command::PersistWorkCut }
+    else if line.eq_ignore_ascii_case(b"persistworknew") { Command::PersistWorkNew }
+    else if line.eq_ignore_ascii_case(b"persistworkrecover") { Command::PersistWorkRecover }
+    else if line.eq_ignore_ascii_case(b"persistworkreject") { Command::PersistWorkReject }
     else if line.eq_ignore_ascii_case(b"persistcut") { Command::PersistCut }
     else if line.eq_ignore_ascii_case(b"persistcutone") { Command::PersistCutOne }
     else if line.eq_ignore_ascii_case(b"persistcutten") { Command::PersistCutTen }
@@ -794,6 +799,19 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             let reject=cmd==Command::PersistIntentReject;
                             if !storage.ext2_intent_rollback(reject){serial::line("EXT2_INTENT_ROLLBACK_SELF_TEST_FAILED");crate::halt();}
                             serial::line(if reject{"ZEROOS_P3_EXT2_INTENT_REJECT_READY"}else{"ZEROOS_P3_EXT2_INTENT_ROLLBACK_READY"});crate::halt();
+                        }
+                    }
+                    Command::PersistWorkOld | Command::PersistWorkCut | Command::PersistWorkNew | Command::PersistWorkRecover | Command::PersistWorkReject => {
+                        if !diagnostic || storage.async_active() || smp_probe.active() || tasks.ap_runtime_busy() || tasks.list().next().is_some(){
+                            console.line("Workspace journal probe requires diagnostic boot and idle storage/tasks.");
+                        }else if matches!(cmd,Command::PersistWorkOld|Command::PersistWorkCut|Command::PersistWorkNew){
+                            let count=match cmd{Command::PersistWorkOld=>0,Command::PersistWorkNew=>3,_=>1};
+                            if !storage.ext2_workspace_cut(count){serial::line("WORKSPACE_CUT_SELF_TEST_FAILED");crate::halt();}
+                            serial::line("ZEROOS_P3_WORKSPACE_CUT_READY");crate::halt();
+                        }else{
+                            let reject=cmd==Command::PersistWorkReject;
+                            if !storage.ext2_workspace_recover(reject){serial::line("WORKSPACE_RECOVERY_SELF_TEST_FAILED");crate::halt();}
+                            serial::line(if reject{"ZEROOS_P3_WORKSPACE_REJECT_READY"}else{"ZEROOS_P3_WORKSPACE_RECOVER_READY"});crate::halt();
                         }
                     }
                     Command::PersistSectorOld | Command::PersistSectorCut | Command::PersistSectorNew | Command::PersistSectorRecover | Command::PersistSectorReject => {

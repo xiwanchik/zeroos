@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal) {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -624,6 +624,26 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 if ($BinaryPersistence -or $BatchPersistence){Send-Keys @('p','e','r','s','i','s','t','b','i','n','a','r','y','r','e','a','d','ret')}
                 else {Send-Keys @('p','e','r','s','i','s','t','r','e','a','d','ret')}
                 Wait-Guest 'ZEROOS_P3_EXT2_PERSIST_READ_OK'
+            } elseif ($WorkspaceJournal) {
+                if ($PersistencePhase -eq 'cut'){
+                    $keys=@('p','e','r','s','i','s','t','w','o','r','k')
+                    switch($RecoveryCutWrites){
+                        0 {$keys+=@('o','l','d')}
+                        1 {$keys+=@('c','u','t')}
+                        3 {$keys+=@('n','e','w')}
+                        default {throw 'Invalid workspace cut'}
+                    }
+                    Send-Keys ($keys+@('ret'))
+                    Wait-Guest 'ZEROOS_P3_WORKSPACE_CUT_READY'
+                    End-Stage 'workspace_cut'
+                    return # NO QMP quit.
+                }elseif ($PersistencePhase -eq 'recover'){
+                    Send-Keys @('p','e','r','s','i','s','t','w','o','r','k','r','e','c','o','v','e','r','ret')
+                    Wait-Guest 'ZEROOS_P3_WORKSPACE_RECOVER_READY'
+                }elseif ($PersistencePhase -eq 'reject'){
+                    Send-Keys @('p','e','r','s','i','s','t','w','o','r','k','r','e','j','e','c','t','ret')
+                    Wait-Guest 'ZEROOS_P3_WORKSPACE_REJECT_READY'
+                }else{throw 'Invalid workspace phase'}
             } elseif ($SectorJournal) {
                 if ($PersistencePhase -eq 'cut'){
                     $keys=@('p','e','r','s','i','s','t','s','e','c','t','o','r')

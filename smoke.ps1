@@ -82,6 +82,8 @@ $lane1={
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -RejectCorruption
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -BinaryIntent -RejectCorruption
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 0 -WorkspaceJournal
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal
 }
 $lane2={
     param($pair,$pin,$efiHash,$Timeout)
@@ -93,10 +95,12 @@ $lane2={
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 11 -SectorJournal
     Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 5 -SectorJournal -RejectCorruption
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 3 -WorkspaceJournal
+    Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal -RejectCorruption
 }
 
-$recoveryCases1=@('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject')
-$recoveryCases2=@('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject')
+$recoveryCases1=@('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-workspace-old','recovery-workspace')
+$recoveryCases2=@('recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector-old','recovery-sector','recovery-sector-new','recovery-sector-reject','recovery-workspace-new','recovery-workspace-reject')
 if ($QualificationShard -in @('Recovery1','Recovery2')){
     # One VM at a time on an isolated runner. Never count this as a full matrix.
     $lane=if ($QualificationShard -eq 'Recovery1'){$lane1}else{$lane2}
@@ -1155,7 +1159,7 @@ if ($QualificationShard -eq 'Matrix'){
     return
 }
 $recoveryStatus='SKIPPED'
-foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')){
+foreach ($case in @('recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject')){
     Remove-Item -LiteralPath "logs/$case-result.txt" -ErrorAction SilentlyContinue
     foreach ($phase in @('cut','recover','reject')){foreach ($suffix in @('serial.log','stderr.log','stdout.log','xstate.log')){Remove-Item -LiteralPath "logs/$case-$phase.$suffix" -ErrorAction SilentlyContinue}}
 }
@@ -1196,7 +1200,7 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
             & $lane1 $pair $pin $efiHash $Timeout
             & $lane2 $pair $pin $efiHash $Timeout
         }
-        foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject')){
+        foreach ($case in @('recovery-1','recovery-3','recovery','recovery-10','recovery-repeat','recovery-reject','recovery-binary','recovery-binary-reject','recovery-binary-old','recovery-binary-new','recovery-binary-header','recovery-binary-data','recovery-sector','recovery-sector-old','recovery-sector-new','recovery-sector-reject','recovery-workspace-old','recovery-workspace','recovery-workspace-new','recovery-workspace-reject')){
             if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery $case not PASS"}
         }
         ("recovery_wall={0:F2}s" -f $recoveryClock.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'

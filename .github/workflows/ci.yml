@@ -286,6 +286,9 @@ jobs:
             $phases=if ($case -in @('recovery-binary-header','recovery-binary-data','recovery-sector-reject')){@('cut','reject')}else{@('cut','recover')}
             Assert-Report $second $case $phases
           }
+          foreach($case in @('recovery-workspace-old','recovery-workspace')){Assert-Report $first $case @('cut','recover')}
+          Assert-Report $second 'recovery-workspace-new' @('cut','recover')
+          Assert-Report $second 'recovery-workspace-reject' @('cut','reject')
           New-Item -ItemType Directory -Force logs | Out-Null
           Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
           foreach($shard in @('Recovery1','Recovery2')){
@@ -295,7 +298,7 @@ jobs:
               Copy-Item -LiteralPath $file.FullName -Destination logs
             }
           }
-          if (@(Get-ChildItem -LiteralPath logs -Filter 'recovery-*-result.txt' -File).Count -ne 15 -or -not (Test-Path -LiteralPath logs/recovery-result.txt)){throw 'Recovery report count mismatch'}
+          if (@(Get-ChildItem -LiteralPath logs -Filter 'recovery-*-result.txt' -File).Count -ne 19 -or -not (Test-Path -LiteralPath logs/recovery-result.txt)){throw 'Recovery report count mismatch'}
           foreach($shard in $shards){
             $dir="$prefix-$shard"
             foreach($name in @('CI_HOST_ENV.txt','CI_SOURCE_COMMIT.txt','CI_PREPARED.json','boot-environment.json','test-mode.txt','test-timing.txt','stage-timing.txt')){
@@ -305,8 +308,8 @@ jobs:
           # Aggregation is explicit: do not present summed shard times as wall time.
           $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
           @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
-          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=16/16','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
-          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 16 recovery cases'
+          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=20/20','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 20 recovery cases'
       - uses: actions/upload-artifact@v4
         if: success()
         with:

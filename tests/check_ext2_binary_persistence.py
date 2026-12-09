@@ -407,11 +407,11 @@ def batch_contract():
     assert 'shard: [Matrix, Recovery1, Recovery2]' in ci and 'fail-fast: false' in ci
     assert 'needs: [windows-prepare, windows-shards]' in ci and 'ZEROOS_SERIAL_RECOVERY:' in ci
     assert 'Prepared artifact digest mismatch' in ci and 'Different prepared binary across FULL shards' in ci
-    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=16/16' in ci
+    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=20/20' in ci
     assert 'Duplicate recovery evidence' in ci and 'Recovery report count mismatch' in ci
     # Distinct exact case lists, matching the complete old recovery gate.
     groups=[re.findall(r"'(recovery[^']*)'",s.split('$recoveryCases'+str(i)+'=@(',1)[1].split(')',1)[0]) for i in (1,2)]
-    assert len(groups[0])==len(groups[1])==8 and len(set(groups[0]+groups[1]))==16
+    assert len(groups[0])==len(groups[1])==10 and len(set(groups[0]+groups[1]))==20
     assert '30000+1000*[int]$lane' in ps and 'Get-ZeroRecoveryPort' in ps
     assert '[switch]$BatchPersistence' in q and 'persistbatchwrite' in (ROOT/'src/terminal.rs').read_text()
     print('PASS: independently rebuilt CPL3 batch client, actual request payload, full preflight and host coverage contracts (static)')
@@ -459,4 +459,82 @@ def repeat_contract():
     assert '-RuntimeOnly:$PreparedEfi' in (ROOT/'start.ps1').read_text()
     assert 'if (-not $RuntimeOnly)' in (ROOT/'setup.ps1').read_text()
     print('PASS: independent repeat client, exact intermediate sector deltas, sequence/handle rules and three-boot integration (static)')
-if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract()
+def workspace_contract():
+    # Build the prior endpoint independently, then derive the new bytes
+    # from actual ext2 direct block pointers, not guest output.
+    base=BASE.read_bytes();old,_=model();prior=bytearray(old);data=payload()
+    struct.pack_into('<I',prior,4*4096+14*128+4,len(data))
+    prior[255*4096:256*4096]=data.ljust(4096,b'\0')
+    new=bytearray(prior);ino=4*4096+10*128
+    assert struct.unpack_from('<I',prior,ino+4)[0]==5000
+    for pos in range(4090,4102):
+        block=struct.unpack_from('<I',prior,ino+40+4*(pos//4096))[0]
+        assert 0<block<256
+        new[block*4096+pos%4096]=0x5a
+    at=254*4096+32;assert prior[at:at+9]==b'saved.bin';new[at:at+9]=b'other.bin'
+    changes=[i for i in range(2048) if prior[i*512:(i+1)*512]!=new[i*512:(i+1)*512]]
+    legacy={i for i in range(2048) if base[i*512:(i+1)*512]!=prior[i*512:(i+1)*512]}
+    assert len(changes)==3 and len(set(changes)-legacy)==2 and 2032 in changes
+    for endpoint in (prior,new):
+        with tempfile.TemporaryDirectory() as td:
+            img=Path(td)/'workspace.img';img.write_bytes(endpoint)
+            subprocess.run(['e2fsck','-fn',str(img)],check=True);assert img.read_bytes()==endpoint
+    raw=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes());start=143872*512;gap=110976*512
+    seeded=bytearray(raw);seeded[start:start+len(prior)]=prior
+    assert sha(seeded)==json.loads((ROOT/'tests/ext2-binary-persistence-expected.json').read_text())['result_disk_sha256']
+    h=bytearray(512);h[:8]=b'ZOSSECJ1';struct.pack_into('<H2xII',h,8,3,zlib.crc32(prior),zlib.crc32(new));body=bytearray()
+    for i,lba in enumerate(changes):
+        at=lba*512;a=prior[at:at+512];b=new[at:at+512]
+        struct.pack_into('<III',h,20+12*i,lba,zlib.crc32(a),zlib.crc32(b));body+=a+b
+    struct.pack_into('<I',h,508,zlib.crc32(h[:508]))
+    for n in (0,1,3):
+        cut=bytearray(seeded);cut[gap:gap+512]=h;cut[gap+512:gap+512+len(body)]=body
+        for lba in changes[:n]:at=start+lba*512;cut[at:at+512]=new[lba*512:(lba+1)*512]
+        assert cut[:gap]==raw[:gap] and cut[gap+65*512:start]==raw[gap+65*512:start] and cut[start+len(prior):]==raw[start+len(prior):]
+        print(f'PASS: workspace repeat cut {n} SHA256={sha(cut)}')
+        if n==1:
+            # Forge a structurally invalid new endpoint with valid CRCs.
+            corrupt=bytearray(cut);invalid=bytearray(new)
+            off=2032*512;assert struct.unpack_from('<H',invalid,off+28)[0]!=0
+            invalid[off+28:off+30]=bytes(2)
+            k=changes.index(2032);bad_header=bytearray(h);bad_body=bytearray(body)
+            bad_body[1024*k+512:1024*(k+1)]=invalid[off:off+512]
+            struct.pack_into('<I',bad_header,16,zlib.crc32(invalid))
+            struct.pack_into('<I',bad_header,28+12*k,zlib.crc32(invalid[off:off+512]))
+            struct.pack_into('<I',bad_header,508,zlib.crc32(bad_header[:508]))
+            corrupt[gap:gap+512]=bad_header;corrupt[gap+512:gap+512+len(bad_body)]=bad_body
+            old_rebuild=bytearray(corrupt[start:start+len(prior)]);new_rebuild=bytearray(old_rebuild)
+            for i,lba in enumerate(changes):
+                o=lba*512;a,b=bad_body[1024*i:1024*i+512],bad_body[1024*i+512:1024*i+1024]
+                assert (zlib.crc32(a),zlib.crc32(b))==struct.unpack_from('<II',bad_header,24+12*i)
+                assert old_rebuild[o:o+512] in (a,b)
+                old_rebuild[o:o+512]=a;new_rebuild[o:o+512]=b
+            assert old_rebuild==prior and new_rebuild==invalid
+            assert struct.unpack_from('<II',bad_header,12)==(zlib.crc32(prior),zlib.crc32(invalid))
+            assert struct.unpack_from('<I',bad_header,508)[0]==zlib.crc32(bad_header[:508])
+            with tempfile.TemporaryDirectory() as td:
+                img=Path(td)/'invalid.img';img.write_bytes(invalid)
+                assert subprocess.run(['e2fsck','-fn',str(img)]).returncode!=0 and img.read_bytes()==invalid
+            print('PASS: workspace CRC-valid invalid endpoint SHA256='+sha(corrupt))
+        cut[gap:gap+65*512]=bytes(65*512);cut[start:start+len(prior)]=new if n==3 else prior
+        assert cut==seeded if n!=3 else cut[start:start+len(prior)]==new
+    j=(ROOT/'src/ext2_journal.rs').read_text();p=(ROOT/'persistence.ps1').read_text();s=(ROOT/'smoke.ps1').read_text();n=(ROOT/'src/nvme.rs').read_text()
+    assert 'audit_endpoint(volume,&h,false)?' in j and 'audit_endpoint(volume,&h,true)?' in j
+    assert 'for lba in PART+1+2*count(&h) as u64..END' in j and 'if tail!=[0;512]' in j
+    assert 'let expected_after=if before==full(n){before}else{0}' in j
+    assert 'before.count_ones()' in j and 'after!=expected_after || v.writes!=writes || v.flushes!=3' in j
+    for n in range(1,33):
+        all_bits=(1<<n)-1
+        for mask in {0,1,all_bits>>1,all_bits}:
+            after=mask if mask==all_bits else 0
+            restored=(mask^after).bit_count()
+            assert 1+2*n+restored==1+2*n+(mask.bit_count() if mask!=all_bits else 0)
+    assert 'workspace_inspect(&mut volume).and_then(|_|recover(&mut volume))' in j and 'workspace:true,reject_only:reject' in j
+    assert '(NVME_EXT2_FIRST..NVME_EXT2_FIRST+PART).contains(&lba)' in j and 'self.write_target==EXT2_WORKSPACE_TARGET{crate::ext2::fixture_workspace_write_allowed(lba)}' in n
+    assert 'New-ZeroWorkspaceSpec $bytes $start $spec' in p and 'New-ZeroSectorJournalOracle $bytes $spec $start 3' in p
+    assert 'New-ZeroWorkspaceRejection $bytes $spec' in p and 'host_journal_corruption=crc_valid_invalid_directory' in p
+    assert 'ZEROOS_P3_WORKSPACE_CLASSIFIED' in j and 'ZEROOS_P3_WORKSPACE_OLD_AUDIT_OK' in j and 'ZEROOS_P3_WORKSPACE_NEW_AUDIT_OK' in j
+    for i in (0,1,3):assert f'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout {i} -WorkspaceJournal' in s
+    assert 'Invoke-ZeroRecoveryTest $pair $pin $efiHash $Timeout 1 -WorkspaceJournal -RejectCorruption' in s
+    print('PASS: independent expanded partition scope and prior-endpoint recovery model')
+if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract()
