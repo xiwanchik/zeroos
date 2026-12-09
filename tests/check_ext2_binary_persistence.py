@@ -41,8 +41,12 @@ def static():
     assert 'file_stack_alias(space,word(16),count)' in h and 'plan.copy_data[offset..end].iter_mut()' in h
     assert 'if plan.len!=2 || word(16)!=0 || word(24)!=0' in h and 'plan.consumed=true' in h
     assert 'PAYLOAD' not in h and 'plan.copy_data[..plan.copy_len]' in h
-    assert 'self.stage_direct_inner(source,initial_len as u64,&data[initial_len..])?' in l
-    assert 'self.life_copy("copy-source.bin",2,"copy-target.bin")?' in l and 'self.life_move_file(2,"copy-target.bin",dir,"saved.bin")?!=target' in l
+    binary=l.split('fn life_binary_sequence(',1)[1].split('fn life_sequence(',1)[0]
+    assert 'self.apply_mutation(Mutation::Write("copy-source.bin",initial_len as u64,&data[initial_len..]))?!=source' in binary
+    assert 'self.apply_mutation(Mutation::Copy("copy-source.bin","copy-target.bin"))?' in binary and 'self.apply_mutation(Mutation::Rename("copy-target.bin","work/saved.bin"))?!=target' in binary
+    common=l.split('fn apply_mutation_inner(',1)[1].split('pub(super) fn life_transaction(',1)[0]
+    assert 'self.stage_direct_inner(ino,offset,data)?' in common and 'self.life_copy(src,p,n)' in common and 'self.life_move_file(p,a,q,b)' in common
+    assert 'self.mutation_inode(path)?' in common and 'self.mutation_parent(dst)?' in common
     assert 'write_lifecycle_stage(disk,&stage)' in e and 'verify_lifecycle_disk(disk,part,&stage,payload)' in e
     stage=e.split('fn lifecycle_stage_binary(',1)[1].split('pub(crate) fn commit_fixture_binary',1)[0]
     assert 'Device::new(&mut *stage)' in stage and 'dev.read_blocks(2040,1,&mut actual)' in stage

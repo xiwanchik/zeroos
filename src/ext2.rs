@@ -327,6 +327,11 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
         self.scan_dir(2,2,&root,|name,n,mode|mode==0x8000 && visit(name,n))
     }
     fn lookup(&mut self,name:&str)->Result<Inode,Error>{
+        let (_,inode)=self.lookup_entry(name)?;
+        if inode.mode!=0x8000{return Err(Error::Unsupported);}
+        Ok(inode)
+    }
+    fn lookup_entry(&mut self,name:&str)->Result<(u32,Inode),Error>{
         if !crate::vfs::valid_relative(name){return Err(Error::Path);}
         let mut dirs=[0u32;4];let mut dir_blocks=[0u32;4*MAX_DIR_BLOCKS];let mut seen_blocks=0usize;let mut dir=2;let mut parent=2;
         let mut parts=name.split('/').peekable();let mut depth=0;
@@ -337,7 +342,7 @@ impl<'a,Bk:Backend> Ext2<'a,Bk>{
             if duplicate{return Err(Error::Format);}
             let n=selected.ok_or(Error::Missing)?;let inode=self.inode(n)?;
             if dirs[..depth].contains(&n) || inode.references(&dir_blocks[..seen_blocks]){return Err(Error::Chain);}
-            if parts.peek().is_none(){return if inode.mode==0x8000{Ok(inode)}else{Err(Error::Unsupported)};}
+            if parts.peek().is_none(){return Ok((n,inode));}
             if inode.mode!=0x4000{return Err(Error::Path);}
             parent=dir;dir=n;
         }
@@ -603,14 +608,21 @@ impl Backend for DoubleFixture{
         if off!=usize::MAX{for (j,b) in value.to_le_bytes().iter().enumerate(){if off+j>=start && off+j-start<dst.len(){dst[off+j-start]=*b;}}}Ok(())
     }
 }
-// Diagnostic-only transaction overlay. No WriteBackend, no hardware writes.
-// A failed transaction discards every staged sector; original fixture is immutable.
+// Bounded transaction overlay over an admitted read backend. No WriteBackend,
+// no hardware write authority. The caller must commit through a separate journal.
 const STAGE_SECTORS:usize=32;
 #[derive(Clone,Copy)]
 struct StagedSector {lba:u64,bytes:[u8;512]}
-struct Scratch {source:DoubleFixture,pages:[StagedSector;STAGE_SECTORS],len:usize,limit:usize}
-impl Scratch {
-    fn new(limit:usize)->Self{Self{source:DoubleFixture{fault:0},pages:[StagedSector{lba:0,bytes:[0;512]};STAGE_SECTORS],len:0,limit:limit.min(STAGE_SECTORS)}}
+struct Scratch<S=DoubleFixture> {source:S,pages:[StagedSector;STAGE_SECTORS],len:usize,limit:usize,aborted:bool}
+impl Scratch<DoubleFixture> {
+    fn new(limit:usize)->Self{Self{source:DoubleFixture{fault:0},pages:[StagedSector{lba:0,bytes:[0;512]};STAGE_SECTORS],len:0,limit:limit.min(STAGE_SECTORS),aborted:false}}
+}
+impl<S:Backend> Scratch<S> {
+    fn with_source(source:S,limit:usize)->Result<Self,Error>{
+        let g=source.geometry();
+        if g.blocks!=2048 || g.block_bytes!=512 || g.max_transfer<2{return Err(Error::Unsupported);}
+        Ok(Self{source,pages:[StagedSector{lba:0,bytes:[0;512]};STAGE_SECTORS],len:0,limit:limit.min(STAGE_SECTORS),aborted:false})
+    }
     fn patch(&mut self,mut off:u64,mut data:&[u8])->Result<(),Error>{
         if off>1048576 || data.len() as u64>1048576-off{return Err(Error::Format);}
         while !data.is_empty(){
@@ -677,7 +689,7 @@ impl Scratch {
         if fs.inode(ino)?.size!=size || fs.free_plan()?.blocks.iter().filter(|&&b|b).count()!=free as usize-added{return Err(Error::Format);}Ok(())
     }
 }
-impl Backend for &mut Scratch{
+impl<S:Backend> Backend for &mut Scratch<S>{
     fn geometry(&self)->Geometry{self.source.geometry()}
     fn read_raw(&mut self,lba:u64,count:u32,dst:&mut[u8])->Result<(),BlockError>{
         self.source.read_raw(lba,count,dst)?;
@@ -1552,7 +1564,7 @@ fn double_test()->Result<(),Error>{
     serial::line("ZEROOS_P3_EXT2_METADATA_OK CASES=6");
     allocation_probe(&mut fs)?;
     serial::line("ZEROOS_P3_EXT2_ALLOC_PLAN_OK BLOCKS=2 INODES=45");
-    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;Ok(())
+    staged_write_probe()?;serial::line("ZEROOS_P3_EXT2_STAGE_WRITE_OK BYTES=8490 BLOCK=254 ROLLBACK=1");lifecycle::probe()?;life_recovery_probe()?;binary_intent_probe()?;lifecycle::namespace_probe()?;Ok(())
 }
 pub(crate) fn self_test()->bool{
     let run=||->Result<(),Error>{

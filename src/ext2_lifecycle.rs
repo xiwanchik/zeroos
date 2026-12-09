@@ -1,6 +1,7 @@
-//! Bounded diagnostic namespace transaction on the immutable ext2 fixture.
-//! No production writable mount, raw device capability or crash-atomicity claim.
+//! Bounded namespace staging on an admitted read backend.
+//! Persistent authority is separate; no general writable mount is exposed.
 use super::*;
+use crate::vfs::Mutation;
 
 fn put16(b:&mut [u8],o:usize,v:u16){b[o..o+2].copy_from_slice(&v.to_le_bytes());}
 fn put32(b:&mut [u8],o:usize,v:u32){b[o..o+4].copy_from_slice(&v.to_le_bytes());}
@@ -47,7 +48,7 @@ struct Layout{groups:[Group;MAX_GROUPS],count:usize,bpg:u32,ipg:u32}
 impl Layout{
     fn inode(self,n:u32)->u64{let g=self.groups[((n-1)/self.ipg) as usize];u64::from(g.it)*B+u64::from((n-1)%self.ipg)*128}
 }
-impl Scratch{
+impl<S:Backend> Scratch<S>{
     fn life_read(&mut self,off:u64,buf:&mut [u8])->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;read(&mut d,off,buf)}
     fn life_layout(&mut self,parent:u32)->Result<(Layout,Inode,FreePlan),Error>{
         let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
@@ -170,6 +171,55 @@ impl Scratch{
     }
     fn life_missing(&mut self,path:&str)->Result<(),Error>{let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
         if fs.stat_file(path)!=Err(Error::Missing){return Err(Error::Format);}Ok(())}
+    // Resolve parent directories from the current staged view, not a fixed
+    // inode or a compiled path. Reject aliases, traversal and foreign mounts.
+    fn mutation_parent<'a>(&mut self,path:&'a str)->Result<(u32,&'a str),Error>{
+        if !crate::vfs::valid_relative(path){return Err(Error::Path);}
+        let Some((parent,name))=path.rsplit_once('/') else{
+            if !name_ok(path){return Err(Error::Path);}
+            return Ok((2,path));
+        };
+        if !name_ok(name){return Err(Error::Path);}
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;
+        let mut fs=Ext2::mount(&mut d)?;
+        let (ino,entry)=fs.lookup_entry(parent)?;
+        if entry.mode!=0x4000{return Err(Error::Path);}
+        Ok((ino,name))
+    }
+    fn mutation_inode(&mut self,path:&str)->Result<u32,Error>{
+        let mut d=Device::new(&mut *self).map_err(|_|Error::Io)?;
+        let mut fs=Ext2::mount(&mut d)?;
+        let (ino,entry)=fs.lookup_entry(path)?;
+        if entry.mode!=0x8000{return Err(Error::Unsupported);}
+        Ok(ino)
+    }
+    // A request failure aborts the entire uncommitted transaction, even if
+    // a lower layer had already changed several staged sectors. A poisoned
+    // transaction cannot silently resume or be committed.
+    pub(super) fn apply_mutation(&mut self,op:Mutation<'_>)->Result<u32,Error>{
+        if self.aborted{return Err(Error::Unsupported);}
+        let result=self.apply_mutation_inner(op);
+        if result.is_err(){self.len=0;self.aborted=true;}
+        result
+    }
+    fn apply_mutation_inner(&mut self,op:Mutation<'_>)->Result<u32,Error>{
+        match op{
+            Mutation::Mkdir(path)=>{let (p,n)=self.mutation_parent(path)?;self.life_create(p,n,true,&[])},
+            Mutation::Create(path,data)=>{let (p,n)=self.mutation_parent(path)?;self.life_create(p,n,false,data)},
+            Mutation::Write(path,offset,data)=>{
+                let ino=self.mutation_inode(path)?;
+                self.stage_direct_inner(ino,offset,data)?;Ok(ino)
+            },
+            Mutation::Copy(src,dst)=>{let (p,n)=self.mutation_parent(dst)?;self.life_copy(src,p,n)},
+            Mutation::Rename(src,dst)=>{
+                let (p,a)=self.mutation_parent(src)?;let (q,b)=self.mutation_parent(dst)?;
+                if p!=q{return self.life_move_file(p,a,q,b);}
+                self.life_rename(p,a,b)?;Ok(0)
+            },
+            Mutation::RemoveFile(path)=>{let (p,n)=self.mutation_parent(path)?;self.life_unlink(p,n,false)?;Ok(0)},
+            Mutation::RemoveDir(path)=>{let (p,n)=self.mutation_parent(path)?;self.life_unlink(p,n,true)?;Ok(0)},
+        }
+    }
     // The entire diagnostic is one scratch transaction. On any failure discard all
     // changes; individual operations are not exposed as independently atomic APIs.
     pub(super) fn life_transaction(&mut self)->Result<(),Error>{
@@ -188,26 +238,26 @@ impl Scratch{
     // no writable production mount. The exact initial image is checked by
     // the caller; any staged failure discards the entire scratch overlay.
     pub(super) fn life_binary_transaction(&mut self,data:&[u8],initial_len:usize)->Result<(),Error>{
-        if self.len!=0 || !(2..=512).contains(&data.len()) || initial_len==0 || initial_len>=data.len(){return Err(Error::Unsupported);}
+        if self.aborted || self.len!=0 || !(2..=512).contains(&data.len()) || initial_len==0 || initial_len>=data.len(){return Err(Error::Unsupported);}
         let result=self.life_binary_sequence(data,initial_len);
         if result.is_err(){self.len=0;}result
     }
     #[inline(never)]
     fn life_binary_sequence(&mut self,data:&[u8],initial_len:usize)->Result<(),Error>{
-        let source=self.life_create(2,"copy-source.bin",false,&data[..initial_len])?;
+        let source=self.apply_mutation(Mutation::Create("copy-source.bin",&data[..initial_len]))?;
         if source!=14{return Err(Error::Format);}
         self.life_payload("copy-source.bin",&data[..initial_len])?;
         let before=self.life_check()?;
-        self.stage_direct_inner(source,initial_len as u64,&data[initial_len..])?;
+        if self.apply_mutation(Mutation::Write("copy-source.bin",initial_len as u64,&data[initial_len..]))?!=source{return Err(Error::Format);}
         if self.life_check()?!=before{return Err(Error::Format);}
         self.life_payload("copy-source.bin",data)?;
-        let target=self.life_copy("copy-source.bin",2,"copy-target.bin")?;
+        let target=self.apply_mutation(Mutation::Copy("copy-source.bin","copy-target.bin"))?;
         if target!=15{return Err(Error::Format);}
         self.life_payload("copy-target.bin",data)?;
-        self.life_unlink(2,"copy-source.bin",false)?;
+        self.apply_mutation(Mutation::RemoveFile("copy-source.bin"))?;
         self.life_missing("copy-source.bin")?;self.life_payload("copy-target.bin",data)?;
-        let dir=self.life_create(2,"work",true,&[])?;
-        if dir!=source || self.life_move_file(2,"copy-target.bin",dir,"saved.bin")?!=target{return Err(Error::Format);}
+        let dir=self.apply_mutation(Mutation::Mkdir("work"))?;
+        if dir!=source || self.apply_mutation(Mutation::Rename("copy-target.bin","work/saved.bin"))?!=target{return Err(Error::Format);}
         self.life_missing("copy-target.bin")?;self.life_payload("work/saved.bin",data)?;
         let final_plan=self.life_check()?;
         if final_plan.blocks.iter().any(|&b|b) || final_plan.inodes.iter().filter(|&&b|b).count()!=43{return Err(Error::Format);}
@@ -316,4 +366,66 @@ pub(super) fn probe()->Result<(),Error>{
         for b in p.bytes{serial::write_byte(hex[(b>>4) as usize]);serial::write_byte(hex[(b&15) as usize]);}serial::line("");
     }
     serial::line("ZEROOS_P3_EXT2_LIFE_OK MKDIR=2 CREATE=3 RENAME=2 UNLINK=2 RMDIR=1 REUSE=1 ROLLBACK=1");Ok(())
+}
+
+// Exercise a noncanonical namespace and a second transaction over the actual
+// first staged image. No disk writes are made by this RAM regression.
+#[inline(never)]
+pub(super) fn namespace_probe()->Result<(),Error>{
+    let mut first=Scratch::new(STAGE_SECTORS);
+    let original=first.life_check()?;
+    first.apply_mutation(Mutation::Create("source-7.bin",&[0,255,51]))?;
+    first.apply_mutation(Mutation::Write("source-7.bin",1,&[153,0,129]))?;
+    first.apply_mutation(Mutation::Copy("source-7.bin","second-9.bin"))?;
+    first.apply_mutation(Mutation::RemoveFile("source-7.bin"))?;
+    first.apply_mutation(Mutation::Mkdir("archive"))?;
+    first.apply_mutation(Mutation::Rename("second-9.bin","archive/renamed.dat"))?;
+    first.life_payload("archive/renamed.dat",&[0,153,0,129])?;
+    first.life_missing("source-7.bin")?;first.life_missing("second-9.bin")?;
+    let committed=first.life_check()?;
+    if committed.blocks.iter().any(|&b|b){return Err(Error::Format);}
+    namespace_repeat(&mut first,original,committed)?;
+    // Export actual first-transaction sectors for a separate host oracle.
+    let raw=include_bytes!("../fixtures/ext2-nvme-double.img");
+    let hex=b"0123456789abcdef";
+    for n in 0..2048u64{
+        let Some(page)=first.pages[..first.len].iter().find(|p|p.lba==n) else{continue;};
+        let off=n as usize*512;if page.bytes[..]==raw[off..off+512]{continue;}
+        serial::write("ZEROOS_P3_EXT2_NAMESPACE_SECTOR LBA=");serial::number(n);serial::write(" HEX=");
+        for b in page.bytes{serial::write_byte(hex[(b>>4) as usize]);serial::write_byte(hex[(b&15) as usize]);}serial::line("");
+    }
+    serial::line("ZEROOS_P3_EXT2_NAMESPACE_OK OPS=7 REPEAT=1 ENOSPC=1 ABORT=1 PATH_REJECT=1");Ok(())
+}
+#[inline(never)]
+fn namespace_repeat(first:&mut Scratch,original:FreePlan,committed:FreePlan)->Result<(),Error>{
+    {
+        let mut next=Scratch::with_source(&mut *first,STAGE_SECTORS)?;
+        next.apply_mutation(Mutation::Create("archive/empty",&[]))?;
+        if next.apply_mutation(Mutation::Write("archive/empty",0,&[1]))!=Err(Error::Full)
+            || next.len!=0 || !next.aborted || next.apply_mutation(Mutation::RemoveFile("archive/renamed.dat"))!=Err(Error::Unsupported){return Err(Error::Format);}
+        next.life_missing("archive/empty")?;next.life_payload("archive/renamed.dat",&[0,153,0,129])?;
+        if next.life_check()?!=committed{return Err(Error::Format);}
+    }
+    {
+        let mut next=Scratch::with_source(&mut *first,STAGE_SECTORS)?;
+        if next.apply_mutation(Mutation::Create("archive/../escape",&[]))!=Err(Error::Path)
+            || !next.aborted || next.len!=0{return Err(Error::Format);}
+    }
+    {
+        let mut next=Scratch::with_source(&mut *first,STAGE_SECTORS)?;
+        next.apply_mutation(Mutation::RemoveFile("archive/renamed.dat"))?;
+        next.apply_mutation(Mutation::Mkdir("archive/sub"))?;
+        next.apply_mutation(Mutation::Create("archive/sub/empty",&[]))?;
+        next.apply_mutation(Mutation::Rename("archive/sub/empty","archive/sub/renamed"))?;
+        next.apply_mutation(Mutation::RemoveFile("archive/sub/renamed"))?;
+        next.apply_mutation(Mutation::RemoveDir("archive/sub"))?;
+        next.apply_mutation(Mutation::RemoveDir("archive"))?;
+        if next.life_check()?!=original{return Err(Error::Format);}
+        let mut d=Device::new(&mut next).map_err(|_|Error::Io)?;
+        let mut fs=Ext2::mount(&mut d)?;
+        if !matches!(fs.lookup_entry("archive"),Err(Error::Missing)){return Err(Error::Format);}
+    }
+    // Neither success nor failure in a child transaction changes its base.
+    if first.life_check()?!=committed{return Err(Error::Format);}
+    first.life_payload("archive/renamed.dat",&[0,153,0,129])
 }

@@ -8,6 +8,17 @@ impl DirEntry {
         core::str::from_utf8(self.name.get(..self.len).ok_or(Error::Format)?).map_err(|_| Error::Format)
     }
 }
+// Relative paths are resolved inside a single admitted mutation transaction.
+// This is not permission to write through a read-only VFS mount.
+pub(crate) enum Mutation<'a> {
+    Mkdir(&'a str),
+    Create(&'a str,&'a [u8]),
+    Write(&'a str,u64,&'a [u8]),
+    Copy(&'a str,&'a str),
+    Rename(&'a str,&'a str),
+    RemoveFile(&'a str),
+    RemoveDir(&'a str),
+}
 pub trait Filesystem {
     fn nested_paths(&self)->bool{false}
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error>;
