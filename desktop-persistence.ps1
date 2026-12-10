@@ -1,9 +1,11 @@
 # Two cold boots on a private disk: clean save/read or forced editor cut/recovery.
-function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new","files")][string]$Cut="none") {
+function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new","files","files-old","files-new")][string]$Cut="none") {
     $expected=Get-Content -LiteralPath 'tests/desktop-document-expected.json' -Raw | ConvertFrom-Json
-    if ($Cut -eq 'files'){$expected=Get-Content -LiteralPath 'tests/desktop-files-expected.json' -Raw | ConvertFrom-Json}
-    $caseName=if ($Cut -eq 'files'){'desktop-files'}elseif ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
-    $casePin=if ($Cut -in @('none','files')){$expected}else{$expected.cuts.$Cut}
+    $filesCut=$Cut -in @('files-old','files-new')
+    $cutName=if ($filesCut){$Cut.Substring(6)}else{$Cut}
+    if ($Cut -eq 'files' -or $filesCut){$expected=Get-Content -LiteralPath 'tests/desktop-files-expected.json' -Raw | ConvertFrom-Json}
+    $caseName=if ($Cut -eq 'files'){'desktop-files'}elseif ($filesCut){"desktop-files-cut-$cutName"}elseif ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
+    $casePin=if ($Cut -in @('none','files')){$expected}else{$expected.cuts.$cutName}
     $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -13,18 +15,20 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
         $flash=New-ZeroFlash -Pair $Pair
         $base="$($flash.Folder)/nvme-ext2-test.img"; $private="$($flash.Folder)/desktop-document.img"
         if ($Cut -eq "files"){& python tests/check_desktop_files.py --build $base $private}
+        elseif ($filesCut){& python tests/check_desktop_files.py --build-cut $base $private $cutName}
         elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --build $base $private}
         else {& python tests/check_desktop_document.py --build-cut $base $private $Cut}
         if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $private).Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $casePin.initial){throw 'Desktop data image preparation failed'}
         $reject="$($flash.Folder)/desktop-document-reject.img"
-        $phases=if ($Cut -in @('none','files')){@('write','read')}elseif ($Cut -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
+        $phases=if ($Cut -in @('none','files')){@('write','read')}elseif ($cutName -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
         foreach ($phase in $phases) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
             if ($phase -in @('read','reject','recover')) { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
             $activeDisk=$private
             if ($phase -eq 'reject') {
                 # Mutate only a separate copy of the exact interrupted disk.
-                & python tests/check_desktop_document.py --corrupt-cut $private $reject
+                if ($filesCut){& python tests/check_desktop_files.py --forge-cut $private $reject $cutName}
+                else {& python tests/check_desktop_document.py --corrupt-cut $private $reject}
                 if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $reject -Algorithm SHA256).Hash -cne $casePin.reject){throw 'Desktop rejected image preparation failed'}
                 "reject_input_sha256=$($casePin.reject)" | Add-Content -LiteralPath $report
                 $activeDisk=$reject
@@ -72,6 +76,7 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Desktop document $phase QEMU stderr is not empty" }
             if ($Cut -eq "files"){& python tests/check_desktop_files.py --trace $log $phase}
+            elseif ($filesCut){& python tests/check_desktop_files.py --trace-cut $log $phase $cutName}
             elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --trace $log $phase}
             else {& python tests/check_desktop_document.py --trace-cut $log $phase $Cut}
             if ($LASTEXITCODE -ne 0){throw "Desktop document $phase trace failed"}

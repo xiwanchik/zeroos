@@ -383,7 +383,7 @@ fn workspace_audit_clean<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
 // Generic user-supplied operations, one exclusive bounded transaction.
 // The full overlay is audited before publishing the durable journal.
 #[inline(never)]
-pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,Error>{
+pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>,cut:u8)->Result<usize,Error>{
     intent_nvme_admit(disk)?;
     let mut legacy=[0;1024];disk.read_blocks(8128,2,&mut legacy).map_err(|_|Error::Io)?;
     if legacy!=[0;1024]{return Err(Error::Format);}
@@ -428,8 +428,17 @@ pub(super) fn workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Devic
     virgin(&mut volume)?;
     serial::write("ZEROOS_P3_WORKSPACE_USER_STAGED OPS=");serial::number(op_count as u64);
     serial::write(" RECORDS=");serial::number(stage.len as u64);serial::line("");
+    if cut!=0 && (!matches!(cut,1|2) || stage.len!=9 || op_count!=1){return Err(Error::Unsupported);}
     let h=prepare(&mut volume,&stage.pages[..stage.len])?;
     if count(&h)!=stage.len || workspace_inspect(&mut volume)?!=(h,0){return Err(Error::Format);}
+    if cut!=0{
+        let n=if cut==1{3}else{9};let mask=(1u32<<n)-1;
+        apply_prefix(&mut volume,&h,n)?;flush(&mut volume)?;
+        if workspace_inspect(&mut volume)?!=(h,mask){return Err(Error::Format);}
+        let v=volume.into_inner();if v.writes!=19+n as u32 || v.flushes!=3{return Err(Error::Format);}
+        serial::write("ZEROOS_P6_FILES_CUT MASK=");serial::number(mask as u64);
+        serial::write(" WRITES=");serial::number(v.writes as u64);serial::line(" FLUSHES=3");crate::halt();
+    }
     apply_prefix(&mut volume,&h,count(&h))?;flush(&mut volume)?;
     let mask=full(count(&h));
     if recover(&mut volume)?!=Some((mask,mask,count(&h))){return Err(Error::Format);}
@@ -517,7 +526,7 @@ fn probe_inner(stage:&Scratch)->Result<(),Error>{
 pub(super) fn probe()->Result<(),Error>{
     if crc(b"123456789")!=0xcbf43926{return Err(Error::Format);}
     let mut stage=Scratch::new(STAGE_SECTORS);stage.stage_direct(11,4090,&[0x5a;12])?;
-    probe_inner(&stage)?;document_cut_probe()?;
+    probe_inner(&stage)?;document_cut_probe()?;desktop_files_cut_probe()?;
     serial::line("ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3");Ok(())
 }
 
@@ -646,17 +655,143 @@ pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,wr
     serial::line(if write{"ZEROOS_P6_DOCUMENT_SAVE_VERIFIED"}else{"ZEROOS_P6_DOCUMENT_OPEN_VERIFIED"});Ok(())
 }
 
-// GUI namespace admission is separate from document and diagnostic cut modes.
-// A pending/foreign journal is rejected, never recovered by this capability.
+// A valid CRC/geometry and two consistent ext2 endpoints are not sufficient
+// to grant a GUI recovery write: the record must be reproducible by exactly
+// one legal scoped command. Reconstruct the old endpoint read-only, infer the
+// namespace delta and replay the existing mutation engine in scratch RAM.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct DesktopEntry{ name:[u8;16],name_len:usize,data:[u8;32],data_len:usize }
+impl DesktopEntry{
+    const EMPTY:Self=Self{name:[0;16],name_len:0,data:[0;32],data_len:0};
+    fn name(&self)->Result<&str,Error>{core::str::from_utf8(&self.name[..self.name_len]).map_err(|_|Error::Format)}
+    fn data(&self)->&[u8]{&self.data[..self.data_len]}
+}
 #[inline(never)]
-pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32])->Result<usize,Error>{
+fn desktop_endpoint<Bk:Backend>(volume:&mut Device<Bk>,h:&Header,new:bool,entries:&mut [DesktopEntry;64])->Result<usize,Error>{
+    let mut view=Device::new(Endpoint{volume,header:h,new}).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut view)?;let root=fs.inode(2)?;
+    let mut len=0;let mut bad=false;
+    fs.scan_dir(2,2,&root,|bytes,_,kind|{
+        let Ok(name)=core::str::from_utf8(bytes) else{bad=true;return true;};
+        if !crate::vfs::desktop_file_name(name){return false;}
+        if kind!=0x8000 || len==entries.len(){bad=true;return true;}
+        entries[len].name[..bytes.len()].copy_from_slice(bytes);entries[len].name_len=bytes.len();len+=1;false
+    })?;
+    if bad{return Err(Error::Format);}
+    for i in 0..len{
+        let mut entry=entries[i];
+        // Copy the name to a local value so the destination buffer can be
+        // borrowed mutably without aliasing the entry's name borrow.
+        let names=entry.name;let name=core::str::from_utf8(&names[..entry.name_len]).map_err(|_|Error::Format)?;
+        let size=fs.stat_file(name)?;if size>32{return Err(Error::Format);}
+        if fs.read_range(name,0,&mut entry.data[..size as usize])?!=size as usize{return Err(Error::Format);}
+        entry.data_len=size as usize;entries[i]=entry;
+    }
+    Ok(len)
+}
+#[inline(never)]
+fn desktop_replay<Bk:Backend>(volume:&mut Device<Bk>,h:&Header,old:&[DesktopEntry],new:&[DesktopEntry])->Result<(),Error>{
+    use crate::vfs::Mutation as M;
+    let mut removed=None;let mut added=None;
+    for entry in old{
+        match new.iter().find(|e|e.name==entry.name){
+            Some(e) if e==entry=>{},Some(_)=>return Err(Error::Format),
+            None=>{if removed.replace(entry).is_some(){return Err(Error::Format);}}
+        }
+    }
+    for entry in new{
+        if !old.iter().any(|e|e.name==entry.name){if added.replace(entry).is_some(){return Err(Error::Format);}}
+    }
+    let op=match (removed,added){
+        (None,Some(a))=>{
+            let name=a.name()?;let data=a.data();
+            let create=2+name.len()+(if data.is_empty(){0}else{1+data.len()})<=32 && data.iter().all(|v|(32..=126).contains(v));
+            if !create && !old.iter().any(|e|e.data()==data && 3+e.name_len+a.name_len<=32){return Err(Error::Format);}
+            // life_copy uses life_create with the exact source bytes. Once a
+            // legal source is established, both generate the same sectors.
+            M::Create(name,data)
+        },
+        (Some(r),None)=>M::RemoveFile(r.name()?),
+        (Some(r),Some(a)) if r.data()==a.data() && 3+r.name_len+a.name_len<=32=>M::Rename(r.name()?,a.name()?),
+        _=>return Err(Error::Format),
+    };
+    let mut stage=Scratch::with_source(Endpoint{volume,header:h,new:false},STAGE_SECTORS)?;
+    stage.apply_mutation(op).map_err(|_|Error::Format)?;
+    let mut changed=0;let mut before=[0u8;512];let mut row=[0u8;1024];
+    for i in 0..stage.len{
+        let p=stage.pages[i];stage.source.read_raw(p.lba,1,&mut before).map_err(|_|Error::Io)?;
+        if p.bytes==before{continue;}
+        let j=(0..count(h)).find(|&j|entry(h,j).0==p.lba).ok_or(Error::Format)?;
+        pair(&mut *stage.source.volume,h,j,&mut row)?;
+        if row[..512]!=before || row[512..]!=p.bytes{return Err(Error::Format);}
+        changed+=1;
+    }
+    if changed!=count(h){return Err(Error::Format);}
+    Ok(())
+}
+#[inline(never)]
+fn desktop_namespace_attach<Bk:crate::block::WriteBackend>(volume:&mut Device<Bk>)->Result<Option<(u32,u32,usize)>,Error>{
+    let mut header=[0u8;512];get(volume,PART,&mut header)?;
+    if header==[0;512]{virgin(volume)?;return Ok(None);}
+    // Existing inspector checks sorted targets, all CRCs and current bytes,
+    // zero tail and both reconstructed endpoint ownership/metadata audits.
+    let (h,before)=workspace_inspect(volume)?;
+    let mut old=[DesktopEntry::EMPTY;64];let mut new=[DesktopEntry::EMPTY;64];
+    let n=desktop_endpoint(volume,&h,false,&mut old)?;let m=desktop_endpoint(volume,&h,true,&mut new)?;
+    desktop_replay(volume,&h,&old[..n],&new[..m])?;
+    serial::line("ZEROOS_P6_FILES_RECOVERY_SCOPE_OK");
+    let target=if before==full(count(&h)){before}else{0};
+    if recover(volume)?!=Some((before,target,count(&h))){return Err(Error::Format);}
+    virgin(volume)?;
+    Ok(Some((before,target,count(&h))))
+}
+
+fn desktop_files_cut_mode(marker:&[u8;512],enabled:bool)->Result<u8,Error>{
+    let matches_marker=|name:&[u8]| &marker[..name.len()]==name && marker[name.len()..].iter().all(|&b|b==0);
+    if !enabled && matches_marker(b"ZEROOS DESKTOP FILES V1"){Ok(0)}
+    else if enabled && matches_marker(b"ZEROOS DESKTOP FILES CUT OLD V1"){Ok(1)}
+    else if enabled && matches_marker(b"ZEROOS DESKTOP FILES CUT NEW V1"){Ok(2)}
+    else{Err(Error::Unsupported)}
+}
+fn desktop_files_cut_probe()->Result<(),Error>{
+    let modes:[&[u8];3]=[b"ZEROOS DESKTOP FILES V1",b"ZEROOS DESKTOP FILES CUT OLD V1",b"ZEROOS DESKTOP FILES CUT NEW V1"];
+    for (i,name) in modes.into_iter().enumerate(){
+        let mut marker=[0u8;512];marker[..name.len()].copy_from_slice(name);
+        for enabled in [false,true]{
+            let expected=if enabled==(i!=0){Ok(i as u8)}else{Err(Error::Unsupported)};
+            if desktop_files_cut_mode(&marker,enabled)!=expected{return Err(Error::Format);}
+        }
+        marker[511]=1;
+        if desktop_files_cut_mode(&marker,false)!=Err(Error::Unsupported)||desktop_files_cut_mode(&marker,true)!=Err(Error::Unsupported){return Err(Error::Format);}
+    }
+    if desktop_files_cut_mode(&[0;512],false)!=Err(Error::Unsupported)||desktop_files_cut_mode(&[0;512],true)!=Err(Error::Unsupported){return Err(Error::Format);}
+    Ok(())
+}
+// GUI namespace admission is separate from document and diagnostic cut modes.
+// Recover only a fully audited and exactly replayable scoped mutation.
+#[inline(never)]
+pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32],cut_enabled:bool)->Result<usize,Error>{
     use crate::vfs::{DesktopFileCommand as C,Mutation as M,desktop_file_name};
     intent_nvme_admit(disk)?;
     let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
-    let name=b"ZEROOS DESKTOP FILES V1";
-    if &marker[..name.len()]!=name || marker[name.len()..].iter().any(|&v|v!=0){return Err(Error::Unsupported);}
+    let cut=desktop_files_cut_mode(&marker,cut_enabled)?;
+    if cut!=0{match command{
+        C::Open(_)|C::List(_)=>{},
+        C::Create(name,data) if name=="user-a" && data==b"hello"=>{},
+        _=>return Err(Error::Unsupported),
+    }}
     let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
-    {let mut volume=Device::new(Volume{disk,workspace:true,reject_only:true,writes:0,flushes:0}).map_err(|_|Error::Io)?;virgin(&mut volume)?;}
+    {
+        let mut volume=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        let result=desktop_namespace_attach(&mut volume);let v=volume.into_inner();
+        if result.is_err() && v.writes==0 && v.flushes==0{serial::line("ZEROOS_P6_FILES_RECOVERY_REJECT WRITES=0 FLUSHES=0");}
+        if let Some((before,after,n))=result?{
+            let writes=1+2*n as u32+if before!=after{before.count_ones()}else{0};
+            if v.writes!=writes || v.flushes!=3{return Err(Error::Format);}
+            serial::write("ZEROOS_P6_FILES_RECOVERED BEFORE=");serial::number(before as u64);
+            serial::write(" AFTER=");serial::number(after as u64);serial::write(" WRITES=");serial::number(writes as u64);serial::line(" FLUSHES=3");
+        }else if v.writes!=0 || v.flushes!=0{return Err(Error::Format);}
+    }
     let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     {
         let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
@@ -676,6 +811,6 @@ pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,
         }
     }
     let op=match command{C::Create(a,b)=>M::Create(a,b),C::Copy(a,b)=>M::Copy(a,b),C::Rename(a,b)=>M::Rename(a,b),C::Delete(a)=>M::RemoveFile(a),_=>return Err(Error::Unsupported)};
-    if workspace_commit(disk,core::iter::once(op))?!=1{return Err(Error::Format);}
+    if workspace_commit(disk,core::iter::once(op),cut)?!=1{return Err(Error::Format);}
     serial::line("ZEROOS_P6_FILES_MUTATION_VERIFIED");Ok(0)
 }

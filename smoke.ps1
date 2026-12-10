@@ -116,8 +116,8 @@ if ($QualificationShard -in @('Recovery1','Recovery2')){
     foreach($case in $names){
         if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery shard $case not PASS"}
     }
-    if ($QualificationShard -eq 'Recovery1'){Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout; 'desktop_document=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout old; 'desktop_document_cut_old=PASS' | Add-Content 'logs/test-mode.txt'}
-    else {Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout new; 'desktop_document_cut_new=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files; 'desktop_files=PASS' | Add-Content 'logs/test-mode.txt'}
+    if ($QualificationShard -eq 'Recovery1'){Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout; 'desktop_document=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout old; 'desktop_document_cut_old=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files-old; 'desktop_files_cut_old=PASS' | Add-Content 'logs/test-mode.txt'}
+    else {Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout new; 'desktop_document_cut_new=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files; 'desktop_files=PASS' | Add-Content 'logs/test-mode.txt'; Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files-new; 'desktop_files_cut_new=PASS' | Add-Content 'logs/test-mode.txt'}
     'recovery=PASS' | Add-Content 'logs/test-mode.txt'
     ("recovery_wall={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
     'shard_status=PASS' | Add-Content 'logs/test-mode.txt'
@@ -1269,7 +1269,7 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
 }
 $desktopDocumentStatus='SKIPPED'
 if ($effectiveMode -eq 'FULL' -and $recoveryStatus -eq 'PASS') {
-    try {Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout old;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout new;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files;$desktopDocumentStatus='PASS';'desktop_files=PASS' | Add-Content 'logs/test-mode.txt'}
+    try {Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout old;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout new;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files-old;Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout files-new;$desktopDocumentStatus='PASS';'desktop_files=PASS' | Add-Content 'logs/test-mode.txt'}
     catch {$desktopDocumentStatus='FAIL';Write-Host ('DESKTOP DOCUMENT FAIL: '+$_.Exception.Message)}
 }
 "desktop_document=$desktopDocumentStatus" | Add-Content 'logs/test-mode.txt'
