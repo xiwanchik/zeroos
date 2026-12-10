@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence) {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence,[ValidateSet("none","old","new")][string]$DesktopCut="none") {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -605,11 +605,26 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
         }
         Send-Qmp @{execute='qmp_capabilities'}
         if ($DesktopPersistence) {
-            if ($PersistencePhase -notin @('write','read')){throw 'Invalid desktop persistence phase'}
+            if (($DesktopCut -eq 'none' -and $PersistencePhase -notin @('write','read')) -or ($DesktopCut -ne 'none' -and $PersistencePhase -notin @('cut','recover','reject')) -or ($PersistencePhase -eq 'reject' -and $DesktopCut -ne 'old')){throw 'Invalid desktop persistence phase'}
             Wait-Guest 'IDLE_TIMER_WAKE_OK'
-            Send-Keys @('a','l','p','h','a','spc','d','a','t','a','ret'); Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'
+            if ($DesktopCut -eq 'none'){Send-Keys @('a','l','p','h','a','spc','d','a','t','a','ret')}
+            else {Send-Keys @('a','l','p','h','a','spc','c','u','t','ret'); Wait-Guest 'ZEROOS_P6_DOCUMENT_CUT_MODE'}
+            Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'
             Send-Keys @('tab','n','o','t','e','p','a','d','ret'); Wait-Guest 'ZEROOS_P6_DESKTOP_LAUNCH SLOT=3 PID='
-            if ($PersistencePhase -eq 'write') {
+            if ($DesktopCut -ne 'none') {
+                if ($PersistencePhase -eq 'cut') {
+                    Wait-Guest 'REV=1 DIGEST=9815071378817622844'
+                    Send-Keys @('z'); Wait-Guest 'REV=2 DIGEST=13689905535205470410'
+                    Send-Keys @('f2')
+                    if ($DesktopCut -eq 'old'){Wait-Guest 'ZEROOS_P6_DOCUMENT_CUT MASK=0 WRITES=3 FLUSHES=2'}
+                    else {Wait-Guest 'ZEROOS_P6_DOCUMENT_CUT MASK=1 WRITES=4 FLUSHES=3'}
+                    End-Stage ('desktop_document_cut_' + $DesktopCut)
+                    return # The host must kill the still-live process, not quit.
+                }
+                if ($PersistencePhase -eq 'reject'){Wait-Guest 'REV=1 DIGEST=4166378515951985298'}
+                elseif ($DesktopCut -eq 'old'){Wait-Guest 'ZEROOS_P6_DOCUMENT_RECOVERED MASK=0'; Wait-Guest 'REV=1 DIGEST=9815071378817622844'}
+                else {Wait-Guest 'ZEROOS_P6_DOCUMENT_RECOVERED MASK=1'; Wait-Guest 'REV=1 DIGEST=16123026263165549670'}
+            } elseif ($PersistencePhase -eq 'write') {
                 Wait-Guest 'REV=1 DIGEST=9815071378817622844'
                 Send-Keys @('z')
                 Wait-Guest 'REV=2 DIGEST=13689905535205470410'

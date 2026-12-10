@@ -791,7 +791,7 @@ fn serve_ext2_metadata(space:&paging::UserSpace,raw:&[u8],storage:&mut crate::nv
         Err(E::ReadOnly)=>-30,Err(E::Mount|E::Unsupported)=>-95,Err(_)=>-5,
     }
 }
-fn serve_document_request(space:&paging::UserSpace,ptr:u64,len:u64,storage:&mut crate::nvme::Runtime)->i64{
+fn serve_document_request(space:&paging::UserSpace,ptr:u64,len:u64,storage:&mut crate::nvme::Runtime,cut:bool)->i64{
     use crate::{ext2::DOCUMENT_BYTES,vfs::Error as E};
     if len!=64{return -22;}
     let Some(source)=file_stack_alias(space,ptr,len) else{return -14;};
@@ -803,7 +803,7 @@ fn serve_document_request(space:&paging::UserSpace,ptr:u64,len:u64,storage:&mut 
     if dest<source+len && source<dest+DOCUMENT_BYTES as u64{return -22;}
     let mut payload=[0u8;DOCUMENT_BYTES];
     if op==26{for (i,b) in payload.iter_mut().enumerate(){*b=unsafe{read_volatile((dest+i as u64) as *const u8)};}}
-    match storage.desktop_document(op==26,&mut payload){
+    match storage.desktop_document(op==26,&mut payload,cut){
         Ok(())=>{if op==25{for (i,&b) in payload.iter().enumerate(){unsafe{write_volatile((dest+i as u64) as *mut u8,b);}}}DOCUMENT_BYTES as i64},
         Err(E::Buffer|E::Path)=>-22,Err(E::Unsupported)=>-95,Err(E::Missing)=>-2,Err(E::Full)=>-28,Err(_)=>-5,
     }
@@ -1459,7 +1459,7 @@ impl TaskTable {
         if !c.valid(&t.process) || c.frame[14]!=0 {crate::halt();}
         serial::line("");
         let document=t.surface.as_ref().is_some_and(|s|s.document());
-        let result=if document{serve_document_request(&t.process.space,c.frame[12],c.frame[7],storage)}
+        let result=if document{serve_document_request(&t.process.space,c.frame[12],c.frame[7],storage,t.surface.as_ref().is_some_and(|s|s.document_cut()))}
         else if let Some(committed)=t.file_mutation.as_mut() {
             serve_mutation_request(&t.process.space,committed,c.frame[12],storage)
         } else {serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage,workspace_writer)};

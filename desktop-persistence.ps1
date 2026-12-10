@@ -1,22 +1,33 @@
-# Two normal cold boots, one independently pinned private desktop disk.
-function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout) {
+# Two cold boots on a private disk: clean save/read or forced editor cut/recovery.
+function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new")][string]$Cut="none") {
     $expected=Get-Content -LiteralPath 'tests/desktop-document-expected.json' -Raw | ConvertFrom-Json
-    $caseName='desktop-document'
+    $caseName=if ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
+    $casePin=if ($Cut -eq 'none'){$expected}else{$expected.cuts.$Cut}
     $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    @('status=RUNNING','profile=ram256-cpu1-normal','mode=two_separate_qemu_processes','scope=private_marked_desktop_raw_nvme',"source_sha256=$($expected.base)","initial_disk_sha256=$($expected.initial)","expected_disk_sha256=$($expected.final)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
+    @('status=RUNNING','profile=ram256-cpu1-normal','mode=two_separate_qemu_processes','scope=private_marked_desktop_raw_nvme',"cut_mode=$Cut","source_sha256=$($expected.base)","initial_disk_sha256=$($casePin.initial)","expected_disk_sha256=$($casePin.final)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
     try {
         if ($expected.base -cne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.bytes -ne 74727936){throw 'Desktop data pin mismatch'}
         $flash=New-ZeroFlash -Pair $Pair
         $base="$($flash.Folder)/nvme-ext2-test.img"; $private="$($flash.Folder)/desktop-document.img"
-        & python tests/check_desktop_document.py --build $base $private
-        if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $private).Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $expected.initial){throw 'Desktop data image preparation failed'}
-        $drive="if=none,id=zero_nvme,format=raw,snapshot=off,file=$private"
-        $phases=@('write','read')
+        if ($Cut -eq "none"){& python tests/check_desktop_document.py --build $base $private}
+        else {& python tests/check_desktop_document.py --build-cut $base $private $Cut}
+        if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $private).Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $casePin.initial){throw 'Desktop data image preparation failed'}
+        $reject="$($flash.Folder)/desktop-document-reject.img"
+        $phases=if ($Cut -eq 'none'){@('write','read')}elseif ($Cut -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
         foreach ($phase in $phases) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
-            if ($phase -ne 'write') { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
+            if ($phase -in @('read','reject','recover')) { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
+            $activeDisk=$private
+            if ($phase -eq 'reject') {
+                # Mutate only a separate copy of the exact interrupted disk.
+                & python tests/check_desktop_document.py --corrupt-cut $private $reject
+                if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $reject -Algorithm SHA256).Hash -cne $casePin.reject){throw 'Desktop rejected image preparation failed'}
+                "reject_input_sha256=$($casePin.reject)" | Add-Content -LiteralPath $report
+                $activeDisk=$reject
+            }
+            $drive="if=none,id=zero_nvme,format=raw,snapshot=off,file=$activeDisk"
             $name="$caseName-$phase"; $log="logs/$name.serial.log"; $err="logs/$name.stderr.log"; $out="logs/$name.stdout.log"
             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
             $listener.Start()
@@ -39,26 +50,32 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
                 Start-Sleep -Milliseconds 50
             }
             if (-not $ready) { throw "Desktop document $phase boot timeout" }
-            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -DesktopPersistence
-            # Invoke-ZeroInputTest returns only after a successful QMP quit reply.
-            "${phase}_qmp_quit_ack=1" | Add-Content -LiteralPath $report
+            Invoke-ZeroInputTest -Port $port -Log $log -PersistencePhase $phase -DesktopPersistence -DesktopCut $Cut
+            if ($phase -eq "cut") {
+                if ($proc.HasExited){throw "Desktop cut VM exited before host kill"}
+                $proc.Kill()
+                "cut_host_kill=1" | Add-Content -LiteralPath $report
+            } else {"${phase}_qmp_quit_ack=1" | Add-Content -LiteralPath $report}
             $exitWatch=[Diagnostics.Stopwatch]::StartNew()
             $exited=$proc.WaitForExit(15000)
             @( "${phase}_wait_for_exit=$exited", ("${phase}_exit_wait_ms={0:F2}" -f $exitWatch.Elapsed.TotalMilliseconds) ) | Add-Content -LiteralPath $report
-            if (-not $exited) { throw "Desktop document $phase QEMU exit timeout (15000ms after QMP quit)" }
+            if (-not $exited) { throw "Desktop document $phase QEMU exit timeout (15000ms after kill/quit)" }
             $exitCode=$proc.ExitCode
             if ($null -eq $exitCode) {
                 "${phase}_exit_code=UNAVAILABLE" | Add-Content -LiteralPath $report
                 throw "Desktop document $phase QEMU exit code unavailable"
             }
             "${phase}_exit_code=$exitCode" | Add-Content -LiteralPath $report
-            if ($exitCode -ne 0) { throw "Desktop document $phase QEMU exited with code $exitCode" }
+            if (($phase -eq "cut" -and $exitCode -eq 0) -or ($phase -ne "cut" -and $exitCode -ne 0)) { throw "Desktop document $phase QEMU unexpected exit code $exitCode" }
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Desktop document $phase QEMU stderr is not empty" }
-            & python tests/check_desktop_document.py --trace $log $phase
+            if ($Cut -eq "none"){& python tests/check_desktop_document.py --trace $log $phase}
+            else {& python tests/check_desktop_document.py --trace-cut $log $phase $Cut}
             if ($LASTEXITCODE -ne 0){throw "Desktop document $phase trace failed"}
-            $hash=(Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash
-            if ((Get-Item -LiteralPath $private).Length -ne $expected.bytes -or $hash -ne $expected.final) { throw "Desktop document $phase full disk SHA256 mismatch: $hash" }
+            $hash=(Get-FileHash -LiteralPath $activeDisk -Algorithm SHA256).Hash
+            $want=if ($phase -eq "cut"){$casePin.partial}elseif ($phase -eq "reject"){$casePin.reject}else{$casePin.final}
+            if ($phase -eq "reject" -and (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $casePin.partial){throw "Original cut image changed during rejection"}
+            if ((Get-Item -LiteralPath $activeDisk).Length -ne $expected.bytes -or $hash -cne $want) { throw "Desktop document $phase full disk SHA256 mismatch: $hash" }
             @("${phase}_disk_sha256=$hash","${phase}_status=PASS") | Add-Content -LiteralPath $report
             Write-Host "PERSISTENCE $phase PASS disk SHA256 $hash"
         }

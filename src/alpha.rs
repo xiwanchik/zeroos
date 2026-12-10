@@ -22,17 +22,17 @@ impl Menu{
 #[derive(Clone,Copy)]
 enum Drag{Move(usize,usize,usize),Resize(usize)}
 impl Drag{fn slot(self)->usize{match self{Self::Move(i,_,_)|Self::Resize(i)=>i}}}
-pub(crate) struct Session{w:usize,h:usize,windows:[Option<Window>;N],order:[usize;N],drag:Option<Drag>,baseline:u64,ready:bool,menu:Option<Menu>,confirm:bool,data_mode:bool}
+pub(crate) struct Session{w:usize,h:usize,windows:[Option<Window>;N],order:[usize;N],drag:Option<Drag>,baseline:u64,ready:bool,menu:Option<Menu>,confirm:bool,data_mode:bool,cut_mode:bool}
 impl Session {
-    pub(crate) fn start(f:Frame,tasks:&mut TaskTable,frames:&mut Frames,data_mode:bool)->Option<Self>{
+    pub(crate) fn start(f:Frame,tasks:&mut TaskTable,frames:&mut Frames,data_mode:bool,cut_mode:bool)->Option<Self>{
         let(w,h)=f.dimensions();if w<640||h<480||tasks.list().next().is_some(){return None;}
-        let mut session=Self{w,h,windows:[None;N],order:[0,1,2,3,4],drag:None,baseline:frames.remaining(),ready:false,menu:None,confirm:false,data_mode};
+        let mut session=Self{w,h,windows:[None;N],order:[0,1,2,3,4],drag:None,baseline:frames.remaining(),ready:false,menu:None,confirm:false,data_mode,cut_mode};
         for i in 0..3{
             let Some(pid)=tasks.spawn_alpha_client(frames,i) else{session.stop(tasks,frames);return None;};
             session.windows[i]=Some(session.window(i,pid));
             serial::write("ZEROOS_P6_ALPHA_CLIENT SLOT=");serial::number(i as u64);serial::write(" PID=");serial::number(pid);serial::line("");
         }
-        session.draw(f,tasks);serial::line("ZEROOS_P6_ALPHA_SESSION_OPEN");if data_mode{serial::line("ZEROOS_P6_DOCUMENT_MODE");}Some(session)
+        session.draw(f,tasks);serial::line("ZEROOS_P6_ALPHA_SESSION_OPEN");if data_mode{serial::line("ZEROOS_P6_DOCUMENT_MODE");}if cut_mode{serial::line("ZEROOS_P6_DOCUMENT_CUT_MODE");}Some(session)
     }
     fn window(&self,i:usize,pid:u64)->Window{
         let mut a=Window{pid,x:if i>=NOTE{(self.w-W)/2}else{24+i*(self.w-48-W)/2},y:80+i*24,w:W,h:H,minimized:false,revision:0,input_tsc:None};a.clamp(self.w,self.h);a
@@ -142,7 +142,7 @@ impl Session {
         self.menu=None;
         if i<N{
             let fresh=self.windows[i].is_none();
-            if fresh{let Some(pid)=(if self.data_mode && i==NOTE{tasks.spawn_alpha_document(frames)}else{tasks.spawn_alpha_client(frames,i)}) else{serial::line("DESKTOP LAUNCH REFUSED");self.draw(f,tasks);return;};self.windows[i]=Some(self.window(i,pid));}
+            if fresh{let Some(pid)=(if self.data_mode && i==NOTE{tasks.spawn_alpha_document(frames,self.cut_mode)}else{tasks.spawn_alpha_client(frames,i)}) else{serial::line("DESKTOP LAUNCH REFUSED");self.draw(f,tasks);return;};self.windows[i]=Some(self.window(i,pid));}
             let a=self.windows[i].as_mut().unwrap();a.minimized=false;let pid=a.pid;self.raise(i);self.draw(f,tasks);
             if i==FILES{serial::write(if fresh{"ZEROOS_P6_FILES_LAUNCH PID="}else{"ZEROOS_P6_FILES_ACTIVATE PID="});serial::number(pid);serial::line("");}
             else{serial::write(if fresh{"ZEROOS_P6_DESKTOP_LAUNCH SLOT="}else{"ZEROOS_P6_DESKTOP_ACTIVATE SLOT="});serial::number(i as u64);serial::write(" PID=");serial::number(pid);serial::line("");}

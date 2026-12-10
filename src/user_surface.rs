@@ -25,10 +25,10 @@ pub(crate) fn text_digest(cells:&[u8;TEXT_CELLS])->u64{
 
 pub(crate) struct Surface {
     pixels:[u32;PIXELS], text:Option<[u8;TEXT_CELLS]>, revision:u64,
-    events:[u64;8], head:usize, len:usize, document:bool,
+    events:[u64;8], head:usize, len:usize, document:bool, document_cut:bool,
 }
 impl Surface {
-    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false}}
+    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false,document_cut:false}}
     fn push(&mut self,event:u64)->bool{
         if self.len==self.events.len(){return false;}
         self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
@@ -74,6 +74,7 @@ impl Surface {
         }
     }
     pub(super) fn document(&self)->bool{self.document}
+    pub(super) fn document_cut(&self)->bool{self.document_cut}
     pub(crate) fn revision(&self)->u64{self.revision}
     pub(crate) fn pixels(&self)->&[u32;PIXELS]{&self.pixels}
     pub(crate) fn text(&self)->Option<&[u8;TEXT_CELLS]>{self.text.as_ref()}
@@ -89,11 +90,11 @@ impl TaskTable {
         if role==4{t.file_probe=true;}
         Some(pid)
     }
-    pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+    pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames,cut:bool)->Option<u64>{
         self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.document())){return None;}
         let pid=self.spawn_runtime_elf(frames,&DOCUMENT)?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        let mut surface=Surface::new(true);surface.document=true;t.surface=Some(surface);t.file_probe=true;Some(pid)
+        let mut surface=Surface::new(true);surface.document=true;surface.document_cut=cut;t.surface=Some(surface);t.file_probe=true;Some(pid)
     }
     pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
         self.guard();self.slots.iter().flatten().find(|t|t.process.pid==pid && t.owner.is_none() && !finished(t.process.state))?.surface.as_ref()

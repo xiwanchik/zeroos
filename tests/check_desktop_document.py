@@ -72,7 +72,7 @@ def validate(data,phase):
         found=rows(p)
         if len(found)!=1:raise ValueError('missing/duplicate '+p)
         return found[0].start()
-    if phase not in ('write','read'):raise ValueError('phase')
+    if phase not in ('write','read') or rows(r'ZEROOS_P6_DOCUMENT_CUT(?:_MODE| MASK=.*)'):raise ValueError('clean phase')
     if re.search(r'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|DESKTOP LAUNCH REFUSED|ALPHA INPUT QUEUE FULL',data):raise ValueError('guest failure')
     mode=one('BOOT_MODE_NORMAL');ready=one('ZEROOS_KERNEL_READY');doc=one('ZEROOS_P6_DOCUMENT_MODE')
     launch=rows(r'ZEROOS_P6_DESKTOP_LAUNCH SLOT=3 PID=([1-9][0-9]*)')
@@ -128,10 +128,135 @@ def trace_self_test():
     print(f'PASS: 2 synthetic cold-pair traces and {rejected} negative trace cases (not VM)')
 
 
+# Independently model the exact three-sector journal published by a real F2
+# save. This is a byte oracle for the forced-kill disk, not a VM substitute.
+GAP=110976*512
+CUTS=('old','new')
+def cut_images(base,mode):
+    if mode not in CUTS:raise ValueError('cut mode')
+    initial=bytearray(build(base))
+    initial[MARKER:MARKER+512]=f'ZEROOS DESKTOP CUT {mode.upper()} V1'.encode().ljust(512,b'\0')
+    old=bytes(initial[OFFSET:OFFSET+512]);new=sector(payload(b'z',1))
+    new_volume=bytearray(initial[BASE:BASE+2048*512]);new_volume[BLOCK*BS:BLOCK*BS+512]=new
+    h=bytearray(512);h[:8]=b'ZOSSECJ1'
+    struct.pack_into('<H',h,8,1)
+    struct.pack_into('<IIIII',h,12,zlib.crc32(initial[BASE:BASE+2048*512]),zlib.crc32(new_volume),BLOCK*8,zlib.crc32(old),zlib.crc32(new))
+    struct.pack_into('<I',h,508,zlib.crc32(h[:508]))
+    final=bytearray(initial)
+    if mode=='new':final[OFFSET:OFFSET+512]=new
+    partial=bytearray(final);partial[GAP:GAP+1536]=h+old+new
+    return bytes(initial),bytes(partial),bytes(final)
+
+def corrupt_cut(partial):
+    out=bytearray(partial);out[GAP+508]^=1;return bytes(out)
+
+def check_cut_image(partial):
+    # Model admission of a single document record; validate both endpoint CRCs,
+    # exact scope, all unused bytes, and payloads before selecting either state.
+    h=partial[GAP:GAP+512];old=partial[GAP+512:GAP+1024];new=partial[GAP+1024:GAP+1536]
+    if (h[:8]!=b'ZOSSECJ1' or h[8:12]!=b'\x01\0\0\0' or any(h[32:508]) or
+        any(partial[GAP+1536:MARKER]) or struct.unpack_from('<I',h,508)[0]!=zlib.crc32(h[:508])):raise ValueError('journal header')
+    oldcrc,newcrc,lba,oldsector,newsector=struct.unpack_from('<IIIII',h,12)
+    if lba!=BLOCK*8 or old==new or zlib.crc32(old)!=oldsector or zlib.crc32(new)!=newsector:raise ValueError('scope/sector CRC')
+    decode(old);decode(new)
+    current=partial[OFFSET:OFFSET+512]
+    if current not in (old,new):raise ValueError('unknown sector')
+    volume=bytearray(partial[BASE:BASE+2048*512])
+    for record,want in ((old,oldcrc),(new,newcrc)):
+        volume[BLOCK*BS:BLOCK*BS+512]=record
+        if zlib.crc32(volume)!=want:raise ValueError('endpoint CRC')
+    out=bytearray(partial);out[GAP:GAP+1536]=bytes(1536)
+    return bytes(out)
+
+def validate_cut(data,phase,mode):
+    if phase not in ('cut','recover','reject') or mode not in CUTS or (phase=='reject' and mode!='old'):raise ValueError('cut phase/mode')
+    def rows(p):return list(re.finditer(r'(?m)^'+p+r'\r?$',data))
+    def one(p):
+        found=rows(p)
+        if len(found)!=1:raise ValueError('missing/duplicate '+p)
+        return found[0].start()
+    if re.search(r'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|DESKTOP LAUNCH REFUSED|ALPHA INPUT QUEUE FULL',data):raise ValueError('guest failure')
+    boot=one('BOOT_MODE_NORMAL');ready=one('ZEROOS_KERNEL_READY');doc=one('ZEROOS_P6_DOCUMENT_MODE');cut_mode=one('ZEROOS_P6_DOCUMENT_CUT_MODE')
+    launch=rows(r'ZEROOS_P6_DESKTOP_LAUNCH SLOT=3 PID=([1-9][0-9]*)')
+    if len(launch)!=1 or not boot<ready<doc<cut_mode<launch[0].start():raise ValueError('cut launch')
+    pid=launch[0][1];mask=int(mode=='new')
+    ret=rows(r'ZEROOS_P6_DOCUMENT_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)')
+    if [int(m[3]) for m in ret]!=[x%(1<<64) for x in (-22,-14,-22,-38,-22,-5 if phase=='reject' else 162)] or any(m[1]!=pid for m in ret):raise ValueError('cut syscall results')
+    if not launch[0].start()<ret[0].start() or not all(int(a[2])<int(b[2]) for a,b in zip(ret,ret[1:])):raise ValueError('cut tokens')
+    states=[(b'READY',b''),(b'EDITED',b'z')] if phase=='cut' else [(b'DISK ERROR',b'')] if phase=='reject' else [(b'READY',b'z' if mask else b'')]
+    visible=rows(r'ZEROOS_P6_DESKTOP_NOTE_VISIBLE PID=([1-9][0-9]*) REV=([0-9]+) DIGEST=([0-9]+)')
+    if [(m[1],int(m[2]),int(m[3])) for m in visible]!=[(pid,i+1,dig(*state)) for i,state in enumerate(states)]:raise ValueError('cut framebuffer inventory')
+    dma=one(r'ZEROOS_P6_DOCUMENT_DMA: [1-9][0-9]*');stop=one('ZEROOS_P6_DOCUMENT_STOP_OK')
+    if phase=='reject':
+        if rows('ZEROOS_P6_DOCUMENT_OPEN_VERIFIED') or not ret[4].start()<dma<stop<ret[5].start()<visible[0].start():raise ValueError('reject opened or invalid stop order')
+    else:
+        opened=one('ZEROOS_P6_DOCUMENT_OPEN_VERIFIED')
+        if not ret[4].start()<opened<dma<stop<ret[5].start()<visible[0].start():raise ValueError('cut open order')
+    if rows(r'ZEROOS_P6_DOCUMENT_(?:SAVE_VERIFIED|UNCHANGED|COMMITTED.*)'):raise ValueError('cut save falsely completed')
+    cut_rows=rows(r'ZEROOS_P6_DOCUMENT_CUT MASK=.*');recovered=rows(r'ZEROOS_P6_DOCUMENT_RECOVERED MASK=.*')
+    if phase=='cut':
+        cut=one(f'ZEROOS_P6_DOCUMENT_CUT MASK={mask} WRITES={3+mask} FLUSHES={2+mask}')
+        if len(cut_rows)!=1 or recovered or not visible[1].start()<cut:raise ValueError('cut order/mask')
+        if rows(r'ZEROOS_P6_ALPHA_(?:SESSION_CLEAN|RETURN|PROMPT_READY)') or rows(r'ZEROOS_P6_DESKTOP_NOTE_END .*'):raise ValueError('cut was clean shutdown')
+    else:
+        if phase=='reject':
+            if cut_rows or recovered:raise ValueError('corruption recovered')
+        else:
+            recovery=one(f'ZEROOS_P6_DOCUMENT_RECOVERED MASK={mask}')
+            if cut_rows or len(recovered)!=1 or not ret[4].start()<recovery<opened:raise ValueError('cold recovery order')
+        end=one(r'ZEROOS_P6_DESKTOP_NOTE_END PID='+pid+' STATE=CANCELLED');reap=one(r'ZEROOS_P3_USER_FILE_REAP PID='+pid+' HANDLES=0')
+        if not visible[0].start()<reap<end<one('ZEROOS_P6_ALPHA_SESSION_CLEAN')<one('ZEROOS_P6_ALPHA_RETURN')<one('ZEROOS_P6_ALPHA_PROMPT_READY'):raise ValueError('recovery cleanup')
+
+def cut_static(base,pins):
+    rejected=0;bad_images=0
+    for mode in CUTS:
+        a,partial,b=cut_images(base,mode)
+        assert {k:v for k,v in pins['cuts'][mode].items() if k!='reject'}==dict(initial=sha(a),partial=sha(partial),final=sha(b))
+        if mode=='old':assert pins['cuts'][mode]['reject']==sha(corrupt_cut(partial))
+        assert check_cut_image(partial)==b
+        import shutil
+        if shutil.which('e2fsck'):
+            with tempfile.TemporaryDirectory() as td:
+                part=Path(td)/'ext2.img';part.write_bytes(b[BASE:BASE+2048*512]);subprocess.run(['e2fsck','-fn',str(part)],check=True)
+        changed=[i//512 for i in range(0,len(a),512) if a[i:i+512]!=partial[i:i+512]]
+        assert changed==[GAP//512,GAP//512+1,GAP//512+2]+([OFFSET//512] if mode=='new' else [])
+        for at in (GAP,GAP+20,GAP+508,GAP+512,GAP+1024,GAP+1536,OFFSET,BASE+1024):
+            corrupt=bytearray(partial);corrupt[at]^=1
+            try:check_cut_image(corrupt)
+            except ValueError:bad_images+=1
+            else:raise AssertionError('corrupt cut image accepted')
+        for phase in (('cut','reject','recover') if mode=='old' else ('cut','recover')):
+            mask=int(mode=='new');seq=['BOOT_MODE_NORMAL','ZEROOS_KERNEL_READY','ZEROOS_P6_DOCUMENT_MODE','ZEROOS_P6_DOCUMENT_CUT_MODE','ZEROOS_P6_DESKTOP_LAUNCH SLOT=3 PID=42']
+            for i,n in enumerate((-22,-14,-22,-38,-22),1):seq.append(f'ZEROOS_P6_DOCUMENT_RET PID=42 TOKEN={i} RESULT={n%(1<<64)}')
+            if phase=='recover':seq.append(f'ZEROOS_P6_DOCUMENT_RECOVERED MASK={mask}')
+            if phase!='reject':seq.append('ZEROOS_P6_DOCUMENT_OPEN_VERIFIED')
+            seq+=['ZEROOS_P6_DOCUMENT_DMA: 42','ZEROOS_P6_DOCUMENT_STOP_OK',f'ZEROOS_P6_DOCUMENT_RET PID=42 TOKEN=6 RESULT={(-5)%(1<<64) if phase=="reject" else 162}']
+            seq.append(f'ZEROOS_P6_DESKTOP_NOTE_VISIBLE PID=42 REV=1 DIGEST={dig(b"DISK ERROR" if phase=="reject" else b"READY",b"z" if phase=="recover" and mask else b"")}')
+            if phase=='cut':seq += [f'ZEROOS_P6_DESKTOP_NOTE_VISIBLE PID=42 REV=2 DIGEST={dig(b"EDITED",b"z")}',f'ZEROOS_P6_DOCUMENT_CUT MASK={mask} WRITES={3+mask} FLUSHES={2+mask}']
+            else:seq += ['ZEROOS_P3_USER_FILE_REAP PID=42 HANDLES=0','ZEROOS_P6_DESKTOP_NOTE_END PID=42 STATE=CANCELLED','ZEROOS_P6_ALPHA_SESSION_CLEAN','ZEROOS_P6_ALPHA_RETURN','ZEROOS_P6_ALPHA_PROMPT_READY']
+            data='\n'.join(seq)+'\n';validate_cut(data,phase,mode)
+            bad=[data.replace('ZEROOS_P6_DOCUMENT_CUT_MODE','MISSING_MODE'),data.replace('TOKEN=6','TOKEN=5'),data.replace('RESULT='+str((-5)%(1<<64) if phase=='reject' else 162),'RESULT=161'),data.replace('DMA: 42','DMA: 0'),(data+'ZEROOS_P6_DOCUMENT_RECOVERED MASK=0\n' if phase=='reject' else data.replace('MASK='+str(mask),'MASK='+str(1-mask))),data+'ZEROOS_P6_DOCUMENT_SAVE_VERIFIED\n']
+            if phase=='cut':bad += [data+'ZEROOS_P6_ALPHA_SESSION_CLEAN\n',data.replace('WRITES='+str(3+mask),'WRITES=0')]
+            else:bad += [data.replace('HANDLES=0','HANDLES=1'),data.replace('STATE=CANCELLED','STATE=FAULTED')]
+            for sample in bad:
+                try:validate_cut(sample,phase,mode)
+                except ValueError:rejected+=1
+                else:raise AssertionError('malformed cut trace accepted')
+    src=(ROOT/'src/ext2_journal.rs').read_text();u=(ROOT/'src/user.rs').read_text();t=(ROOT/'src/terminal.rs').read_text();host=(ROOT/'desktop-persistence.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text();q=(ROOT/'qmp-input.ps1').read_text();smoke=(ROOT/'smoke.ps1').read_text()
+    assert '!cut_enabled && matches_marker(DOCUMENT_MARKER)' in src and 'cut_enabled && matches_marker(DOCUMENT_CUT_OLD)' in src and 'cut_enabled && matches_marker(DOCUMENT_CUT_NEW)' in src
+    assert 'cmd==Command::AlphaCut' in t and 's.document_cut()' in u and 'probe_inner(&stage)?;document_cut_probe()?' in src
+    assert src.index('if workspace_inspect(&mut v)?!=(h,mask)')<src.index('ZEROOS_P6_DOCUMENT_CUT MASK=0')<src.index('crate::halt();',src.index('ZEROOS_P6_DOCUMENT_CUT MASK=0'))
+    assert '$proc.Kill()' in host and 'cut_host_kill=1' in host and '$casePin.partial' in host and 'cut_qmp_quit_ack=' in ci
+    assert 'desktop_document_reject=1/1' in ci and 'reject_input_sha256' in ci and 'Original cut image changed during rejection' in host
+    assert 'desktop_document_cuts=2/2' in ci and 'Desktop cut aggregate trace failed' in ci and "Wait-Guest 'ZEROOS_P6_DOCUMENT_CUT_MODE'" in q
+    assert 'Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout old' in smoke and 'Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout new' in smoke
+    print(f'PASS: exact old/new forced-cut disk oracles, {bad_images} corrupt images, 5 synthetic traces and {rejected} negative trace cases (not VM)')
+
 def static():
     trace_self_test()
     base=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes());a,b=endpoint(base)
-    pins=json.loads(PIN.read_text());assert pins=={'base':sha(base),'initial':sha(a),'final':sha(b),'bytes':len(base),'file_lba':OFFSET//512,'marker_lba':MARKER//512}
+    pins=json.loads(PIN.read_text());assert {k:v for k,v in pins.items() if k!='cuts'}=={'base':sha(base),'initial':sha(a),'final':sha(b),'bytes':len(base),'file_lba':OFFSET//512,'marker_lba':MARKER//512}
+    cut_static(base,pins)
     assert [i//512 for i in range(0,len(a),512) if a[i:i+512]!=b[i:i+512]]==[OFFSET//512]
     assert decode(a[OFFSET:OFFSET+512])==payload() and decode(b[OFFSET:OFFSET+512])==FINAL
     for pos in (0,8,10,12,171,172,176,511):
@@ -160,7 +285,7 @@ def static():
     q=(ROOT/'qmp-input.ps1').read_text();p=(ROOT/'desktop-persistence.ps1').read_text();h=(ROOT/'smoke.ps1').read_text();ci=(ROOT/'.github/workflows/ci.yml').read_text()
     assert all(f'REV={i+1} DIGEST={dig(*state)}' in q for i,state in enumerate(WRITE_STATES))
     assert f'REV=1 DIGEST={dig(*READ_STATES[0])}' in q
-    assert '-DesktopPersistence' in p and '--trace $log $phase' in p and 'snapshot=off,file=$private' in p
+    assert '-DesktopPersistence' in p and '--trace $log $phase' in p and 'snapshot=off,file=$activeDisk' in p and '$activeDisk=$private' in p and '$activeDisk=$reject' in p
     assert 'Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout' in h and 'Assert-Report $first \'desktop-document\'' in ci and 'desktop_document=1/1' in ci
     print('PASS: document disk oracle, exact single-sector difference, 8 corruptions rejected, native rebuild and ABI model (not VM)')
 
@@ -168,6 +293,16 @@ if __name__=='__main__':
     if len(sys.argv)==4 and sys.argv[1]=='--build':
         a,b=endpoint(Path(sys.argv[2]).read_bytes());pins=json.loads(PIN.read_text());assert sha(a)==pins['initial'] and sha(b)==pins['final']
         with Path(sys.argv[3]).open('xb') as f:f.write(a)
+    elif len(sys.argv)==5 and sys.argv[1]=='--build-cut':
+        a,partial,b=cut_images(Path(sys.argv[2]).read_bytes(),sys.argv[4]);pins=json.loads(PIN.read_text())['cuts'][sys.argv[4]]
+        assert (sha(a),sha(partial),sha(b))==(pins['initial'],pins['partial'],pins['final'])
+        with Path(sys.argv[3]).open('xb') as f:f.write(a)
+    elif len(sys.argv)==4 and sys.argv[1]=='--corrupt-cut':
+        raw=Path(sys.argv[2]).read_bytes();pins=json.loads(PIN.read_text())['cuts']['old']
+        assert sha(raw)==pins['partial'];out=corrupt_cut(raw);assert sha(out)==pins['reject']
+        with Path(sys.argv[3]).open('xb') as f:f.write(out)
+    elif len(sys.argv)==5 and sys.argv[1]=='--trace-cut':
+        validate_cut(Path(sys.argv[2]).read_text(encoding='utf-8-sig'),sys.argv[3],sys.argv[4]);print('PASS: document forced-cut trace',sys.argv[3],sys.argv[4])
     elif len(sys.argv)==4 and sys.argv[1]=='--trace':
         validate(Path(sys.argv[2]).read_text(encoding='utf-8-sig'),sys.argv[3]);print('PASS: document live trace',sys.argv[3])
     elif len(sys.argv)==1:static()

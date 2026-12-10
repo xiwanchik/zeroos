@@ -517,7 +517,7 @@ fn probe_inner(stage:&Scratch)->Result<(),Error>{
 pub(super) fn probe()->Result<(),Error>{
     if crc(b"123456789")!=0xcbf43926{return Err(Error::Format);}
     let mut stage=Scratch::new(STAGE_SECTORS);stage.stage_direct(11,4090,&[0x5a;12])?;
-    probe_inner(&stage)?;
+    probe_inner(&stage)?;document_cut_probe()?;
     serial::line("ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3");Ok(())
 }
 
@@ -526,6 +526,8 @@ pub(super) fn probe()->Result<(),Error>{
 // This marker is a format discriminator, not authentication.
 const DOCUMENT_MARKER_LBA:u64=111041;
 const DOCUMENT_MARKER:&[u8]=b"ZEROOS DESKTOP DATA V1";
+const DOCUMENT_CUT_OLD:&[u8]=b"ZEROOS DESKTOP CUT OLD V1";
+const DOCUMENT_CUT_NEW:&[u8]=b"ZEROOS DESKTOP CUT NEW V1";
 const DOCUMENT_SECTOR:u64=254*8;
 const DOCUMENT_SIZE:usize=176;
 const DOCUMENT_MAGIC:&[u8;8]=b"ZOSDOC01";
@@ -547,17 +549,42 @@ fn document_decode(raw:&[u8;512])->Result<[u8;DOCUMENT_BYTES],Error>{
     let mut result=[0u8;DOCUMENT_BYTES];result[..2].copy_from_slice(&raw[8..10]);result[2..].copy_from_slice(&raw[12..172]);
     if !document_payload(&result){return Err(Error::Format);}Ok(result)
 }
-fn document_admit<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+fn document_cut_mode(marker:&[u8;512],cut_enabled:bool)->Result<u8,Error>{
+    // Explicit operator diagnostic admission AND a distinct exact test marker.
+    // Normal document sessions cannot use a cut image; cut sessions cannot
+    // interrupt a normal document image. User ABI cannot select a cut.
+    let matches_marker=|name:&[u8]| &marker[..name.len()]==name && marker[name.len()..].iter().all(|&b|b==0);
+    let cut=if !cut_enabled && matches_marker(DOCUMENT_MARKER){0}
+        else if cut_enabled && matches_marker(DOCUMENT_CUT_OLD){1}
+        else if cut_enabled && matches_marker(DOCUMENT_CUT_NEW){2}
+        else{return Err(Error::Unsupported);};
+    Ok(cut)
+}
+fn document_cut_probe()->Result<(),Error>{
+    for (index,name) in [DOCUMENT_MARKER,DOCUMENT_CUT_OLD,DOCUMENT_CUT_NEW].into_iter().enumerate(){
+        let mut marker=[0u8;512];marker[..name.len()].copy_from_slice(name);
+        for enabled in [false,true]{
+            let expected=if enabled==(index!=0){Ok(index as u8)}else{Err(Error::Unsupported)};
+            if document_cut_mode(&marker,enabled)!=expected{return Err(Error::Format);}
+        }
+        // A nonzero suffix cannot be used to smuggle a new cut mode.
+        marker[511]=1;
+        if document_cut_mode(&marker,false)!=Err(Error::Unsupported)||document_cut_mode(&marker,true)!=Err(Error::Unsupported){return Err(Error::Format);}
+    }
+    if document_cut_mode(&[0;512],false)!=Err(Error::Unsupported)||document_cut_mode(&[0;512],true)!=Err(Error::Unsupported){return Err(Error::Format);}
+    Ok(())
+}
+fn document_admit<Bk:Backend>(disk:&mut Device<Bk>,cut_enabled:bool)->Result<u8,Error>{
     intent_nvme_admit(disk)?;
     let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
-    if &marker[..DOCUMENT_MARKER.len()]!=DOCUMENT_MARKER || marker[DOCUMENT_MARKER.len()..].iter().any(|&b|b!=0){return Err(Error::Unsupported);}
+    let cut=document_cut_mode(&marker,cut_enabled)?;
     let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
     let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
     let mut fs=Ext2::mount(&mut d)?;fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
     let (ino,file)=fs.lookup_entry("desktop.txt")?;
     if ino!=14 || file.mode!=0x8000 || file.links!=1 || file.size!=DOCUMENT_SIZE as u64 || file.used!=1 || file.blocks[0]!=254 || file.indirect!=0{return Err(Error::Format);}
-    Ok(())
+    Ok(cut)
 }
 fn document_journal<Bk:Backend>(v:&mut Device<Bk>,h:&Header)->Result<(),Error>{
     parse(h)?;
@@ -568,10 +595,10 @@ fn document_journal<Bk:Backend>(v:&mut Device<Bk>,h:&Header)->Result<(),Error>{
     document_decode(old)?;document_decode(new)?;Ok(())
 }
 #[inline(never)]
-pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES])->Result<(),Error>{
+pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES],cut_enabled:bool)->Result<(),Error>{
     // Reject malformed user data before any I/O. Only a copied payload arrives.
     let next=if write{Some(document_encode(record)?)}else{None};
-    document_admit(disk)?;
+    let cut=document_admit(disk,cut_enabled)?;
     let expected={
         let mut v=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
         let mut h=[0;512];get(&mut v,PART,&mut h)?;
@@ -588,6 +615,18 @@ pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,wr
                 let h=prepare(&mut v,&[StagedSector{lba:DOCUMENT_SECTOR,bytes:new}])?;
                 document_journal(&mut v,&h)?;
                 if workspace_inspect(&mut v)?!=(h,0){return Err(Error::Format);}
+                // Test-only interruption of the actual editor save path. The
+                // prepared journal is durable. For NEW, flush and independently
+                // reclassify the written endpoint before announcing the cut.
+                if cut!=0{
+                    let mask=u32::from(cut==2);
+                    if mask==1{apply_prefix(&mut v,&h,1)?;flush(&mut v)?;}
+                    if workspace_inspect(&mut v)?!=(h,mask){return Err(Error::Format);}
+                    let adapter=v.into_inner();
+                    if adapter.writes!=3+mask || adapter.flushes!=2+mask{return Err(Error::Format);}
+                    serial::line(if mask==0{"ZEROOS_P6_DOCUMENT_CUT MASK=0 WRITES=3 FLUSHES=2"}else{"ZEROOS_P6_DOCUMENT_CUT MASK=1 WRITES=4 FLUSHES=3"});
+                    crate::halt();
+                }
                 apply_prefix(&mut v,&h,1)?;flush(&mut v)?;
                 if recover(&mut v)?!=Some((1,1,1)){return Err(Error::Format);}new
         }else{old};

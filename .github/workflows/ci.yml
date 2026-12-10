@@ -373,9 +373,34 @@ jobs:
             & python tests/check_desktop_document.py --trace "$first/desktop-document-$phase.serial.log" $phase
             if ($LASTEXITCODE -ne 0){throw 'Desktop document aggregate trace failed'}
           }
+          foreach($cut in @('old','new')){
+            $dir=if ($cut -eq 'old'){$first}else{$second}
+            $case="desktop-document-cut-$cut"; $cutPin=$docPin.cuts.$cut
+            $phases=if ($cut -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
+            Assert-Report $dir $case $phases
+            $report=@(Get-Content -LiteralPath "$dir/$case-result.txt")
+            foreach($required in @("cut_mode=$cut","source_sha256=$($docPin.base)","initial_disk_sha256=$($cutPin.initial)","expected_disk_sha256=$($cutPin.final)","efi_sha256=$($manifest.efi)",'cut_host_kill=1','cut_process_handle=retained','recover_process_handle=retained','cut_wait_for_exit=True','recover_wait_for_exit=True','recover_qmp_quit_ack=1','recover_exit_code=0',"cut_disk_sha256=$($cutPin.partial)","recover_disk_sha256=$($cutPin.final)")){
+              if (@($report|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Desktop cut evidence missing: $case $required"}
+            }
+            $exit=@($report|Where-Object {$_ -match '^cut_exit_code=-?[0-9]+$'})
+            if ($exit.Count -ne 1 -or $exit[0] -ceq 'cut_exit_code=0' -or @($report|Where-Object {$_ -match '^cut_qmp_quit_ack='}).Count -ne 0){throw "Desktop cut not forced: $case"}
+            if ($cut -eq 'old'){
+              foreach($required in @('reject_process_handle=retained','reject_wait_for_exit=True','reject_qmp_quit_ack=1','reject_exit_code=0',"reject_input_sha256=$($cutPin.reject)","reject_disk_sha256=$($cutPin.reject)")){
+                if (@($report|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Desktop rejection evidence missing: $required"}
+              }
+            }
+            $pids=@($report|Where-Object {$_ -match '^(cut|reject|recover)_pid=[1-9][0-9]*$'}|ForEach-Object {($_ -split '=')[1]})
+            if ($pids.Count -ne $phases.Count -or @($pids|Sort-Object -Unique).Count -ne $phases.Count){throw "Desktop cut process identity mismatch: $case"}
+            foreach($phase in $phases){
+              if ((Get-Item -LiteralPath "$dir/$case-$phase.stderr.log").Length -ne 0){throw "Desktop cut QEMU stderr: $case"}
+              & python tests/check_desktop_document.py --trace-cut "$dir/$case-$phase.serial.log" $phase $cut
+              if ($LASTEXITCODE -ne 0){throw "Desktop cut aggregate trace failed: $case $phase"}
+            }
+          }
           New-Item -ItemType Directory -Force logs | Out-Null
           Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force
           Copy-Item -Path "$first/desktop-document-*" -Destination logs
+          Copy-Item -Path "$second/desktop-document-cut-new-*" -Destination logs
           Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
           foreach($shard in @('Recovery1','Recovery2')){
             $dir="$prefix-$shard"
@@ -393,9 +418,9 @@ jobs:
           }
           # Aggregation is explicit: do not present summed shard times as wall time.
           $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
-          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'desktop_document=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
-          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','desktop_document=1/1','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
-          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 original persistence pairs, 1 desktop pair, 21 recovery cases'
+          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'desktop_document=PASS';'desktop_document_cut_old=PASS';'desktop_document_cut_new=PASS';'desktop_document_reject=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
+          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','desktop_document=1/1','desktop_document_cuts=2/2','desktop_document_reject=1/1','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 original persistence pairs, 1 desktop pair, 2 desktop cut pairs, 1 desktop corruption rejection, 21 original recovery cases'
       - uses: actions/upload-artifact@v4
         if: success()
         with:

@@ -1156,9 +1156,9 @@ impl Runtime {
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         self.quiesce().is_ok()
     }
-    pub(crate) fn desktop_document(&mut self,write:bool,record:&mut [u8;crate::ext2::DOCUMENT_BYTES])->Result<(),crate::vfs::Error>{
+    pub(crate) fn desktop_document(&mut self,write:bool,record:&mut [u8;crate::ext2::DOCUMENT_BYTES],cut:bool)->Result<(),crate::vfs::Error>{
         if write && !crate::ext2::desktop_document_payload(record){return Err(crate::vfs::Error::Buffer);}
-        let result=self.with_session(EXT2_DOCUMENT_TARGET,false,false,|disk|crate::ext2::desktop_document(disk,write,record));
+        let result=self.with_session(EXT2_DOCUMENT_TARGET,false,false,|disk|crate::ext2::desktop_document(disk,write,record,cut));
         if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}
         result
     }
