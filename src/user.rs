@@ -474,6 +474,11 @@ const PROCESS_EXIT_RETURN: u64 = 40;
 enum ProcessState { Ready, Running, Blocked, Exited, Faulted, Cancelled }
 struct Process { pid: u64, uid:u64, space: paging::UserSpace, entry: u64, state: ProcessState }
 impl Process {
+    // All process admission paths begin with the unprivileged guest identity.
+    // Only the explicit operator-selected service role can change it before execution.
+    fn guest(pid: u64, entry: u64, space: paging::UserSpace) -> Self {
+        Self { pid, uid:abi::UID_GUEST, entry, space, state: ProcessState::Ready }
+    }
     unsafe fn create(frames: &mut crate::allocator::Frames, pid: u64) -> Option<Self> {
         Self::create_payload(frames, pid, PROCESS_PAYLOAD)
     }
@@ -481,7 +486,7 @@ impl Process {
         let space = paging::process_space(frames, payload)?;
         // Seed the expected PID only; the payload must observe a zeroed data word.
         write_volatile((space.stack_phys + 4088) as *mut u64, pid);
-        Some(Self { pid, uid:abi::UID_GUEST, entry: space.code, space, state: ProcessState::Ready })
+        Some(Self::guest(pid, space.code, space))
     }
     unsafe fn data(&self) -> u64 { read_volatile((self.space.stack_phys + 4080) as *const u64) }
     unsafe fn execute(&mut self) -> bool { self.execute_inner(None) }
@@ -1225,7 +1230,7 @@ impl TaskTable {
                 (image.entry, paging::multi_space(frames, &image)?)
             }
         };
-        let mut process = Process { pid, uid:abi::UID_GUEST, entry, space, state: ProcessState::Ready };
+        let mut process = Process::guest(pid, entry, space);
         if !process.space.nx {
             process.state = ProcessState::Cancelled;
             if !unsafe { process.destroy(frames) } { crate::halt(); }
@@ -2482,7 +2487,7 @@ pub unsafe fn elf_self_test(frames: &mut crate::allocator::Frames) -> bool {
     if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
     serial::line("ELF_HEADER_SELF_TEST_OK");
     let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
-    let mut process = Process { pid: 42, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
+    let mut process = Process::guest(42, image.entry, space);
     if frames.remaining() != before - 6 || process.space.code != elf::BASE { return false; }
     for (i, &b) in image.bytes.iter().enumerate() {
         if read_volatile((process.space.code_phys + i as u64) as *const u8) != b { return false; }
@@ -2516,7 +2521,7 @@ pub unsafe fn elf_multi_self_test(frames: &mut crate::allocator::Frames) -> bool
     if image.entry != elf::BASE+16 || image.segments[2].mem_size != 0x2008 { return false; }
     for pid in [43u64,44,45] {
         let Some(space) = paging::multi_space(frames,&image) else { return false; };
-        let mut p = Process { pid, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
+        let mut p = Process::guest(pid, image.entry, space);
         if frames.remaining() != before-10 || p.space.extra[..4].contains(&0)
             || p.space.extra[4..].iter().any(|&v|v!=0) { return false; }
         // Validate every byte, including page padding in the memory-only portion.
@@ -2576,7 +2581,7 @@ pub unsafe fn elf_native_self_test(frames: &mut crate::allocator::Frames) -> boo
         || image.segments[2].va != elf::BASE + 0x11000
         || image.segments[2].mem_size < 0x1008 || image.segments[2].mem_size > 0x2000 { serial::line("NATIVE DETAIL: unexpected segment layout"); return false; }
     let Some(space) = paging::multi_space(frames, &image) else { serial::line("NATIVE DETAIL: mapping failed"); return false; };
-    let mut p = Process { pid: 46, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
+    let mut p = Process::guest(46, image.entry, space);
     if frames.remaining() != before - 9 || p.space.extra[..3].contains(&0)
         || p.space.extra[3..].iter().any(|&v| v != 0) || !p.space.nx { serial::line("NATIVE DETAIL: page count or NX mismatch"); return false; }
     if read_volatile(p.space.extra[1] as *const u64) != 0x1234
@@ -2611,7 +2616,7 @@ pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u
     if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
     serial::line("DISK_APP_ELF_SELF_TEST_OK");
     let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
-    let mut p = Process { pid: 47, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
+    let mut p = Process::guest(47, image.entry, space);
     if frames.remaining() != before - 6 || p.space.code != elf::BASE { return false; }
     for (i,&b) in image.bytes.iter().enumerate() {
         if read_volatile((p.space.code_phys+i as u64) as *const u8) != b { return false; }
@@ -2632,7 +2637,7 @@ pub unsafe fn graphics_demo(frames:&mut crate::allocator::Frames)->Option<crate:
     let before=frames.remaining();let kernel=paging::current_cr3();
     let image=crate::elf::parse(include_bytes!("../apps/graphics.elf"))?;
     let space=paging::process_space_at(frames,image.bytes,Some((crate::elf::BASE>>39) as usize))?;
-    let mut p=Process{pid:48,entry:image.entry,space,state:ProcessState::Ready};
+    let mut p=Process::guest(48, image.entry, space);
     write_volatile(addr_of_mut!(GFX_BATCH),Some(crate::graphics::Batch::new()));
     let executed=p.execute();
     let batch=read_volatile(addr_of!(GFX_BATCH));

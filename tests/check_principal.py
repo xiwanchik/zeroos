@@ -1,6 +1,6 @@
 """Independent principal probe rebuild and source contract (not VM execution)."""
 from pathlib import Path
-import subprocess,tempfile
+import re,subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as d:
     obj=Path(d)/'app.o';raw=Path(d)/'app.bin'
@@ -13,7 +13,30 @@ assert 'GETUID: u64 = 0x5b05' in a and 'UID_GUEST: u64 = 1000' in a and 'UID_SER
 assert 'if uid!=UID_GUEST && uid!=UID_SERVICE' in a and 'if arg!=0 || reserved!=0' in a
 assert 'pub fn uid()->Result<u64>' in s
 assert 'write_volatile(addr_of_mut!(ACTIVE_UID), self.uid)' in u and 'write_volatile(addr_of_mut!(ACTIVE_UID), 0)' in u
-assert u.count('uid:abi::UID_GUEST,')==6 and 't.process.uid=if role==Role::Service' in u
+# Count syntax variants, not just already-correct UID initializers. A raw
+# Process literal (including Process{...}) must never bypass the constructor.
+def check_guest_construction(source):
+    literals = re.findall(r'(?<![\w:])Process\s*\{', source)
+    assert len(literals)==2  # struct declaration and impl, no expressions
+    assert len(re.findall(r'\b(?:struct|impl)\s+Process\s*\{', source))==2
+    assert source.count('uid:abi::UID_GUEST,')==1
+    assert 'fn guest(pid: u64, entry: u64, space: paging::UserSpace) -> Self {\n        Self { pid, uid:abi::UID_GUEST, entry, space, state: ProcessState::Ready }' in source
+    assert len(re.findall(r'\b(?:Self|Process)::guest\(', source))==7
+    assert 'Process::guest(48, image.entry, space)' in source  # graphics path
+    assert 'Some(Self::guest(pid, space.code, space))' in source
+    assert len(re.findall(r'\.uid\s*=(?!=)', source))==1
+    assert 't.process.uid=if role==Role::Service' in source
+check_guest_construction(u)
+# The exact syntax that caused E0063 must fail even though all other paths
+# still contain their normal identity defaults. Also reject an unsafe default.
+for broken in (u.replace('Process::guest(48, image.entry, space)', 'Process{pid:48,entry:image.entry,space,state:ProcessState::Ready}'),
+               u.replace('uid:abi::UID_GUEST,', 'uid:0,'),
+               u+'\nfn bypass() { task.process.uid=0; }\n'):
+    try:
+        check_guest_construction(broken)
+    except AssertionError:
+        continue
+    raise AssertionError('unsafe/missing identity constructor accepted')
 assert 'if uid!=abi::UID_GUEST{return Some(-13);}' in u and 'dst.process.uid!=uid' in u
 assert 't.process.uid==abi::UID_GUEST {Some(Block::FileRead' in u and 't.process.uid==abi::UID_GUEST && t.stdio.is_some()' in u
 assert ap.index('paging::current_cr3()!=job.key.root')<ap.index('if number==crate::user::abi::GETUID')
