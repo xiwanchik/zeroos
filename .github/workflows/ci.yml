@@ -88,6 +88,7 @@ jobs:
           python3 tests/check_packages.py | tee evidence/native-packages-model.txt
           python3 tests/check_principal.py | tee evidence/native-principal-model.txt
           python3 tests/check_alpha.py | tee evidence/native-alpha-model.txt
+          python3 tests/check_desktop_document.py | tee evidence/native-desktop-document-model.txt
           python3 tests/check_package_trace.py --self-test | tee evidence/native-package-trace-model.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
@@ -324,7 +325,21 @@ jobs:
           Assert-Report $second 'recovery-workspace-new' @('cut','recover')
           Assert-Report $second 'recovery-workspace-reject' @('cut','reject')
           Assert-Report $second 'recovery-workspace-user' @('cut','recover','read')
+          Assert-Report $first 'desktop-document' @('write','read')
+          $docPin=Get-Content tests/desktop-document-expected.json -Raw | ConvertFrom-Json
+          $docReport=@(Get-Content -LiteralPath "$first/desktop-document-result.txt")
+          foreach($required in @("source_sha256=$($docPin.base)","initial_disk_sha256=$($docPin.initial)","expected_disk_sha256=$($docPin.final)","efi_sha256=$($manifest.efi)",'write_qmp_quit_ack=1','read_qmp_quit_ack=1','write_exit_code=0','read_exit_code=0',"write_disk_sha256=$($docPin.final)","read_disk_sha256=$($docPin.final)")){
+            if (@($docReport|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Desktop persistence evidence missing: $required"}
+          }
+          $docPids=@($docReport|Where-Object {$_ -match '^(write|read)_pid=[1-9][0-9]*$'}|ForEach-Object {($_ -split '=')[1]})
+          if ($docPids.Count -ne 2 -or $docPids[0] -eq $docPids[1]){throw 'Desktop persistence process identity mismatch'}
+          foreach($phase in @('write','read')){
+            if ((Get-Item -LiteralPath "$first/desktop-document-$phase.stderr.log").Length -ne 0){throw 'Desktop document QEMU stderr'}
+            & python tests/check_desktop_document.py --trace "$first/desktop-document-$phase.serial.log" $phase
+            if ($LASTEXITCODE -ne 0){throw 'Desktop document aggregate trace failed'}
+          }
           New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item -Path "$first/desktop-document-*" -Destination logs
           Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
           foreach($shard in @('Recovery1','Recovery2')){
             $dir="$prefix-$shard"
@@ -342,9 +357,9 @@ jobs:
           }
           # Aggregation is explicit: do not present summed shard times as wall time.
           $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
-          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
-          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
-          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 persistence pairs, 21 recovery cases'
+          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'desktop_document=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
+          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','desktop_document=1/1','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 original persistence pairs, 1 desktop pair, 21 recovery cases'
       - uses: actions/upload-artifact@v4
         if: success()
         with:

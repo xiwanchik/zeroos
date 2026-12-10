@@ -26,6 +26,14 @@ Notepad is a native ELF, not kernel-rendered application logic. Its private docu
 
 The approved reference remains the visual target; this candidate uses simple integer ribbon bands, graphite/mint palette, panel and responsive left launcher, not a pixel-perfect rendering. No default graphical boot, Cyrillic font, GPU mirroring, persistent settings/data, real Files/Terminal/Settings/Apps clients or performance qualification yet.
 
-## Native Files browser candidate
+## Native Files browser (qualified at 670685b / CI 48528368024)
 
 Search FILES in the launcher. N/P select next/previous directory entry, Enter opens a directory or previews the first eight file bytes in hex, B returns to /ext2, Q exits. The 32x6 text surface displays path, type (F/D), name, preview or error/end. Path <=31 bytes, names <=24 printable ASCII bytes; longer or unsupported entries show error. The process owns the browsing state. Only the Files role additionally receives the existing read-only file ABI (0x5b02); this grant is not the exclusive workspace mutation capability and gives no raw device access. Normal FULL checks the denied mutation request, six actual reads, framebuffer evidence, exit and zero handles; diagnostic FULL checks the identical ELF without the grant. No write operation or saved-document claim.
+
+## Bounded durable document candidate
+
+`ALPHA DATA` selects a distinct native Notepad client; Tab, search NOTEPAD, Enter. F2 saves and F3 reloads the one preallocated ext2 `desktop.txt` document, with 160 printable ASCII cells and a cursor (line breaks are represented by padding). No normal Notepad/Files write grant. Errors are visible and do not replace the current text; closing prompts for confirmation even if the latest edit was saved. No general file opening or namespace mutations yet.
+
+The document-specific file capability uses 0x5b02, ops 25=open and 26=save, RDX points to a 64-byte private request, R8=64; words: op, zero, pointer to 162-byte payload, 162, four zero words. Payload: LE u16 cursor <=160 and 160 printable ASCII bytes with spaces after cursor. No overlap, cross-task pointer, generic file or device access. Successful result 162; -38 no grant/other op, -14 bad pointer, -22 malformed, -95 unsupported data format, -5 transport/corruption failure. Only one admitted document process. Normal unsupported volumes never receive document writes.
+
+QEMU-only derived image is produced with `python tests/check_desktop_document.py --build BASE OUTPUT` from exact pinned ext2 NVMe fixture, output must not exist. Marker is format identity only. Disk file record: magic ZOSDOC01, LE cursor, two reserved zero bytes, 160 cells, CRC32; fixed size 176. Journal restricted to one data sector and three journal sectors, old/new record validation and whole-volume audit before recovery; no arbitrary disk or physical hardware qualification. FULL requires both clean cold boots on the same separate raw image and exact whole-disk SHA. New crash-cut/corrupt-journal guest tests remain open. The original FULL scenarios and diagnostic journal remain separate.

@@ -5,6 +5,7 @@ if (-not (Test-Path 'esp/EFI/BOOT/BOOTX64.EFI')) { throw 'Build first.' }
 . "$PSScriptRoot/firmware.ps1"
 . "$PSScriptRoot/qmp-input.ps1"
 . "$PSScriptRoot/persistence.ps1"
+. "$PSScriptRoot/desktop-persistence.ps1"
 $pair = Get-ZeroFirmware -QemuPath $QemuPath -Firmware $Firmware -FirmwareVars $FirmwareVars
 New-Item -ItemType Directory -Force 'logs' | Out-Null
 $results = @()
@@ -115,6 +116,7 @@ if ($QualificationShard -in @('Recovery1','Recovery2')){
     foreach($case in $names){
         if ((Get-Content -LiteralPath "logs/$case-result.txt") -notcontains 'final_status=PASS'){throw "Recovery shard $case not PASS"}
     }
+    if ($QualificationShard -eq 'Recovery1'){Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout; 'desktop_document=PASS' | Add-Content 'logs/test-mode.txt'}
     'recovery=PASS' | Add-Content 'logs/test-mode.txt'
     ("recovery_wall={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
     'shard_status=PASS' | Add-Content 'logs/test-mode.txt'
@@ -1264,8 +1266,14 @@ if ($effectiveMode -eq 'FULL' -and $persistenceStatus -eq 'PASS') {
     }
     catch { $recoveryStatus='FAIL'; Write-Host ('RECOVERY FAIL: '+$_.Exception.Message) }
 }
+$desktopDocumentStatus='SKIPPED'
+if ($effectiveMode -eq 'FULL' -and $recoveryStatus -eq 'PASS') {
+    try {Invoke-ZeroDesktopPersistence $pair $pin $efiHash $Timeout;$desktopDocumentStatus='PASS'}
+    catch {$desktopDocumentStatus='FAIL';Write-Host ('DESKTOP DOCUMENT FAIL: '+$_.Exception.Message)}
+}
+"desktop_document=$desktopDocumentStatus" | Add-Content 'logs/test-mode.txt'
 "recovery=$recoveryStatus" | Add-Content 'logs/test-mode.txt'
 Write-Host "RECOVERY $recoveryStatus"
 ("smoke_total={0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
 Write-Host ("SMOKE TOTAL: {0:F2}s" -f $smokeTimer.Elapsed.TotalSeconds)
-if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $batchPersistenceStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }
+if (@($results | Where-Object { $_ -match ' FAIL ' }).Count -gt 0 -or ($effectiveMode -eq 'FULL' -and $persistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $recoveryStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $binaryPersistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $batchPersistenceStatus -ne 'PASS') -or ($effectiveMode -eq 'FULL' -and $desktopDocumentStatus -ne 'PASS')) { throw 'Smoke test failed. See logs/.' }

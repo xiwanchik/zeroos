@@ -185,7 +185,8 @@ def static():
     host=(ROOT/'smoke.ps1').read_text(); ci=(ROOT/'.github/workflows/ci.yml').read_text();q=(ROOT/'qmp-input.ps1').read_text()
     assert '& python tests/check_alpha.py $log' in host and '$packageTraceOk -and $alphaTraceOk' in host
     assert 'python3 tests/check_alpha.py | tee' in ci and '& python tests/check_alpha.py "$matrix/$profile.serial.log"' in ci
-    assert q.index("Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'")<q.index("Wait-Guest 'ZEROOS_P6_ALPHA_CLIENT_END SLOT=1 STATE=FAULTED'")<q.index("Wait-Guest 'ZEROOS_P6_ALPHA_PRESENT SLOT=2 REV=2'")<q.index("Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'")
+    normal_q=q[q.index("if ($NormalOnly)"): ]
+    assert normal_q.index("Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'")<normal_q.index("Wait-Guest 'ZEROOS_P6_ALPHA_CLIENT_END SLOT=1 STATE=FAULTED'")<normal_q.index("Wait-Guest 'ZEROOS_P6_ALPHA_PRESENT SLOT=2 REV=2'")<normal_q.index("Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'")
     for w,h in [(640,480),(800,600),(1024,768),(1280,720)]:
         rects=[(24+i*(w-48-192)//2,80+i*24) for i in range(3)]
         assert all(x>=0 and x+192<=w and y+168<=h-50 for x,y in rects)

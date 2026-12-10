@@ -274,7 +274,7 @@ impl Decoder {
             0x1e..=0x26 => b"asdfghjkl"[(code-0x1e) as usize],
             0x2c..=0x32 => b"zxcvbnm"[(code-0x2c) as usize],
             0x0c => b'-', 0x34 => b'.', 0x35 => b'/', 0x39 => b' ',
-            0x01 => 27, 0x0e => 8, 0x0f => 9, 0x1c => b'\r', _ => return None,
+            0x01 => 27, 0x0e => 8, 0x0f => 9, 0x1c => b'\r', 0x3c=>0x81, 0x3d=>0x82, _ => return None,
         };
         Some(if ch.is_ascii_alphabetic() && ((self.shift != 0) ^ self.caps) { ch.to_ascii_uppercase() } else { ch })
     }
@@ -288,5 +288,6 @@ pub fn self_test() -> bool {
         && d.feed(0x3a).is_none() && d.feed(0x26) == Some(b'L')
         && d.feed(0x3a).is_none() && d.feed(0x19) == Some(b'p')
         && d.feed(0xe0).is_none() && d.feed(0x48).is_none()
+        && d.feed(0x3c)==Some(0x81) && d.feed(0xbc).is_none() && d.feed(0x3d)==Some(0x82) && d.feed(0xbd).is_none()
         && d.feed(0x01) == Some(27) && d.feed(0x0e) == Some(8) && d.feed(0x0f)==Some(9) && d.feed(0x8f).is_none() && d.feed(0x1c) == Some(b'\r')
 }

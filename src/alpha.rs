@@ -22,17 +22,17 @@ impl Menu{
 #[derive(Clone,Copy)]
 enum Drag{Move(usize,usize,usize),Resize(usize)}
 impl Drag{fn slot(self)->usize{match self{Self::Move(i,_,_)|Self::Resize(i)=>i}}}
-pub(crate) struct Session{w:usize,h:usize,windows:[Option<Window>;N],order:[usize;N],drag:Option<Drag>,baseline:u64,ready:bool,menu:Option<Menu>,confirm:bool}
+pub(crate) struct Session{w:usize,h:usize,windows:[Option<Window>;N],order:[usize;N],drag:Option<Drag>,baseline:u64,ready:bool,menu:Option<Menu>,confirm:bool,data_mode:bool}
 impl Session {
-    pub(crate) fn start(f:Frame,tasks:&mut TaskTable,frames:&mut Frames)->Option<Self>{
+    pub(crate) fn start(f:Frame,tasks:&mut TaskTable,frames:&mut Frames,data_mode:bool)->Option<Self>{
         let(w,h)=f.dimensions();if w<640||h<480||tasks.list().next().is_some(){return None;}
-        let mut session=Self{w,h,windows:[None;N],order:[0,1,2,3,4],drag:None,baseline:frames.remaining(),ready:false,menu:None,confirm:false};
+        let mut session=Self{w,h,windows:[None;N],order:[0,1,2,3,4],drag:None,baseline:frames.remaining(),ready:false,menu:None,confirm:false,data_mode};
         for i in 0..3{
             let Some(pid)=tasks.spawn_alpha_client(frames,i) else{session.stop(tasks,frames);return None;};
             session.windows[i]=Some(session.window(i,pid));
             serial::write("ZEROOS_P6_ALPHA_CLIENT SLOT=");serial::number(i as u64);serial::write(" PID=");serial::number(pid);serial::line("");
         }
-        session.draw(f,tasks);serial::line("ZEROOS_P6_ALPHA_SESSION_OPEN");Some(session)
+        session.draw(f,tasks);serial::line("ZEROOS_P6_ALPHA_SESSION_OPEN");if data_mode{serial::line("ZEROOS_P6_DOCUMENT_MODE");}Some(session)
     }
     fn window(&self,i:usize,pid:u64)->Window{
         let mut a=Window{pid,x:if i>=NOTE{(self.w-W)/2}else{24+i*(self.w-48-W)/2},y:80+i*24,w:W,h:H,minimized:false,revision:0,input_tsc:None};a.clamp(self.w,self.h);a
@@ -47,7 +47,7 @@ impl Session {
         // Large flat bands avoid per-pixel gradients on the CPU GOP path.
         for y in (0..self.h-BAR).step_by(4){let t=y*1024/(self.h-BAR);let x=self.w*(640usize.saturating_sub(t*t/1536))/1024;let x2=self.w*(980usize.saturating_sub(t*t/1024))/1024;
             f.rect(x,y,self.w-x,4,0x293535);f.rect(x2,y,self.w-x2,4,0x40514e);}
-        f.text(20,18,b"ZEROOS / DESKTOP ALPHA",2,ACTIVE);
+        f.text(20,18,if self.data_mode{b"ZEROOS / DESKTOP DATA"}else{b"ZEROOS / DESKTOP ALPHA"},2,ACTIVE);
         f.text(20,44,b"TAB APPS / ESC BACK / DRAG TITLE OR CORNER",1,TEXT);
         for &i in &self.order{
             let Some(a)=self.windows[i] else{continue;};if a.minimized{continue;}
@@ -80,7 +80,7 @@ impl Session {
             for i in 0..MENU.len(){let a=self.menu_item(i);f.rect(a.x0,a.y0,144,44,if m.matches(i){CARD}else{BG});f.text(a.x0+8,a.y0+12,MENU[i],1,if m.matches(i){ACTIVE}else{0x94aaa2});}
             f.text(r.x0+80,r.y1-15,b"ENTER: MATCH / ESC: CLOSE",1,TEXT);
         }
-        if self.confirm{let (x,y)=((self.w-300)/2,(self.h-100)/2);f.rect(x,y,300,100,PANEL);f.text(x+12,y+16,b"DISCARD VOLATILE NOTES?",2,ACTIVE);f.rect(x+8,y+40,138,48,CARD);f.rect(x+150,y+40,142,48,CARD);f.text(x+18,y+58,b"Y: DISCARD",1,TEXT);f.text(x+160,y+58,b"N / ESC: KEEP",1,TEXT);}
+        if self.confirm{let (x,y)=((self.w-300)/2,(self.h-100)/2);f.rect(x,y,300,100,PANEL);f.text(x+12,y+16,b"DISCARD UNSAVED NOTES?",2,ACTIVE);f.rect(x+8,y+40,138,48,CARD);f.rect(x+150,y+40,142,48,CARD);f.text(x+18,y+58,b"Y: DISCARD",1,TEXT);f.text(x+160,y+58,b"N / ESC: KEEP",1,TEXT);}
     }
     pub(crate) fn needs_poll(&self,tasks:&TaskTable)->bool{
         self.windows.iter().flatten().any(|a|tasks.console_finished(a.pid).is_some() || tasks.gui_surface(a.pid).is_some_and(|s|s.revision()!=a.revision))
@@ -142,7 +142,7 @@ impl Session {
         self.menu=None;
         if i<N{
             let fresh=self.windows[i].is_none();
-            if fresh{let Some(pid)=tasks.spawn_alpha_client(frames,i) else{serial::line("DESKTOP LAUNCH REFUSED");self.draw(f,tasks);return;};self.windows[i]=Some(self.window(i,pid));}
+            if fresh{let Some(pid)=(if self.data_mode && i==NOTE{tasks.spawn_alpha_document(frames)}else{tasks.spawn_alpha_client(frames,i)}) else{serial::line("DESKTOP LAUNCH REFUSED");self.draw(f,tasks);return;};self.windows[i]=Some(self.window(i,pid));}
             let a=self.windows[i].as_mut().unwrap();a.minimized=false;let pid=a.pid;self.raise(i);self.draw(f,tasks);
             if i==FILES{serial::write(if fresh{"ZEROOS_P6_FILES_LAUNCH PID="}else{"ZEROOS_P6_FILES_ACTIVATE PID="});serial::number(pid);serial::line("");}
             else{serial::write(if fresh{"ZEROOS_P6_DESKTOP_LAUNCH SLOT="}else{"ZEROOS_P6_DESKTOP_ACTIVATE SLOT="});serial::number(i as u64);serial::write(" PID=");serial::number(pid);serial::line("");}
@@ -161,6 +161,7 @@ impl Session {
         if let Some(mut m)=self.menu{match byte{27|9=>{self.menu=None;self.draw(f,tasks);serial::line("ZEROOS_P6_DESKTOP_MENU_CLOSED");},b'\r'|b'\n'=>{if let Some(i)=m.first(){self.activate(f,tasks,frames,i);}},8|127=>{m.len=m.len.saturating_sub(1);self.menu=Some(m);self.draw(f.clipped(self.menu_region()),tasks);},32..=126 if m.len<m.query.len()=>{m.query[m.len]=byte.to_ascii_uppercase();m.len+=1;self.menu=Some(m);self.draw(f.clipped(self.menu_region()),tasks);},_=>{}}return false;}
         if byte==9{self.menu=Some(Menu::new());self.drag=None;self.draw(f,tasks);serial::line("ZEROOS_P6_DESKTOP_MENU_OPEN");return false;}
         if byte==27{if self.windows[NOTE].is_some(){self.windows[NOTE].as_mut().unwrap().minimized=false;self.raise(NOTE);self.ask_discard(f,tasks);return false;}return true;}
+        if byte>=128 && !(self.data_mode && self.focused()==Some(NOTE) && matches!(byte,0x81|0x82)){return false;}
         if self.focused().is_some_and(|i|i<NOTE)&&(b'1'..=b'3').contains(&byte){let i=(byte-b'1') as usize;if let Some(a)=self.windows[i].as_mut(){a.minimized=false;self.raise(i);self.draw(f,tasks);serial::write("ZEROOS_P6_ALPHA_FOCUS SLOT=");serial::number(i as u64);serial::line("");}return false;}
         if let Some(i)=self.focused(){if let Some(a)=self.windows[i].as_mut(){if tasks.gui_event(a.pid,1u64<<32|u64::from(byte)){a.input_tsc=Some(unsafe{crate::timer::tsc()});}else{serial::line("ALPHA INPUT QUEUE FULL");}}}false
     }

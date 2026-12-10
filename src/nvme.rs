@@ -20,6 +20,7 @@ const EXT2_INTENT_TARGET:u64=u64::MAX-8;
 const EXT2_INTENT_COMMIT_TARGET:u64=u64::MAX-9;
 const EXT2_SECTOR_COLD_TARGET:u64=u64::MAX-10;
 const EXT2_WORKSPACE_TARGET:u64=u64::MAX-11;
+const EXT2_DOCUMENT_TARGET:u64=u64::MAX-12;
 fn log(label: &str, value: u64) { serial::write(label); serial::number(value); serial::line(""); }
 unsafe fn load(base: u64, offset: u64) -> u32 { read_volatile((base + offset) as *const u32) }
 unsafe fn store(base: u64, offset: u64, v: u32) { write_volatile((base + offset) as *mut u32, v); }
@@ -164,6 +165,7 @@ impl WriteBackend for Nvme<'_> {
             else if self.write_target==EXT2_INTENT_COMMIT_TARGET{crate::ext2::fixture_sector_journal_write_allowed(lba)}
             else if self.write_target==EXT2_SECTOR_COLD_TARGET{crate::ext2::fixture_sector_journal_write_allowed(lba)}
             else if self.write_target==EXT2_WORKSPACE_TARGET{crate::ext2::fixture_workspace_write_allowed(lba)}
+            else if self.write_target==EXT2_DOCUMENT_TARGET{crate::ext2::desktop_document_write_allowed(lba)}
             else {lba==self.write_target};
         if self.cache.is_some() || !permitted || count!=1 {return Err(Error::Range);}
         if src.len()!=512 {return Err(Error::Buffer);}
@@ -596,6 +598,7 @@ impl Runtime {
                         else if target==EXT2_INTENT_TARGET {log("ZEROOS_P3_EXT2_INTENT_DMA: ",backend.commands as u64);}
                         else if target==EXT2_SECTOR_COLD_TARGET {log("ZEROOS_P3_SECTOR_COLD_DMA: ",backend.commands as u64);}
                         else if target==EXT2_WORKSPACE_TARGET {log("ZEROOS_P3_WORKSPACE_DMA: ",backend.commands as u64);}
+                        else if target==EXT2_DOCUMENT_TARGET {log("ZEROOS_P6_DOCUMENT_DMA: ",backend.commands as u64);}
                         else {log("ZEROOS_P3_COHERENCE_DMA_CMDS: ",backend.commands as u64);}
                         if persistent && transport_ok {
                             evidence=Some((reused,start,backend.io.cid,backend.commands,backend.io.head,backend.io.phase));
@@ -641,6 +644,8 @@ impl Runtime {
             serial::line("ZEROOS_P3_EXT2_INTENT_STOP_OK");
         } else if target==EXT2_SECTOR_COLD_TARGET {
             serial::line("ZEROOS_P3_SECTOR_COLD_STOP_OK");
+        } else if target==EXT2_DOCUMENT_TARGET {
+            serial::line("ZEROOS_P6_DOCUMENT_STOP_OK");
         } else if target==EXT2_WORKSPACE_TARGET {
             serial::line("ZEROOS_P3_WORKSPACE_STOP_OK");
         } else if target==EXT2_LIFE_REOPEN_TARGET {
@@ -1150,6 +1155,12 @@ impl Runtime {
         let result=self.with_session(EXT2_LIFE_ROLLBACK_TARGET,false,false,|disk|crate::ext2::fixture_recovery_rollback(disk,reject_probe));
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         self.quiesce().is_ok()
+    }
+    pub(crate) fn desktop_document(&mut self,write:bool,record:&mut [u8;crate::ext2::DOCUMENT_BYTES])->Result<(),crate::vfs::Error>{
+        if write && !crate::ext2::desktop_document_payload(record){return Err(crate::vfs::Error::Buffer);}
+        let result=self.with_session(EXT2_DOCUMENT_TARGET,false,false,|disk|crate::ext2::desktop_document(disk,write,record));
+        if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}
+        result
     }
     pub(crate) fn ext2_workspace_attach(&mut self)->bool{
         if self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::fixture_workspace_attach(disk)).is_err(){

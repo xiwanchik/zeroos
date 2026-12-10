@@ -520,3 +520,89 @@ pub(super) fn probe()->Result<(),Error>{
     probe_inner(&stage)?;
     serial::line("ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3");Ok(())
 }
+
+// Desktop data is an explicitly provisioned private QEMU image, never the
+// original fixture. A single ext2 file is preallocated; no namespace grant.
+// This marker is a format discriminator, not authentication.
+const DOCUMENT_MARKER_LBA:u64=111041;
+const DOCUMENT_MARKER:&[u8]=b"ZEROOS DESKTOP DATA V1";
+const DOCUMENT_SECTOR:u64=254*8;
+const DOCUMENT_SIZE:usize=176;
+const DOCUMENT_MAGIC:&[u8;8]=b"ZOSDOC01";
+pub(super) fn document_allowed(lba:u64)->bool{
+    lba==NVME_EXT2_FIRST+DOCUMENT_SECTOR || (GAP..GAP+3).contains(&lba)
+}
+pub(super) fn document_payload(raw:&[u8;DOCUMENT_BYTES])->bool{
+    let cursor=u16at(raw,0) as usize;
+    cursor<=160 && raw[2..].iter().all(|b|(32..=126).contains(b)) && raw[2+cursor..].iter().all(|&b|b==b' ')
+}
+fn document_encode(raw:&[u8;DOCUMENT_BYTES])->Result<[u8;512],Error>{
+    if !document_payload(raw){return Err(Error::Buffer);}
+    let mut out=[0u8;512];out[..8].copy_from_slice(DOCUMENT_MAGIC);
+    out[8..10].copy_from_slice(&raw[..2]);out[12..172].copy_from_slice(&raw[2..]);
+    let sum=crc(&out[..172]);put(&mut out,172,sum);Ok(out)
+}
+fn document_decode(raw:&[u8;512])->Result<[u8;DOCUMENT_BYTES],Error>{
+    if &raw[..8]!=DOCUMENT_MAGIC || raw[10..12]!=[0;2] || u32at(raw,172)!=crc(&raw[..172]) || raw[DOCUMENT_SIZE..].iter().any(|&b|b!=0){return Err(Error::Format);}
+    let mut result=[0u8;DOCUMENT_BYTES];result[..2].copy_from_slice(&raw[8..10]);result[2..].copy_from_slice(&raw[12..172]);
+    if !document_payload(&result){return Err(Error::Format);}Ok(result)
+}
+fn document_admit<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    intent_nvme_admit(disk)?;
+    let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
+    if &marker[..DOCUMENT_MARKER.len()]!=DOCUMENT_MARKER || marker[DOCUMENT_MARKER.len()..].iter().any(|&b|b!=0){return Err(Error::Unsupported);}
+    let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut d)?;fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
+    let (ino,file)=fs.lookup_entry("desktop.txt")?;
+    if ino!=14 || file.mode!=0x8000 || file.links!=1 || file.size!=DOCUMENT_SIZE as u64 || file.used!=1 || file.blocks[0]!=254 || file.indirect!=0{return Err(Error::Format);}
+    Ok(())
+}
+fn document_journal<Bk:Backend>(v:&mut Device<Bk>,h:&Header)->Result<(),Error>{
+    parse(h)?;
+    // Reject a foreign workspace record BEFORE any flush or recovery write.
+    if count(h)!=1 || entry(h,0).0!=DOCUMENT_SECTOR{return Err(Error::Format);}
+    let mut row=[0;1024];pair(v,h,0,&mut row)?;
+    let old:&[u8;512]=row[..512].try_into().unwrap();let new:&[u8;512]=row[512..].try_into().unwrap();
+    document_decode(old)?;document_decode(new)?;Ok(())
+}
+#[inline(never)]
+pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES])->Result<(),Error>{
+    // Reject malformed user data before any I/O. Only a copied payload arrives.
+    let next=if write{Some(document_encode(record)?)}else{None};
+    document_admit(disk)?;
+    let expected={
+        let mut v=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+        let mut h=[0;512];get(&mut v,PART,&mut h)?;
+        let recovered=if h==[0;512]{virgin(&mut v)?;None}
+        else{
+            document_journal(&mut v,&h)?;
+            let (_,before)=workspace_inspect(&mut v)?;
+            if recover(&mut v)?!=Some((before,before,1)){return Err(Error::Format);}
+            Some(before)
+        };
+        let mut old=[0;512];get(&mut v,DOCUMENT_SECTOR,&mut old)?;document_decode(&old)?;
+        let changed=next.is_some_and(|new|old!=new);
+        let expected=if let Some(new)=next.filter(|_|changed){
+                let h=prepare(&mut v,&[StagedSector{lba:DOCUMENT_SECTOR,bytes:new}])?;
+                document_journal(&mut v,&h)?;
+                if workspace_inspect(&mut v)?!=(h,0){return Err(Error::Format);}
+                apply_prefix(&mut v,&h,1)?;flush(&mut v)?;
+                if recover(&mut v)?!=Some((1,1,1)){return Err(Error::Format);}new
+        }else{old};
+        let adapter=v.into_inner();
+        if adapter.writes!=3*(recovered.is_some() as u32)+7*(changed as u32)
+            || adapter.flushes!=3*(recovered.is_some() as u32)+6*(changed as u32){return Err(Error::Format);}
+        if let Some(mask)=recovered{serial::write("ZEROOS_P6_DOCUMENT_RECOVERED MASK=");serial::number(mask as u64);serial::line("");}
+        if changed{serial::line("ZEROOS_P6_DOCUMENT_COMMITTED WRITES=7 FLUSHES=6");}
+        else if write{serial::line("ZEROOS_P6_DOCUMENT_UNCHANGED");}
+        expected
+    };
+    // Read through the mounted ext2 file, not just the raw target sector.
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+    let mut actual=[0u8;512];if fs.read_range("desktop.txt",0,&mut actual[..DOCUMENT_SIZE])?!=DOCUMENT_SIZE || actual!=expected{return Err(Error::Io);}
+    let verified=document_decode(&actual)?;if write && verified!=*record{return Err(Error::Io);}*record=verified;
+    serial::line(if write{"ZEROOS_P6_DOCUMENT_SAVE_VERIFIED"}else{"ZEROOS_P6_DOCUMENT_OPEN_VERIFIED"});Ok(())
+}

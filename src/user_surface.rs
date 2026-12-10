@@ -14,6 +14,7 @@ const SIZE:usize=include_bytes!("../apps/alpha_a.bin").len();
 static NOTE:[u8;4096+include_bytes!("../apps/alpha_note.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_note.bin"));
 static FILES:[u8;4096+include_bytes!("../apps/alpha_files.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_files.bin"));
 const CLIENTS:[&[u8];5]=[&A,&B,&C,&NOTE,&FILES];
+static DOCUMENT:[u8;4096+include_bytes!("../apps/alpha_document.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_document.bin"));
 pub(crate) const TEXT_COLS:usize=32;
 pub(crate) const TEXT_ROWS:usize=6;
 pub(crate) const TEXT_CELLS:usize=TEXT_COLS*TEXT_ROWS;
@@ -24,10 +25,10 @@ pub(crate) fn text_digest(cells:&[u8;TEXT_CELLS])->u64{
 
 pub(crate) struct Surface {
     pixels:[u32;PIXELS], text:Option<[u8;TEXT_CELLS]>, revision:u64,
-    events:[u64;8], head:usize, len:usize,
+    events:[u64;8], head:usize, len:usize, document:bool,
 }
 impl Surface {
-    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0}}
+    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false}}
     fn push(&mut self,event:u64)->bool{
         if self.len==self.events.len(){return false;}
         self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
@@ -72,6 +73,7 @@ impl Surface {
             _=>Some(-22),
         }
     }
+    pub(super) fn document(&self)->bool{self.document}
     pub(crate) fn revision(&self)->u64{self.revision}
     pub(crate) fn pixels(&self)->&[u32;PIXELS]{&self.pixels}
     pub(crate) fn text(&self)->Option<&[u8;TEXT_CELLS]>{self.text.as_ref()}
@@ -86,6 +88,12 @@ impl TaskTable {
         // No workspace mutation plan, device mapping or AP placement.
         if role==4{t.file_probe=true;}
         Some(pid)
+    }
+    pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+        self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.document())){return None;}
+        let pid=self.spawn_runtime_elf(frames,&DOCUMENT)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        let mut surface=Surface::new(true);surface.document=true;t.surface=Some(surface);t.file_probe=true;Some(pid)
     }
     pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
         self.guard();self.slots.iter().flatten().find(|t|t.process.pid==pid && t.owner.is_none() && !finished(t.process.state))?.surface.as_ref()
@@ -179,6 +187,11 @@ impl TaskTable {
         if self.spawn_runtime_elf(frames,&FILES)!=Some(24006){return false;}
         for _ in 0..16{if self.dispatch()==Some((24006,"EXITED")){break;}}
         if self.console_finished(24006)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24006))!=1
+            || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        // The same disk editor with no explicit document grant must exit 77.
+        if self.spawn_runtime_elf(frames,&DOCUMENT)!=Some(24007){return false;}
+        for _ in 0..16{if self.dispatch()==Some((24007,"EXITED")){break;}}
+        if self.console_finished(24007)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24007))!=1
             || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
         serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
     }
