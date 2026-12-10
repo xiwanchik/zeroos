@@ -72,3 +72,7 @@ The FAT32/SMP correction 1288321 executed disk shell, CAT and SERVICE in all thr
 ## Principal construction correction
 
 CI 48488505907 failed at the legacy graphics Process literal before VM execution. All seven construction sites now route through the single guest constructor, with UID 1000 and Ready state. The explicit operator-selected service role remains the only UID assignment after construction. The principal source gate rejects the original compact literal form, unsafe UID 0 default and extra credential mutation. Exact Rust/UEFI and FULL qualification still pending.
+
+## P4 closure and Alpha extension
+
+P4 qualified and closed at 0d2af63 / CI 48489420421 (see STATUS.md). Optional GUI_PRESENT/GUI_WAIT wrappers and explicit admission are the next P6-alpha candidate, documented in [ALPHA_SURFACE_ABI.md](ALPHA_SURFACE_ABI.md). Base ABI version 1.0 is unchanged.

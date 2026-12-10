@@ -1,0 +1,136 @@
+//! Explicit BSP-owned native GUI capability. Copied pixels and queued events.
+use super::*;
+
+pub(crate) const COLS:usize=16;
+pub(crate) const ROWS:usize=12;
+pub(crate) const PIXELS:usize=COLS*ROWS;
+const BYTES:u64=(PIXELS*4) as u64;
+const _:()=assert!(PIXELS==abi::GUI_PIXELS);
+const COLORS:[u32;3]=[0x65b59a,0x8c9bc8,0xd9b78c];
+static A:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_a.bin"));
+static B:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_b.bin"));
+static C:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_c.bin"));
+const SIZE:usize=include_bytes!("../apps/alpha_a.bin").len();
+const CLIENTS:[&[u8];3]=[&A,&B,&C];
+
+pub(crate) struct Surface {
+    pixels:[u32;PIXELS], revision:u64,
+    events:[u64;8], head:usize, len:usize,
+}
+impl Surface {
+    fn new()->Self{Self{pixels:[0;PIXELS],revision:0,events:[0;8],head:0,len:0}}
+    fn push(&mut self,event:u64)->bool{
+        if self.len==self.events.len(){return false;}
+        self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
+    }
+    fn request(&mut self,space:&paging::UserSpace,ptr:u64,len:u64)->Option<i64>{
+        if len!=abi::GUI_REQUEST_BYTES{return Some(-22);}
+        let Some(alias)=file_stack_alias(space,ptr,len) else{return Some(-14);};
+        let mut raw=[0u8;32];
+        for (i,b) in raw.iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+        let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+        let (op,buffer,count,reserved)=(word(0),word(8),word(16),word(24));
+        if reserved!=0{return Some(-22);}
+        match op {
+            abi::GUI_PRESENT if count==BYTES=>{
+                let Some(data)=file_stack_alias(space,buffer,count) else{return Some(-14);};
+                if data<alias+len && alias<data+count{return Some(-22);}
+                let mut next=[0u32;PIXELS];
+                for (i,pixel) in next.iter_mut().enumerate(){
+                    let mut b=[0u8;4];
+                    for (j,v) in b.iter_mut().enumerate(){*v=unsafe{read_volatile((data+(i*4+j) as u64) as *const u8)};}
+                    *pixel=u32::from_le_bytes(b);if *pixel>0xffffff{return Some(-22);}
+                }
+                let Some(rev)=self.revision.checked_add(1) else{return Some(-75);};
+                self.pixels=next;self.revision=rev;Some(0)
+            },
+            abi::GUI_WAIT if buffer==0 && count==0=>{
+                if self.len==0{return None;}
+                let event=self.events[self.head];self.events[self.head]=0;
+                self.head=(self.head+1)%self.events.len();self.len-=1;Some(event as i64)
+            },
+            _=>Some(-22),
+        }
+    }
+    pub(crate) fn revision(&self)->u64{self.revision}
+    pub(crate) fn pixels(&self)->&[u32;PIXELS]{&self.pixels}
+}
+impl TaskTable {
+    pub(crate) fn spawn_alpha_client(&mut self,frames:&mut crate::allocator::Frames,role:usize)->Option<u64>{
+        self.guard();let raw=*CLIENTS.get(role)?;
+        let pid=self.spawn_runtime_elf(frames,raw)?;
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.surface=Some(Surface::new());
+        Some(pid)
+    }
+    pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
+        self.guard();self.slots.iter().flatten().find(|t|t.process.pid==pid && t.owner.is_none() && !finished(t.process.state))?.surface.as_ref()
+    }
+    pub(crate) fn gui_event(&mut self,pid:u64,event:u64)->bool{
+        self.guard();
+        if !matches!(event>>32,1|2) || (event>>32==1 && (event&0xffffffff)>255)
+            || (event>>32==2 && (((event>>16)&0xffff)>=COLS as u64 || (event&0xffff)>=ROWS as u64)){return false;}
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid && t.owner.is_none() && !finished(t.process.state))
+            .and_then(|t|t.surface.as_mut()).is_some_and(|s|s.push(event))
+    }
+    pub(super) fn service_gui(&mut self){
+        for t in self.slots.iter_mut().flatten(){
+            let Some(Block::Gui(token))=t.blocked else{continue;};
+            if token==0 || t.owner.is_some() || t.ap_runtime || t.process.uid!=abi::UID_GUEST || t.process.state!=ProcessState::Blocked{crate::halt();}
+            let Some(c)=t.context.as_mut() else{crate::halt();};
+            if !c.valid(&t.process) || c.frame[14]!=0{crate::halt();}
+            let Some(surface)=t.surface.as_mut() else{crate::halt();};
+            let Some(result)=surface.request(&t.process.space,c.frame[12],c.frame[7]) else{continue;};
+            c.frame[14]=result as u64;t.blocked=None;t.process.state=ProcessState::Ready;t.ready_since=unsafe{crate::timer::tsc()};
+        }
+    }
+    pub(super) fn gui_self_test(&mut self,frames:&mut crate::allocator::Frames)->bool{
+        let before=frames.remaining();let Some(allocated)=frames.audit_allocated() else{return false;};
+        if self.list().next().is_some(){return false;}
+        self.next_pid=24000;
+        for i in 0..3{if self.spawn_alpha_client(frames,i)!=Some(24000+i as u64){return false;}}
+        if self.spawn_runtime_elf(frames,&A)!=Some(24003) || frames.remaining()!=before-24{return false;}
+        for _ in 0..128{
+            self.wake_blocked();
+            if self.slots[..3].iter().flatten().all(|t|matches!(t.blocked,Some(Block::Gui(_)))) && self.console_finished(24003)==Some(("EXITED",Some(77))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if self.console_finished(24003)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24003))!=1{return false;}
+        for (i,&color) in COLORS.iter().enumerate(){
+            let Some(s)=self.gui_surface(24000+i as u64) else{return false;};
+            if s.revision!=1 || s.pixels.iter().any(|&p|p!=color) || s.len!=0{return false;}
+        }
+        if !self.slots[..3].iter().flatten().all(|t|matches!(t.blocked,Some(Block::Gui(_))))
+            || self.gui_event(24003,1u64<<32|120) || self.gui_event(24000,3u64<<32) || self.gui_event(24000,2u64<<32|16<<16){return false;}
+        if !self.gui_event(24000,1u64<<32|120) || !self.gui_event(24001,1u64<<32|102){return false;}
+        for _ in 0..32{
+            self.wake_blocked();
+            if self.gui_surface(24000).is_some_and(|s|s.revision==2) && self.console_finished(24001)==Some(("FAULTED",None)) && matches!(self.slots[0].as_ref().unwrap().blocked,Some(Block::Gui(_))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if self.console_finished(24001)!=Some(("FAULTED",None)) || self.gui_surface(24001).is_some()
+            || self.reap_for(frames,Some(24001))!=1 || self.gui_event(24001,1u64<<32|120){return false;}
+        if !self.gui_surface(24000).is_some_and(|s|s.revision==2 && s.pixels[0]==(COLORS[0]^120) && s.pixels[1]==COLORS[0])
+            || !self.gui_surface(24002).is_some_and(|s|s.revision==1 && s.pixels[0]==COLORS[2]){return false;}
+        // Bounded queue and FIFO; full queue cannot overwrite older events.
+        for n in 0..8{if !self.gui_event(24002,1u64<<32|n){return false;}}
+        if self.gui_event(24002,1u64<<32|99){return false;}
+        let mut observed=1;
+        for _ in 0..64{
+            self.wake_blocked();
+            let Some(s)=self.gui_surface(24002) else{return false;};
+            if s.revision!=observed{
+                if s.revision!=observed+1 || s.pixels[0]!=(COLORS[2]^((s.revision-2) as u32)){return false;}
+                observed=s.revision;
+            }
+            if self.gui_surface(24002).is_some_and(|s|s.revision==9) && matches!(self.slots[2].as_ref().unwrap().blocked,Some(Block::Gui(_))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if observed!=9 || !self.gui_surface(24002).is_some_and(|s|s.revision==9 && s.pixels[0]==(COLORS[2]^7) && s.len==0){return false;}
+        if !self.gui_event(24000,1u64<<32|113){return false;}
+        for _ in 0..8{if self.dispatch()==Some((24000,"EXITED")){break;}}
+        if self.console_finished(24000)!=Some(("EXITED",Some(0))) || self.reap_for(frames,Some(24000))!=1
+            || !self.cancel(24002) || self.gui_surface(24002).is_some() || self.reap_for(frames,Some(24002))!=1
+            || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
+    }
+}

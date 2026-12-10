@@ -45,3 +45,10 @@ pub const fn identity(uid:u64,arg:u64,reserved:u64)->u64 {
     if uid!=UID_GUEST && uid!=UID_SERVICE {return (-38i64) as u64;}
     uid
 }
+
+// Optional explicit BSP GUI capability (Alpha surface transport).
+pub const GUI: u64 = 0x5b06;
+pub const GUI_REQUEST_BYTES: u64 = 32;
+pub const GUI_PRESENT: u64 = 1;
+pub const GUI_WAIT: u64 = 2;
+pub const GUI_PIXELS: usize = 16*12;

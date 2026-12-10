@@ -40,6 +40,7 @@ mod keyboard;
 mod input;
 mod mouse;
 mod desktop;
+mod alpha;
 mod windows;
 mod settings;
 mod graphics;

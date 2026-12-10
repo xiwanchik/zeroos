@@ -150,3 +150,14 @@ pub fn uid()->Result<u64>{
     if uid!=abi::UID_GUEST && uid!=abi::UID_SERVICE{return Err(Error(-5));}
     Ok(uid)
 }
+
+/// Submit a complete, copied 16x12 RGB888 surface. No framebuffer mapping.
+pub fn gui_present(pixels:&[u32;abi::GUI_PIXELS])->Result<()> {
+    let mut bounce=[0u32;abi::GUI_PIXELS];bounce.copy_from_slice(pixels);
+    let req=[abi::GUI_PRESENT,bounce.as_ptr() as u64,(abi::GUI_PIXELS*4) as u64,0];
+    if result(unsafe{raw_syscall(abi::GUI,req.as_ptr() as u64,abi::GUI_REQUEST_BYTES)})?!=0{return Err(Error(-5));}Ok(())
+}
+/// Blocks until a focused keyboard or content-pointer event is queued.
+pub fn gui_wait()->Result<u64>{
+    let req=[abi::GUI_WAIT,0,0,0];result(unsafe{raw_syscall(abi::GUI,req.as_ptr() as u64,abi::GUI_REQUEST_BYTES)})
+}

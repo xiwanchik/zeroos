@@ -3,7 +3,7 @@ use crate::{allocator::Frames, applications, desktop, files, keyboard, mouse, sc
 const MAX_INPUT: usize = 48;
 const PROMPT: &str = "zero> ";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, ExecFile, ExecWorkspace, ExecIpc, Shell, ExecStdio, PackageShell, PackageCat, PackageService, PackageBad, ServicePing, ServiceStop, ServiceStatus, Ps, Dispatch, Kill, Reap, Halt, Unknown }
+enum Command { Empty, Help, Version, Memory, Idle, Perf, StressStat, NvRead, IoWait, IoWaitAp, IoCancel, IoCheck, IoError, IoReset, IoCache, IoQuiesce, IoFile, IoUserFile, PersistWrite, PersistRead, PersistBinaryWrite, PersistBinaryRead, PersistBatchWrite, PersistBatchUpdate, PersistIntentCut, PersistIntentOld, PersistIntentNew, PersistIntentRecover, PersistIntentReject, PersistSectorOld, PersistSectorCut, PersistSectorNew, PersistSectorRecover, PersistSectorReject, PersistWorkOld, PersistWorkCut, PersistWorkNew, PersistWorkRecover, PersistWorkReject, PersistWorkUser, PersistWorkRead, PersistCut, PersistCutOne, PersistCutTen, PersistCutSparse, PersistRecut, PersistReject, PersistRecover, Smp, Clear, Run, Apps, Files, List, Cat, Refresh, WriteCheck, Save, Desktop, Alpha, Windows, Settings, Graphics, Gpu, GpuStop, GpuBench, Gpu3d, Gpu3dSpin, Gpu3dLive, Spawn, SpawnResume, SpawnTimed, SpawnSleep, SpawnWait, Exec, ExecBsp, ExecAp, ExecFile, ExecWorkspace, ExecIpc, Shell, ExecStdio, PackageShell, PackageCat, PackageService, PackageBad, ServicePing, ServiceStop, ServiceStatus, Ps, Dispatch, Kill, Reap, Halt, Unknown }
 fn command(line: &[u8]) -> Command {
     let mut start = 0;
     let mut end = line.len();
@@ -69,6 +69,7 @@ fn command(line: &[u8]) -> Command {
     else if line.len()>5 && line[..5].eq_ignore_ascii_case(b"save ") { Command::Save }
     else if line.eq_ignore_ascii_case(b"writecheck") { Command::WriteCheck }
     else if line.eq_ignore_ascii_case(b"desktop") { Command::Desktop }
+    else if line.eq_ignore_ascii_case(b"alpha") { Command::Alpha }
     else if line.eq_ignore_ascii_case(b"windows") { Command::Windows }
     else if line.eq_ignore_ascii_case(b"settings") { Command::Settings }
     else if line.eq_ignore_ascii_case(b"gfx") { Command::Graphics }
@@ -187,7 +188,7 @@ pub fn self_test() -> bool {
     if command(b" HELP ") != Command::Help || command(b"version") != Command::Version
         || command(b"mem") != Command::Memory || command(b"idle") != Command::Idle || command(b"smp") != Command::Smp || command(b"clear") != Command::Clear
         || command(b"run DISKAPP.ELF") != Command::Run || command(b"run") != Command::Run
-        || command(b"cat /nvme/hello.txt") != Command::Cat || command(b"refresh") != Command::Refresh || command(b"writecheck") != Command::WriteCheck || command(b"save hello") != Command::Save || command(b"save") != Command::Unknown || command(b"files") != Command::Files || command(b"ls") != Command::List || command(b"apps") != Command::Apps || command(b"windows") != Command::Windows || command(b"desktop") != Command::Desktop || command(b"halt") != Command::Halt || command(b"  ") != Command::Empty
+        || command(b"cat /nvme/hello.txt") != Command::Cat || command(b"refresh") != Command::Refresh || command(b"writecheck") != Command::WriteCheck || command(b"save hello") != Command::Save || command(b"save") != Command::Unknown || command(b"files") != Command::Files || command(b"ls") != Command::List || command(b"apps") != Command::Apps || command(b"windows") != Command::Windows || command(b"desktop") != Command::Desktop || command(b"alpha") != Command::Alpha || command(b"halt") != Command::Halt || command(b"  ") != Command::Empty
         || command(b"gpu3dlive") != Command::Gpu3dLive || command(b"gpu3dspin") != Command::Gpu3dSpin || command(b"gpu3d") != Command::Gpu3d || command(b"gpubench") != Command::GpuBench || command(b"gpu") != Command::Gpu || command(b"gpustop") != Command::GpuStop || command(b"gfx") != Command::Graphics || command(b"settings") != Command::Settings || command(b"run other.elf") != Command::Unknown { return false; }
     if command(b"spawn") != Command::Spawn || command(b"spawnr") != Command::SpawnResume || command(b"spawnp") != Command::SpawnTimed || command(b"ps") != Command::Ps
         || command(b"dispatch") != Command::Dispatch || command(b"kill 1000") != Command::Kill
@@ -247,6 +248,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut registry=applications::Registry::new();
     let mut tasks=crate::user::TaskTable::new();
     let mut wm: Option<windows::Manager> = None;
+    let mut alpha:Option<crate::alpha::Session>=None;
     let mut wm_resumed = false;
     let mut compositor_reported = false;
     let mut resumed = false;
@@ -302,8 +304,16 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
     let mut foreground:Option<u64>=None;
     let mut service:Option<u64>=None;
     let mut discard_input=false;
+    let mut alpha_discard=false;
     loop {
         let scheduled = tasks.auto_slice();
+        if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){
+            if a.needs_poll(&tasks){
+                if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
+                let _=a.poll(f,&mut tasks,frames);
+                if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
+            }
+        }
         if let Some(pid)=foreground {
             if let Some(out)=tasks.console_output(pid){
                 if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
@@ -630,7 +640,9 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             let old = (pointer.x,pointer.y,pointer.buttons);
             if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
             pointer.apply_scaled(p,config.speed);
-            if gfx_active { /* cursor only */ } else if settings_active {
+            if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){
+                a.pointer(f,&mut tasks,pointer.x,pointer.y,old.2&1!=0,pointer.buttons&1!=0);
+            } else if gfx_active { /* cursor only */ } else if settings_active {
                 if old.2&1==0 && pointer.buttons&1!=0 {
                     if let (Some(f),Some(l))=(console.frame,settings_layout){
                         let action=l.hit(pointer.x,pointer.y);
@@ -710,6 +722,21 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             }
             },
             None=>{},
+        }
+        if alpha.is_some(){
+            if let Some(byte)=incoming{
+                let paired_lf=editor.after_cr && byte==b'\n';editor.after_cr=false;
+                if paired_lf{continue;}
+                if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
+                if byte==27{alpha.take().unwrap().stop(&mut tasks,frames);console.restore();alpha_discard=true;serial::line("ZEROOS_P6_ALPHA_RETURN");}
+                else if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){a.key(f,&mut tasks,byte);}
+                if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
+            }else if !raw_input && !scheduled{idle.wait();}
+            continue;
+        }
+        if alpha_discard{
+            if !raw_input && incoming.is_none(){alpha_discard=false;serial::line("ZEROOS_P6_ALPHA_PROMPT_READY");console.write(PROMPT);}
+            continue;
         }
         // Never replay foreground type-ahead into the privileged console.
         if discard_input {
@@ -841,7 +868,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                 console.write("\r\n");
                 match cmd {
                     Command::Empty => {},
-                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECF path - admit read-only BSP file client"); console.line("EXECW /apps/name - diagnostic workspace writer"); console.line("EXECI path - grant BSP IPC mailbox"); console.line("SHELL / EXECS path - foreground user console (ESC cancels)"); console.line("PKG SHELL / CAT / SERVICE - verified disk package"); console.line("SVC PING / STOP / STATUS - background service"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
+                    Command::Help => { serial::line("TERMINAL_LIVE_HELP_OK"); if resumed { serial::line("DESKTOP_LIVE_RESUME_OK"); resumed=false; } console.line("HELP VERSION MEM IDLE PERF SMP CLEAR RUN APPS HALT"); if files_resumed {serial::line("FILES_LIVE_RESUME_OK");files_resumed=false;} console.line("FILES / LS - browse catalog / REFRESH - reread disk"); console.line("CAT /mount/name - read file (HEX + FNV32)"); console.line("WRITECHECK - disposable NVMe sector test"); console.line("SAVE text - overwrite SAVE.TXT (VM snapshot)"); if apps_resumed {serial::line("APPS_LIVE_RESUME_OK");apps_resumed=false;} if wm_resumed {serial::line("WM_LIVE_RESUME_OK");wm_resumed=false;} console.line("DESKTOP - open graphical workspace"); console.line("ALPHA - independent GUI client session"); console.line("WINDOWS - open window manager (GPU mirror)"); console.line("SETTINGS - open settings panel"); console.line("GFX - run Ring 3 graphics demo"); console.line("GPU / GPUSTOP - secondary display test"); console.line("GPUBENCH - compare full and partial transfers"); console.line("GPU3D - software cube / GPUSTOP - close"); console.line("GPU3DSPIN - 8 perspective frames and benchmark"); console.line("GPU3DLIVE - rotating cube / R N M O SPACE ESC"); console.line("APPS - open application launcher"); console.line("RUN DISKAPP.ELF - run cached disk app"); console.line("SPAWN / SPAWNR / SPAWNP - finite / cooperative / timed"); console.line("SPAWNS - sleep / SPAWNW pid - wait for task"); console.line("EXEC path - native ELF, least-loaded compatible CPU"); console.line("EXECB path - force BSP"); console.line("EXECF path - admit read-only BSP file client"); console.line("EXECW /apps/name - diagnostic workspace writer"); console.line("EXECI path - grant BSP IPC mailbox"); console.line("SHELL / EXECS path - foreground user console (ESC cancels)"); console.line("PKG SHELL / CAT / SERVICE - verified disk package"); console.line("SVC PING / STOP / STATUS - background service"); console.line("EXECAP path - pin one-segment ELF to least-loaded AP"); console.line("NVREAD / IOWAIT / IOWAITAP / IOCANCEL / IOERROR / IOCACHE - diagnostic disk I/O"); console.line("PS DISPATCH KILL pid REAP - process table"); }
                     Command::Version => {
                         console.line("ZeroOS 0.30.7 / Rust x86-64 / UEFI");
                         if let Some((_,ui,reads,writes))=mixed_reader.as_mut(){
@@ -1334,6 +1361,13 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                             if let Some(f)=cursor {f.toggle_cursor(pointer.x,pointer.y);}
                             continue;
                         } else {console.line(applications::NAME);console.write("COMPLETED: ");console.number(registry.completed());console.line("");}
+                    }
+                    Command::Alpha => {
+                        if storage.async_active() || smp_probe.active() || file_probe.is_some() || file_pair.is_some() || file_mutation.is_some(){console.line("ALPHA: BUSY");}
+                        else if let Some(f)=console.frame{
+                            if let Some(a)=crate::alpha::Session::start(f,&mut tasks,frames){alpha=Some(a);if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}continue;}
+                        }
+                        console.line("ALPHA: needs free task table and 640x480 framebuffer");
                     }
                     Command::Desktop => {
                         if let (Some(f),Some(l)) = (console.frame,layout) {
