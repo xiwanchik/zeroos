@@ -506,3 +506,24 @@ for m in ('FAST','SMART','FULL'):assert f'-TestMode {m}' in (r/(m+'.cmd')).read_
 print('PASS: mode policy model, 425 full / 325 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
 
 assert "else {lba==self.write_target}" in nvme and "crate::ext2::fixture_write_allowed(lba)" in nvme
+
+# FULL must not publish a success artifact when a required Linux job fails.
+ci=(r/'.github/workflows/ci.yml').read_text()
+offline=ci.split('  offline:\n',1)[1].split('  windows-prepare:',1)[0]
+aggregate=ci.split('  windows-full:\n',1)[1]
+assert 'runs-on: ubuntu-24.04' in offline and 'runs-on: ubuntu-latest' not in offline
+assert 'command -v ld.lld || packages+=(lld)' in offline
+assert 'sudo apt-get install -y --no-install-recommends "${packages[@]}"' in offline
+assert 'for tool in e2fsck clang ld.lld objcopy readelf python3; do' in offline
+assert 'set -euo pipefail' in offline and 'git rev-parse HEAD | tee evidence/SOURCE_COMMIT.txt' in offline
+assert 'python3 tests/check_desktop_document.py | tee evidence/native-desktop-document-model.txt' in offline
+assert 'needs: [build, offline, windows-prepare, windows-shards]' in aggregate
+for job,env in [('build','BUILD_RESULT'),('offline','OFFLINE_RESULT'),('windows-prepare','PREPARE_RESULT'),('windows-shards','SHARDS_RESULT')]:
+    assert f'{env}: ${{{{ needs.{job}.result }}}}' in aggregate
+assert aggregate.index("GetEnvironmentVariable($name) -cne 'success'") < aggregate.index('actions/download-artifact@v4')
+assert "@('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')" in aggregate
+assert 'name: zeroos-offline-${{ github.sha }}' in aggregate
+assert "'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -cne $env:GITHUB_SHA" in aggregate
+assert "'offline-toolchain.txt','native-desktop-document-model.txt','e2fsck-version.txt','e2fsck.txt'" in aggregate
+assert 'Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force' in aggregate
+print('PASS: explicit independent LTS/toolchain, all-job qualification and exact-source offline evidence contracts')

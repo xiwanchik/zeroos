@@ -56,23 +56,42 @@ jobs:
           retention-days: 30
   offline:
     name: Independent ext2 checks
-    runs-on: ubuntu-latest
+    # Keep the independent compiler/fsck lane on an explicit LTS image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install filesystem checker
+      - name: Prepare required independent toolchain
         run: |
-          command -v e2fsck || (sudo apt-get update && sudo apt-get install -y e2fsprogs)
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/SOURCE_COMMIT.txt
+          cat /etc/os-release | tee evidence/offline-toolchain.txt
+          packages=()
+          command -v e2fsck || packages+=(e2fsprogs)
+          command -v clang || packages+=(clang)
+          command -v ld.lld || packages+=(lld)
+          if ! command -v objcopy || ! command -v readelf; then packages+=(binutils); fi
+          command -v python3 || packages+=(python3)
+          if (( ${#packages[@]} )); then
+            sudo apt-get update 2>&1 | tee -a evidence/offline-toolchain.txt
+            sudo apt-get install -y --no-install-recommends "${packages[@]}" 2>&1 | tee -a evidence/offline-toolchain.txt
+          fi
+          for tool in e2fsck clang ld.lld objcopy readelf python3; do
+            command -v "$tool" | tee -a evidence/offline-toolchain.txt
+          done
+          e2fsck -V 2>&1 | tee -a evidence/offline-toolchain.txt
+          clang --version | tee -a evidence/offline-toolchain.txt
+          ld.lld --version | tee -a evidence/offline-toolchain.txt
+          objcopy --version | tee -a evidence/offline-toolchain.txt
+          readelf --version | tee -a evidence/offline-toolchain.txt
+          python3 --version | tee -a evidence/offline-toolchain.txt
       - name: Verify mutation, persistence and SMART evidence models
         run: |
           set -euo pipefail
           mkdir -p evidence
-          if ! command -v clang || ! command -v ld.lld; then
-            sudo apt-get update
-            sudo apt-get install -y clang lld
-          fi
           python3 tests/check_ext2_user_mutation.py | tee evidence/user-mutation-model.txt
           python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
           python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
@@ -235,7 +254,7 @@ jobs:
           retention-days: 30
   windows-full:
     name: Strict Windows FULL (aggregate)
-    needs: [windows-prepare, windows-shards]
+    needs: [build, offline, windows-prepare, windows-shards]
     if: ${{ always() && !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/develop') || (github.event_name == 'workflow_dispatch' && inputs.windows_full)) }}
     runs-on: windows-latest
     timeout-minutes: 10
@@ -243,18 +262,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require every qualification job before aggregation
+        shell: powershell
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          OFFLINE_RESULT: ${{ needs.offline.result }}
+          PREPARE_RESULT: ${{ needs.windows-prepare.result }}
+          SHARDS_RESULT: ${{ needs.windows-shards.result }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')) {
+            if ([Environment]::GetEnvironmentVariable($name) -cne 'success'){throw "FULL requires successful $name"}
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          name: zeroos-offline-${{ github.sha }}
+          path: full-offline
       - uses: actions/download-artifact@v4
         with:
           pattern: zeroos-full-part-${{ github.sha }}-*
           path: full-parts
       - name: Require all exact-source shards and aggregate evidence
         shell: powershell
-        env:
-          PREPARE_RESULT: ${{ needs.windows-prepare.result }}
-          SHARDS_RESULT: ${{ needs.windows-shards.result }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:PREPARE_RESULT -cne 'success' -or $env:SHARDS_RESULT -cne 'success'){throw 'FULL requires successful preparation and every shard'}
+          if ((Get-Content -LiteralPath 'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -cne $env:GITHUB_SHA){throw 'Independent checks source mismatch'}
+          foreach ($name in @('offline-toolchain.txt','native-desktop-document-model.txt','e2fsck-version.txt','e2fsck.txt')) {
+            if (-not (Test-Path -LiteralPath "full-offline/$name" -PathType Leaf) -or (Get-Item -LiteralPath "full-offline/$name").Length -eq 0){throw "Independent evidence missing: $name"}
+          }
           $prefix="full-parts/zeroos-full-part-$env:GITHUB_SHA"
           $shards=@('Matrix','Recovery1','Recovery2')
           $dirs=@(Get-ChildItem -LiteralPath full-parts -Directory)
@@ -339,6 +374,7 @@ jobs:
             if ($LASTEXITCODE -ne 0){throw 'Desktop document aggregate trace failed'}
           }
           New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force
           Copy-Item -Path "$first/desktop-document-*" -Destination logs
           Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
           foreach($shard in @('Recovery1','Recovery2')){
