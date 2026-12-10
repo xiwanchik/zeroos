@@ -9,6 +9,8 @@ pub(crate) mod abi;
 
 #[path = "user_stdio.rs"]
 mod stdio;
+#[path = "user_principal.rs"]
+mod principal;
 
 #[path = "tasktable_pair.rs"]
 pub(crate) mod pair;
@@ -19,6 +21,8 @@ const PAYLOAD: &[u8] = include_bytes!("user_payload.bin");
 const EXIT_RETURN_OFFSET: u64 = 268;
 const MAGIC: u64 = 0x5a45_4f52_494e_4733;
 static mut ACTIVE_PID: u64 = 1;
+// BSP only, installed with the active process and cleared on return.
+static mut ACTIVE_UID: u64 = 0;
 static mut KERNEL_SP: u64 = 0;
 static mut CODE_VA: u64 = 0;
 static mut PROTECTED_VA: u64 = 0;
@@ -45,6 +49,7 @@ fn valid_user_read(base: u64, ptr: u64, len: u64, phys: &[u64; 2], extra: &[u64;
 unsafe extern "efiapi" fn syscall_dispatch(number: u64, ptr: u64, len: u64) -> u64 {
     // Scalar-only, before legacy diagnostic syscall counters; no grants.
     if number == abi::QUERY { return abi::query(ptr, len); }
+    if number == abi::GETUID { return abi::identity(read_volatile(addr_of!(ACTIVE_UID)),ptr,len); }
     let base = read_volatile(addr_of!(CODE_VA));
     let phys = read_volatile(addr_of!(USER_PHYS));
     let extra = read_volatile(addr_of!(USER_EXTRA));
@@ -335,6 +340,7 @@ pub unsafe fn self_test(a: &mut EarlyAllocator<'_>) -> bool {
     // The address is present in the inherited supervisor mappings.
     if !paging::identity_writable(probe) { return false; }
     write_volatile(addr_of_mut!(ACTIVE_PID), 1);
+    write_volatile(addr_of_mut!(ACTIVE_UID), abi::UID_GUEST);
     write_volatile(addr_of_mut!(CODE_VA), space.code);
     write_volatile(addr_of_mut!(PROTECTED_VA), probe);
     write_volatile(addr_of_mut!(FAULTS), 0);
@@ -346,6 +352,7 @@ pub unsafe fn self_test(a: &mut EarlyAllocator<'_>) -> bool {
     serial::line("USER_ROOT_SELF_TEST_OK");
     cpu::install_user_test_gates(user_pf, user_exit);
     enter(space.code, space.stack_top, probe);
+    write_volatile(addr_of_mut!(ACTIVE_UID), 0);
     cpu::restore_user_test_gates();
     paging::switch_test_root(old);
     let frame = read_volatile(addr_of!(RETURN_FRAME));
@@ -465,7 +472,7 @@ const PROCESS_PAYLOAD: &[u8] = include_bytes!("process_payload.bin");
 const PROCESS_EXIT_RETURN: u64 = 40;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessState { Ready, Running, Blocked, Exited, Faulted, Cancelled }
-struct Process { pid: u64, space: paging::UserSpace, entry: u64, state: ProcessState }
+struct Process { pid: u64, uid:u64, space: paging::UserSpace, entry: u64, state: ProcessState }
 impl Process {
     unsafe fn create(frames: &mut crate::allocator::Frames, pid: u64) -> Option<Self> {
         Self::create_payload(frames, pid, PROCESS_PAYLOAD)
@@ -474,7 +481,7 @@ impl Process {
         let space = paging::process_space(frames, payload)?;
         // Seed the expected PID only; the payload must observe a zeroed data word.
         write_volatile((space.stack_phys + 4088) as *mut u64, pid);
-        Some(Self { pid, entry: space.code, space, state: ProcessState::Ready })
+        Some(Self { pid, uid:abi::UID_GUEST, entry: space.code, space, state: ProcessState::Ready })
     }
     unsafe fn data(&self) -> u64 { read_volatile((self.space.stack_phys + 4080) as *const u64) }
     unsafe fn execute(&mut self) -> bool { self.execute_inner(None) }
@@ -494,6 +501,7 @@ impl Process {
         if flags & 0x200 != 0 || old == self.space.root { return false; }
         self.state = ProcessState::Running;
         write_volatile(addr_of_mut!(ACTIVE_PID), self.pid);
+        write_volatile(addr_of_mut!(ACTIVE_UID), self.uid);
         write_volatile(addr_of_mut!(CODE_VA), self.space.code);
         write_volatile(addr_of_mut!(USER_PHYS), [self.space.code_phys, self.space.stack_phys]);
         write_volatile(addr_of_mut!(USER_EXTRA), self.space.extra);
@@ -525,6 +533,7 @@ impl Process {
         cpu::restore_user_test_gates();
         paging::switch_test_root(old);
         write_volatile(addr_of_mut!(ACTIVE_PID), 0);
+        write_volatile(addr_of_mut!(ACTIVE_UID), 0);
         write_volatile(addr_of_mut!(CODE_VA), 0);
         write_volatile(addr_of_mut!(USER_PHYS), [0; 2]);
         write_volatile(addr_of_mut!(USER_EXTRA), [0; 16]);
@@ -696,7 +705,7 @@ impl Mailbox {
     }
 }
 struct Task { process: Process, fault_probe: bool, context: Option<ResumeContext>, progress_slices: u64,
-    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, mailbox:Option<Mailbox>, stdio:Option<stdio::Stdio>, package_service:bool, exit_status: Option<u64>,
+    blocking_probe: bool, blocked: Option<Block>, elf_task: bool, io_probe:bool, file_probe:bool, file_pair:bool, file_mutation:Option<MutationPlan>, file_handles:UserFiles, mailbox:Option<Mailbox>, stdio:Option<stdio::Stdio>, service_stopping:bool, exit_status: Option<u64>,
     owner: Option<ExecutionLease>, affinity_apic: u8, ap_runtime:bool,
     last_ap_ack:Option<ExecutionLease>, ap_move:Option<ExecutionLease>, ready_since:u64, stress_progress:u64 }
 impl Task {
@@ -704,6 +713,8 @@ impl Task {
     // neither a running task nor a completed task can be reassigned.
     fn pin_to(&mut self, apic_id: u8) -> bool {
         if self.owner.is_some() || self.process.state != ProcessState::Ready { return false; }
+        // Service principal stays BSP-owned, including future placement paths.
+        if self.process.uid!=abi::UID_GUEST{return false;}
         self.affinity_apic = apic_id;
         true
     }
@@ -1180,7 +1191,7 @@ impl TaskTable {
         if let Some(target) = block_target { context.as_mut()?.frame[12] = target; }
         if use_xsave {context.as_mut()?.select_xsave(true);}
         self.slots[index] = Some(Task { process, fault_probe, context, progress_slices: 0,
-            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, package_service:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            blocking_probe: block_target.is_some(), blocked: None, elf_task: false, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, service_stopping:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1214,7 +1225,7 @@ impl TaskTable {
                 (image.entry, paging::multi_space(frames, &image)?)
             }
         };
-        let mut process = Process { pid, entry, space, state: ProcessState::Ready };
+        let mut process = Process { pid, uid:abi::UID_GUEST, entry, space, state: ProcessState::Ready };
         if !process.space.nx {
             process.state = ProcessState::Cancelled;
             if !unsafe { process.destroy(frames) } { crate::halt(); }
@@ -1224,7 +1235,7 @@ impl TaskTable {
         let mut context = ResumeContext::timed(entry, process.space.stack_top);
         context.select_xsave(use_xsave);
         self.slots[index] = Some(Task { process, fault_probe: false, context: Some(context),
-            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, package_service:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
+            progress_slices: 0, blocking_probe: false, blocked: None, elf_task: true, io_probe:false, file_probe:false, file_pair:false, file_mutation:None, file_handles:UserFiles::new(), mailbox:None, stdio:None, service_stopping:false, exit_status: None, owner: None, affinity_apic: self.controller_apic, ap_runtime:false, last_ap_ack:None, ap_move:None, ready_since:unsafe {crate::timer::tsc()}, stress_progress:0 });
         self.next_pid = next;
         Some(pid)
     }
@@ -1336,24 +1347,39 @@ impl TaskTable {
     pub(crate) fn spawn_package(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8],role:crate::package::Role)->Option<u64>{
         use crate::package::Role;
         self.guard();
-        if role==Role::Service && self.slots.iter().flatten().any(|t|t.package_service){return None;}
+        if role==Role::Service && self.slots.iter().flatten().any(|t|t.process.uid==abi::UID_SERVICE){return None;}
         let pid=if role==Role::Service{self.spawn_ipc_elf(frames,raw)?}else{self.spawn_console_elf(frames,raw)?};
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        t.package_service=role==Role::Service;
+        // The operator-selected service role is the sole source of this UID.
+        // Metadata and user syscalls cannot mint or change credentials.
+        t.process.uid=if role==Role::Service{abi::UID_SERVICE}else{abi::UID_GUEST};
         t.file_probe=role==Role::Cat;
         Some(pid)
     }
+    pub(crate) fn task_uid(&self,pid:u64)->Option<u64>{
+        self.guard();
+        self.slots.iter().flatten().find(|t|t.process.pid==pid && t.owner.is_none()).map(|t|t.process.uid)
+    }
     pub(crate) fn service_waiting(&self,pid:u64)->bool{
         self.guard();
-        self.slots.iter().flatten().any(|t|t.process.pid==pid && t.package_service && t.owner.is_none()
-            && t.process.state==ProcessState::Blocked && matches!(t.blocked,Some(Block::Ipc(_)))
+        self.slots.iter().flatten().any(|t|t.process.pid==pid && t.process.uid==abi::UID_SERVICE && t.owner.is_none()
+            && !t.service_stopping && t.process.state==ProcessState::Blocked && matches!(t.blocked,Some(Block::Ipc(_)))
             && t.mailbox.as_ref().is_some_and(|q|q.slots.iter().all(Option::is_none)))
+    }
+    pub(crate) fn service_stopping(&self,pid:u64)->bool{
+        self.guard();
+        self.slots.iter().flatten().any(|t|t.process.pid==pid && t.process.uid==abi::UID_SERVICE && t.service_stopping && !finished(t.process.state))
     }
     pub(crate) fn service_signal(&mut self,pid:u64,value:u64)->bool{
         self.guard();
         if !matches!(value,1|2){return false;}
-        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid && t.package_service && t.owner.is_none() && !finished(t.process.state))
-            .and_then(|t|t.mailbox.as_mut()).is_some_and(|q|q.push(Message{sender:0,value}))
+        let Some(t)=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid && t.process.uid==abi::UID_SERVICE && t.owner.is_none() && !finished(t.process.state)) else{return false;};
+        if t.service_stopping{return false;}
+        if !t.mailbox.as_mut().is_some_and(|q|q.push(Message{sender:0,value})){return false;}
+        // Mark shutdown only after successful enqueue; a full queue does not
+        // lose the ability to retry STOP. No later ping or duplicate STOP.
+        if value==2{t.service_stopping=true;}
+        true
     }
     pub(crate) fn spawn_readonly_file_elf(&mut self,frames:&mut crate::allocator::Frames,raw:&[u8])->Option<u64>{
         self.guard();
@@ -1472,7 +1498,7 @@ impl TaskTable {
         if t.owner.is_some() || t.ap_runtime || t.mailbox.is_none(){return Some(-38);}
         if len!=abi::IPC_BYTES{return Some(-22);}
         let Some(alias)=file_stack_alias(&t.process.space,ptr,len) else{return Some(-14);};
-        let pid=t.process.pid;let service=t.package_service;
+        let pid=t.process.pid;let uid=t.process.uid;
         let mut raw=[0u8;32];
         for (i,b) in raw.iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
         let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
@@ -1480,9 +1506,9 @@ impl TaskTable {
         if reserved!=0{return Some(-22);}
         match op {
             abi::IPC_SEND=>{
-                if service{return Some(-13);}
+                if uid!=abi::UID_GUEST{return Some(-13);}
                 let Some(dst)=self.slots.iter_mut().flatten().find(|t|t.process.pid==peer && !finished(t.process.state)) else{return Some(-3);};
-                if dst.ap_runtime || dst.owner.is_some() || dst.package_service{return Some(-13);}
+                if dst.ap_runtime || dst.owner.is_some() || dst.process.uid!=uid{return Some(-13);}
                 let Some(queue)=dst.mailbox.as_mut() else{return Some(-13);};
                 Some(if queue.push(Message{sender:pid,value}){0}else{-11})
             },
@@ -1636,13 +1662,13 @@ impl TaskTable {
                 else {c.frame[14]=-38i64 as u64;None}
             } else if reason==6 {
                 // Explicit BSP-only file capability; unadmitted ELF receives ENOSYS.
-                if t.file_probe && !t.ap_runtime {Some(Block::FileRead(lease.generation))}
+                if t.file_probe && !t.ap_runtime && t.process.uid==abi::UID_GUEST {Some(Block::FileRead(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
             } else if reason==7 {
                 if t.elf_task && !t.ap_runtime && t.mailbox.is_some(){Some(Block::Ipc(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
             } else if reason==8 {
-                if t.elf_task && !t.ap_runtime && t.stdio.is_some(){Some(Block::Stdio(lease.generation))}
+                if t.elf_task && !t.ap_runtime && t.process.uid==abi::UID_GUEST && t.stdio.is_some(){Some(Block::Stdio(lease.generation))}
                 else {c.frame[14]=-38i64 as u64;None}
             } else {resolve_block(t.process.pid,arg,reason,&states,&mut c.frame[14])};
             if matches!(t.blocked,Some(Block::Stdio(_))) {
@@ -2366,6 +2392,7 @@ pub fn task_qualification_self_test(frames: &mut crate::allocator::Frames, disk:
         || unsafe{paging::current_cr3()}!=table.kernel_root{return false;}
     serial::line("ZEROOS_P4_IPC_FIFO_PERMISSION_RECLAIM_OK");
     if !table.stdio_self_test(frames,&mut raw){return false;}
+    if !table.principal_self_test(frames){return false;}
     serial::line("TASK_QUAL_RECLAIM_OK"); true
 }
 
@@ -2455,7 +2482,7 @@ pub unsafe fn elf_self_test(frames: &mut crate::allocator::Frames) -> bool {
     if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
     serial::line("ELF_HEADER_SELF_TEST_OK");
     let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
-    let mut process = Process { pid: 42, entry: image.entry, space, state: ProcessState::Ready };
+    let mut process = Process { pid: 42, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
     if frames.remaining() != before - 6 || process.space.code != elf::BASE { return false; }
     for (i, &b) in image.bytes.iter().enumerate() {
         if read_volatile((process.space.code_phys + i as u64) as *const u8) != b { return false; }
@@ -2489,7 +2516,7 @@ pub unsafe fn elf_multi_self_test(frames: &mut crate::allocator::Frames) -> bool
     if image.entry != elf::BASE+16 || image.segments[2].mem_size != 0x2008 { return false; }
     for pid in [43u64,44,45] {
         let Some(space) = paging::multi_space(frames,&image) else { return false; };
-        let mut p = Process { pid, entry: image.entry, space, state: ProcessState::Ready };
+        let mut p = Process { pid, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
         if frames.remaining() != before-10 || p.space.extra[..4].contains(&0)
             || p.space.extra[4..].iter().any(|&v|v!=0) { return false; }
         // Validate every byte, including page padding in the memory-only portion.
@@ -2549,7 +2576,7 @@ pub unsafe fn elf_native_self_test(frames: &mut crate::allocator::Frames) -> boo
         || image.segments[2].va != elf::BASE + 0x11000
         || image.segments[2].mem_size < 0x1008 || image.segments[2].mem_size > 0x2000 { serial::line("NATIVE DETAIL: unexpected segment layout"); return false; }
     let Some(space) = paging::multi_space(frames, &image) else { serial::line("NATIVE DETAIL: mapping failed"); return false; };
-    let mut p = Process { pid: 46, entry: image.entry, space, state: ProcessState::Ready };
+    let mut p = Process { pid: 46, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
     if frames.remaining() != before - 9 || p.space.extra[..3].contains(&0)
         || p.space.extra[3..].iter().any(|&v| v != 0) || !p.space.nx { serial::line("NATIVE DETAIL: page count or NX mismatch"); return false; }
     if read_volatile(p.space.extra[1] as *const u64) != 0x1234
@@ -2584,7 +2611,7 @@ pub unsafe fn disk_app_self_test(frames: &mut crate::allocator::Frames, raw: &[u
     if image.entry != elf::BASE + 16 || image.mem_size <= image.bytes.len() { return false; }
     serial::line("DISK_APP_ELF_SELF_TEST_OK");
     let Some(space) = paging::process_space_at(frames, image.bytes, Some((elf::BASE >> 39) as usize)) else { return false; };
-    let mut p = Process { pid: 47, entry: image.entry, space, state: ProcessState::Ready };
+    let mut p = Process { pid: 47, uid:abi::UID_GUEST, entry: image.entry, space, state: ProcessState::Ready };
     if frames.remaining() != before - 6 || p.space.code != elf::BASE { return false; }
     for (i,&b) in image.bytes.iter().enumerate() {
         if read_volatile((p.space.code_phys+i as u64) as *const u8) != b { return false; }

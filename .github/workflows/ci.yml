@@ -86,6 +86,7 @@ jobs:
           python3 tests/check_ipc.py | tee evidence/native-ipc-model.txt
           python3 tests/check_stdio.py | tee evidence/native-stdio-model.txt
           python3 tests/check_packages.py | tee evidence/native-packages-model.txt
+          python3 tests/check_principal.py | tee evidence/native-principal-model.txt
           python3 tests/check_package_trace.py --self-test | tee evidence/native-package-trace-model.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |

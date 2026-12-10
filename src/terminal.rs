@@ -1185,6 +1185,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                         }else if let Ok(image)=crate::package::load(storage,&mut read_buffer,path,role){
                             if let Some(pid)=tasks.spawn_package(frames,image,role){
                                 console.write("ZEROOS_P4_PACKAGE_ADMITTED ROLE=");console.write(role.name());console.line("");
+                                console.write("PACKAGE UID: ");console.number(tasks.task_uid(pid).unwrap_or_else(||crate::halt()));console.line("");
                                 if role==Role::Service{service=Some(pid);}
                                 else{
                                     foreground=Some(pid);console.line("ZEROOS_P4_FOREGROUND_START (ESC cancels)");
@@ -1201,7 +1202,8 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
                     Command::ServiceStatus => {
                         if let Some(pid)=service{
                             console.write("SERVICE PID: ");console.number(pid);console.line("");
-                            if tasks.service_waiting(pid){console.line("ZEROOS_P4_SERVICE_WAITING");}
+                            if tasks.service_stopping(pid){console.line("SERVICE: STOPPING");}
+                            else if tasks.service_waiting(pid){console.line("ZEROOS_P4_SERVICE_WAITING");}
                             else{console.line("SERVICE: ACTIVE");}
                         }
                         else{console.line("SERVICE: STOPPED");}

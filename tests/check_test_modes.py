@@ -6,10 +6,10 @@ from prepare_ext2_nvme_fixture import prepare
 prepare(r)
 s=(r/'smoke.ps1').read_text(); p=(r/'test-policy.ps1').read_text(); q=(r/'qmp-input.ps1').read_text()
 markers=re.findall(r"'([^']+)'",s.split('$markers = @(')[1].split(')\n')[0]); skip=(r/'tests/fast-skip-markers.txt').read_text().splitlines()
-assert len(markers)==423 and len(set(markers))==423
+assert len(markers)==424 and len(set(markers))==424
 assert len(skip)==100 and len(set(skip))==100 and set(skip)<set(markers)
-fast=set(markers)-set(skip); assert len(fast)==323
-for m in ('ZEROOS_P4_PACKAGE_INTEGRITY_OK','ZEROOS_P4_STDIO_SHELL_ISOLATION_OK','ZEROOS_P4_IPC_FIFO_PERMISSION_RECLAIM_OK','ZEROOS_KERNEL_READY','SMP_SELF_TEST_OK','PMM_SELF_TEST_OK','VIRTIO_GPU_SELF_TEST_OK','VIRTIO_GPU_BENCHMARK_OK'):
+fast=set(markers)-set(skip); assert len(fast)==324
+for m in ('ZEROOS_P4_PRINCIPAL_SERVICE_LIFECYCLE_OK','ZEROOS_P4_PACKAGE_INTEGRITY_OK','ZEROOS_P4_STDIO_SHELL_ISOLATION_OK','ZEROOS_P4_IPC_FIFO_PERMISSION_RECLAIM_OK','ZEROOS_KERNEL_READY','SMP_SELF_TEST_OK','PMM_SELF_TEST_OK','VIRTIO_GPU_SELF_TEST_OK','VIRTIO_GPU_BENCHMARK_OK'):
     assert m in fast
 for m in ('WM_LIVE_DRAG_OK','GFX_LIVE_OPEN_OK','SETTINGS_SAVE_OK','STORAGE_WRITE_SELF_TEST_OK'):
     assert m in skip
@@ -97,6 +97,9 @@ expected_added = {
     "apps/package_cat.bin",
     "apps/package_service.S",
     "apps/package_service.bin",
+    "apps/principal_probe.S",
+    "apps/principal_probe.bin",
+    "src/user_principal.rs",
     "apps/shell.S",
     "apps/shell.bin",
     "apps/stdio_probe.S",
@@ -488,6 +491,6 @@ changed=dict(actual);changed['src/new_driver.rs']='0'*64;assert choose('SMART',c
 changed=dict(actual);changed.pop('src/smp.rs');assert choose('SMART',changed)=='FULL'
 assert "return 'FULL'" in p and 'Core file inventory changed' in p
 for m in ('FAST','SMART','FULL'):assert f'-TestMode {m}' in (r/(m+'.cmd')).read_text()
-print('PASS: mode policy model, 423 full / 323 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
+print('PASS: mode policy model, 424 full / 324 fast markers, fail-closed core inventory, benchmark route and timings (static checks only)')
 
 assert "else {lba==self.write_target}" in nvme and "crate::ext2::fixture_write_allowed(lba)" in nvme

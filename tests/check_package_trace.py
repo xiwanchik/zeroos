@@ -58,6 +58,8 @@ def validate(data):
         require((not outcomes or outcomes[-1] < start[0].start()) and start[0].start() < total_dma[2*i].start() < total_dma[2*i+1].start() < end, f'{cmd}: package DMA/outcome order')
         outcomes.append(end)
     bad, svc, shell, cat = outcomes
+    uids=rows(tail,r'PACKAGE UID: ([0-9]+)')
+    require(not rows(legacy,r'PACKAGE UID: ([0-9]+)') and [int(m[1]) for m in uids]==[2000,1000,1000], 'package principal identities')
     ready = one(tail, 'ZEROOS_P4_SERVICE_READY')
     stopped = one(tail, 'SERVICE: STOPPED')
     returned = one(tail, 'ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0')
@@ -68,13 +70,13 @@ def validate(data):
     require(len(waits) == len(pongs) == len(spids) == 2 and len(signals) == 3, 'service event count')
     require(spids[0][1] == spids[1][1], 'service identity changed')
     service_pid = spids[0][1]
-    require(svc < ready < spids[0].start() < waits[0].start() < signals[0].start() < pongs[0].start() < shell < cat < spids[1].start() < waits[1].start() < signals[1].start() < pongs[1].start() < signals[2].start() < returned < stopped, 'service lifecycle order')
+    require(svc < uids[0].start() < ready < spids[0].start() < waits[0].start() < signals[0].start() < pongs[0].start() < shell < cat < spids[1].start() < waits[1].start() < signals[1].start() < pongs[1].start() < signals[2].start() < returned < stopped, 'service lifecycle order')
     # The independently executed shell and cat must finish and return the
     # foreground twice, distinct from the original boot VFS shell.
     exits, fg = rows(tail, FG_EXIT), rows(tail, FG_READY)
     require(len(exits) == len(fg) == 2 and len(rows(data, FG_EXIT)) == len(rows(data, FG_READY)) == 3, 'foreground event count')
     echo = list(re.finditer(r'(?m)^zsh> echo disk\r?\ndisk\r?$', tail))
-    require(len(echo) == 1 and shell < echo[0].start() < exits[0].start() < fg[0].start() < cat, 'disk shell output/order')
+    require(len(echo) == 1 and shell < uids[1].start() < echo[0].start() < exits[0].start() < fg[0].start() < cat, 'disk shell output/order')
     # Five file syscalls: denied mutation, open handle 1, 29-byte read,
     # EOF, close. Each is attributed to the same actual CAT PID; open/read
     # have a fresh positive DMA session and other returns must not have one.
@@ -84,7 +86,7 @@ def validate(data):
     require(pid != service_pid and all(m[1] == pid for m in ret), 'CAT PID mismatch')
     tokens = [int(m[2]) for m in ret]
     require(all(a < b for a,b in zip(tokens, tokens[1:])), 'CAT tokens not increasing')
-    require(cat < ret[0].start() < total_dma[8].start() < ret[1].start() < total_dma[9].start() < ret[2].start(), 'CAT DMA/return order')
+    require(cat < uids[2].start() < ret[0].start() < total_dma[8].start() < ret[1].start() < total_dma[9].start() < ret[2].start(), 'CAT DMA/return order')
     content = one(tail, 'ZEROOS_P4_DISK_FILE_CONTENT')
     require(ret[2].start() < content < ret[3].start() < ret[4].start(), 'CAT read/EOF/close order')
     reap = rows(tail, REAP)
@@ -119,6 +121,9 @@ def negative_tests(data):
         a + b + '\nZEROOS_P3_CACHE_DMA_CMDS: 1\n',
         a + b + '\n' + ret[0].group() + '\n',
         a + b.replace('SERVICE: STOPPED', 'SERVICE: RUNNING'),
+        a + b.replace('PACKAGE UID: 2000', 'PACKAGE UID: 0', 1),
+        a + b.replace('PACKAGE UID: 1000', 'PACKAGE UID: 2000', 1),
+        a + b.replace('PACKAGE UID: 2000', 'PACKAGE UID: 2000\nPACKAGE UID: 2000', 1),
     ]
     for i, invalid in enumerate(cases):
         try:
@@ -136,9 +141,9 @@ def self_test():
     a += [f'ZEROOS_P3_USER_FILE_RET PID=10 TOKEN={i} RESULT=0' for i in range(1,56)]
     a += ['ZEROOS_P3_USER_FILE_REAP PID=10 HANDLES=1', 'ZEROOS_P3_EXT2_NVME_DONE', 'ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11', FG_EXIT, FG_READY]
     b = ['pkg bad', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 94', 'ZEROOS_P4_PACKAGE_REJECTED',
-         'pkg service', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 92', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE', 'ZEROOS_P4_SERVICE_READY', 'SERVICE PID: 11', 'ZEROOS_P4_SERVICE_WAITING', 'SERVICE: SIGNAL QUEUED', 'ZEROOS_P4_SERVICE_PONG',
-         'pkg shell', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 94', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL', 'zsh> echo disk', 'disk', 'zsh> exitTASK ELF EXIT: 12 STATUS: 0', FG_EXIT, FG_READY,
-         'pkg cat', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 94', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT', f'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=56 RESULT={2**64-38}', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=57 RESULT=1', 'ZEROOS_P3_CACHE_DMA_CMDS: 76', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=58 RESULT=29', 'ZEROOS_P4_DISK_FILE_CONTENT', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=59 RESULT=0', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=60 RESULT=0', 'TASK ELF EXIT: 13 STATUS: 0', 'ZEROOS_P3_USER_FILE_REAP PID=13 HANDLES=0', FG_EXIT, FG_READY,
+         'pkg service', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 92', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE', 'PACKAGE UID: 2000', 'ZEROOS_P4_SERVICE_READY', 'SERVICE PID: 11', 'ZEROOS_P4_SERVICE_WAITING', 'SERVICE: SIGNAL QUEUED', 'ZEROOS_P4_SERVICE_PONG',
+         'pkg shell', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 94', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL', 'PACKAGE UID: 1000', 'zsh> echo disk', 'disk', 'zsh> exitTASK ELF EXIT: 12 STATUS: 0', FG_EXIT, FG_READY,
+         'pkg cat', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_CACHE_DMA_CMDS: 94', 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT', 'PACKAGE UID: 1000', f'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=56 RESULT={2**64-38}', 'ZEROOS_P3_CACHE_DMA_CMDS: 71', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=57 RESULT=1', 'ZEROOS_P3_CACHE_DMA_CMDS: 76', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=58 RESULT=29', 'ZEROOS_P4_DISK_FILE_CONTENT', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=59 RESULT=0', 'ZEROOS_P3_USER_FILE_RET PID=13 TOKEN=60 RESULT=0', 'TASK ELF EXIT: 13 STATUS: 0', 'ZEROOS_P3_USER_FILE_REAP PID=13 HANDLES=0', FG_EXIT, FG_READY,
          'SERVICE PID: 11', 'ZEROOS_P4_SERVICE_WAITING', 'SERVICE: SIGNAL QUEUED', 'ZEROOS_P4_SERVICE_PONG', 'SERVICE: SIGNAL QUEUED', 'zero> TASK ELF EXIT: 11 STATUS: 0', 'ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0', 'SERVICE: STOPPED']
     data = '\r\n'.join(a+b)+'\r\n'
     n = negative_tests(data)

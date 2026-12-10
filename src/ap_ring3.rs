@@ -518,6 +518,8 @@ unsafe extern "efiapi" fn elf_syscall(number:u64, ptr:u64, len:u64) -> u64 {
     // Discovery is available only after this AP's actual running job/root
     // are validated. No BSP state, user pointer or privilege is involved.
     if number==crate::user::abi::QUERY {return crate::user::abi::query(ptr,len);}
+    // AP placement admits ordinary guest ELF only, never service credentials.
+    if number==crate::user::abi::GETUID {return crate::user::abi::identity(crate::user::abi::UID_GUEST,ptr,len);}
     let out=&mut *addr_of_mut!(ELF_OUTPUT).cast::<ElfOutput>().add(index);
     if job.pair && number==crate::user::pair::SYSCALL {
         return crate::user::pair::ap_step(job,ptr,len,out.since,out.rate);

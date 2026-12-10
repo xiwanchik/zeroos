@@ -259,7 +259,7 @@ const WAIT_CODE:[u8;86]=[
     0x00,0x00,0xcd,0x80,0x0f,0x0b,
 ];
 const FAULT_CODE:[u8;2]=[0x0f,0x0b];
-const fn lifecycle_elf<const N:usize>(code:&[u8])->[u8;N] {
+pub(crate) const fn lifecycle_elf<const N:usize>(code:&[u8])->[u8;N] {
     assert!(N==4096+code.len());
     let mut raw=[0u8;N];
     let mut i=0;

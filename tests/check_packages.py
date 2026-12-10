@@ -47,7 +47,7 @@ assert contents[expected[4]]==b'ZEROOS_P4_DISK_FILE_CONTENT\r\n'
 s=(r/'src/package.rs').read_text();u=(r/'src/user.rs').read_text();t=(r/'src/terminal.rs').read_text();q=(r/'qmp-input.ps1').read_text()
 assert 'sha256(image)!=head[16..48]' in s and 'head[9]!=role as u8' in s and 'raw.len()!=HEADER+n' in s
 assert 'storage.user_file_at(path,true,0,raw)?!=size' in s and 'verify(raw,role)' in s
-assert 't.file_probe=role==Role::Cat' in u and 'dst.package_service' in u and 'if service{return Some(-13);}' in u
+assert 't.file_probe=role==Role::Cat' in u and 'dst.process.uid!=uid' in u and 'if uid!=abi::UID_GUEST{return Some(-13);}' in u
 assert 'q.push(Message{sender:0,value})' in u and 'if op==abi::IPC_WAIT{None}else{Some(-11)}' in u
 assert 'let Some(result)=self.ipc_request(index,ptr,len) else{continue;}' in u and 'service_waiting' in u
 assert 'crate::package::load(storage,&mut read_buffer,path,role)' in t and 'tasks.spawn_package(frames,image,role)' in t

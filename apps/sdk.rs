@@ -143,3 +143,10 @@ pub fn file_close(id:u64)->Result<()>{
     let req=FileRequest{op:6,id,ptr:0,len:0,path_len:0,path:[0;40]};
     if file_call(&req)?!=0{return Err(Error(-5));}Ok(())
 }
+
+/// Kernel-assigned principal. This is informational; no capability grant.
+pub fn uid()->Result<u64>{
+    let uid=result(unsafe{raw_syscall(abi::GETUID,0,0)})?;
+    if uid!=abi::UID_GUEST && uid!=abi::UID_SERVICE{return Err(Error(-5));}
+    Ok(uid)
+}

@@ -34,3 +34,14 @@ pub const STDIO_BYTES: u64 = 32;
 pub const FD_READ: u64 = 1;
 pub const FD_WRITE: u64 = 2;
 pub const FD_CLOSE: u64 = 3;
+
+// Optional scalar identity query. UID 0 is reserved for the kernel/operator;
+// it is never a native process credential. No setuid or permission grant.
+pub const GETUID: u64 = 0x5b05;
+pub const UID_GUEST: u64 = 1000;
+pub const UID_SERVICE: u64 = 2000;
+pub const fn identity(uid:u64,arg:u64,reserved:u64)->u64 {
+    if arg!=0 || reserved!=0 {return (-22i64) as u64;}
+    if uid!=UID_GUEST && uid!=UID_SERVICE {return (-38i64) as u64;}
+    uid
+}
