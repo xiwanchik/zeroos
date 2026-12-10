@@ -517,13 +517,28 @@ assert 'sudo apt-get install -y --no-install-recommends "${packages[@]}"' in off
 assert 'for tool in e2fsck clang ld.lld objcopy readelf python3; do' in offline
 assert 'set -euo pipefail' in offline and 'git rev-parse HEAD | tee evidence/SOURCE_COMMIT.txt' in offline
 assert 'python3 tests/check_desktop_document.py | tee evidence/native-desktop-document-model.txt' in offline
-assert 'needs: [build, offline, windows-prepare, windows-shards]' in aggregate
-for job,env in [('build','BUILD_RESULT'),('offline','OFFLINE_RESULT'),('windows-prepare','PREPARE_RESULT'),('windows-shards','SHARDS_RESULT')]:
-    assert f'{env}: ${{{{ needs.{job}.result }}}}' in aggregate
-assert aggregate.index("GetEnvironmentVariable($name) -cne 'success'") < aggregate.index('actions/download-artifact@v4')
-assert "@('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')" in aggregate
-assert 'name: zeroos-offline-${{ github.sha }}' in aggregate
-assert "'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -cne $env:GITHUB_SHA" in aggregate
-assert "'offline-toolchain.txt','native-desktop-document-model.txt','e2fsck-version.txt','e2fsck.txt'" in aggregate
-assert 'Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force' in aggregate
+def check_full_gate(aggregate):
+    assert 'needs: [build, offline, windows-prepare, windows-shards]' in aggregate
+    for job,env in [('build','BUILD_RESULT'),('offline','OFFLINE_RESULT'),('windows-prepare','PREPARE_RESULT'),('windows-shards','SHARDS_RESULT')]:
+        assert f'{env}: ${{{{ needs.{job}.result }}}}' in aggregate
+    assert aggregate.index("GetEnvironmentVariable($name) -cne 'success'") < aggregate.index('actions/download-artifact@v4')
+    assert "@('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')" in aggregate
+    assert 'name: zeroos-offline-${{ github.sha }}' in aggregate
+    assert "'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -cne $env:GITHUB_SHA" in aggregate
+    assert "'offline-toolchain.txt','native-desktop-document-model.txt','e2fsck-version.txt','e2fsck.txt'" in aggregate
+    assert 'Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force' in aggregate
+    assert "if: success()" in aggregate.split('actions/upload-artifact@v4',1)[1]
+check_full_gate(aggregate)
+# The historical two-job contract and bypasses must fail, even if the rest
+# of the workflow still contains all the original recovery markers.
+for broken in (
+    aggregate.replace('needs: [build, offline, windows-prepare, windows-shards]', 'needs: [windows-prepare, windows-shards]',1),
+    aggregate.replace("@('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')", "@('BUILD_RESULT','PREPARE_RESULT','SHARDS_RESULT')",1),
+    aggregate.replace("GetEnvironmentVariable($name) -cne 'success'", "GetEnvironmentVariable($name) -ceq 'success'",1),
+    aggregate.replace('if: success()', 'if: always()',1),
+    aggregate.replace("'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -cne $env:GITHUB_SHA", "'full-offline/SOURCE_COMMIT.txt' -Raw).Trim() -ceq $env:GITHUB_SHA",1),
+):
+    try:check_full_gate(broken)
+    except (AssertionError,ValueError):continue
+    raise AssertionError('unsafe FULL gate accepted')
 print('PASS: explicit independent LTS/toolchain, all-job qualification and exact-source offline evidence contracts')

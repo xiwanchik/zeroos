@@ -405,9 +405,12 @@ def batch_contract():
     assert "'recovery=DEFERRED_SHARD'" in s and "'shard_status=PASS'" in s
     ci=(ROOT/'.github/workflows/ci.yml').read_text()
     assert 'shard: [Matrix, Recovery1, Recovery2]' in ci and 'fail-fast: false' in ci
-    assert 'needs: [windows-prepare, windows-shards]' in ci and 'ZEROOS_SERIAL_RECOVERY:' in ci
-    assert 'Prepared artifact digest mismatch' in ci and 'Different prepared binary across FULL shards' in ci
-    assert 'FULL requires successful preparation and every shard' in ci and 'recovery=21/21' in ci
+    aggregate=ci.split('  windows-full:\n',1)[1]
+    assert 'needs: [build, offline, windows-prepare, windows-shards]' in aggregate and 'ZEROOS_SERIAL_RECOVERY:' in ci
+    assert 'Prepared artifact digest mismatch' in ci and 'Different prepared binary across FULL shards' in aggregate
+    assert "@('BUILD_RESULT','OFFLINE_RESULT','PREPARE_RESULT','SHARDS_RESULT')" in aggregate
+    assert aggregate.index("GetEnvironmentVariable($name) -cne 'success'") < aggregate.index('actions/download-artifact@v4')
+    assert 'recovery=21/21' in aggregate
     assert 'Duplicate recovery evidence' in ci and 'Recovery report count mismatch' in ci
     # Distinct exact case lists, matching the complete old recovery gate.
     groups=[re.findall(r"'(recovery[^']*)'",s.split('$recoveryCases'+str(i)+'=@(',1)[1].split(')',1)[0]) for i in (1,2)]
@@ -684,4 +687,4 @@ def workspace_user_contract():
     assert 'raw[8]=self.kind;raw[9]=self.len;raw[16..].copy_from_slice(&self.name)' in abi
     assert 'Wait-Guest \'ZEROOS_P3_EXT2_PERSIST_WRITE_OK\'' in q
     print('PASS: independent workspace client rebuild, recovery-before-admission and live partition write contracts')
-if __name__=='__main__':model_binary();static();cold_model();intent_model();batch_contract();repeat_contract();workspace_contract();workspace_user_contract()
+if __name__=='__main__':batch_contract();model_binary();static();cold_model();intent_model();repeat_contract();workspace_contract();workspace_user_contract()

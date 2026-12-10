@@ -92,12 +92,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
+          python3 tests/check_test_modes.py | tee evidence/test-modes.txt
           python3 tests/check_ext2_user_mutation.py | tee evidence/user-mutation-model.txt
           python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
           python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
           python3 tests/check_ext2_interrupted_commit.py | tee evidence/recovery-model.txt
           python3 tests/check_ext2_binary_persistence.py | tee evidence/binary-persistence-model.txt
-          python3 tests/check_test_modes.py | tee evidence/test-modes.txt
           python3 tests/check_smp_runtime_failure.py | tee evidence/smp-runtime-failure.txt
           python3 tests/check_smp_preempt_asm.py | tee evidence/smp-preempt-assembly.txt
           python3 tests/check_native_elf.py | tee evidence/native-sdk-model.txt
