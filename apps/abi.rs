@@ -52,3 +52,7 @@ pub const GUI_REQUEST_BYTES: u64 = 32;
 pub const GUI_PRESENT: u64 = 1;
 pub const GUI_WAIT: u64 = 2;
 pub const GUI_PIXELS: usize = 16*12;
+
+// Text-capable GUI admission only: copied 32x6 printable ASCII cells.
+pub const GUI_TEXT: u64 = 3;
+pub const GUI_TEXT_CELLS: usize = 32*6;

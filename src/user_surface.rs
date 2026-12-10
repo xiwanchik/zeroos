@@ -11,14 +11,22 @@ static A:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_
 static B:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_b.bin"));
 static C:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_c.bin"));
 const SIZE:usize=include_bytes!("../apps/alpha_a.bin").len();
-const CLIENTS:[&[u8];3]=[&A,&B,&C];
+static NOTE:[u8;4096+include_bytes!("../apps/alpha_note.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_note.bin"));
+const CLIENTS:[&[u8];4]=[&A,&B,&C,&NOTE];
+pub(crate) const TEXT_COLS:usize=32;
+pub(crate) const TEXT_ROWS:usize=6;
+pub(crate) const TEXT_CELLS:usize=TEXT_COLS*TEXT_ROWS;
+const _:()=assert!(TEXT_CELLS==abi::GUI_TEXT_CELLS);
+pub(crate) fn text_digest(cells:&[u8;TEXT_CELLS])->u64{
+    cells.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
+}
 
 pub(crate) struct Surface {
-    pixels:[u32;PIXELS], revision:u64,
+    pixels:[u32;PIXELS], text:Option<[u8;TEXT_CELLS]>, revision:u64,
     events:[u64;8], head:usize, len:usize,
 }
 impl Surface {
-    fn new()->Self{Self{pixels:[0;PIXELS],revision:0,events:[0;8],head:0,len:0}}
+    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0}}
     fn push(&mut self,event:u64)->bool{
         if self.len==self.events.len(){return false;}
         self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
@@ -32,7 +40,7 @@ impl Surface {
         let (op,buffer,count,reserved)=(word(0),word(8),word(16),word(24));
         if reserved!=0{return Some(-22);}
         match op {
-            abi::GUI_PRESENT if count==BYTES=>{
+            abi::GUI_PRESENT if count==BYTES && self.text.is_none()=>{
                 let Some(data)=file_stack_alias(space,buffer,count) else{return Some(-14);};
                 if data<alias+len && alias<data+count{return Some(-22);}
                 let mut next=[0u32;PIXELS];
@@ -44,6 +52,17 @@ impl Surface {
                 let Some(rev)=self.revision.checked_add(1) else{return Some(-75);};
                 self.pixels=next;self.revision=rev;Some(0)
             },
+            abi::GUI_TEXT if count==TEXT_CELLS as u64 && self.text.is_some()=>{
+                let Some(data)=file_stack_alias(space,buffer,count) else{return Some(-14);};
+                if data<alias+len && alias<data+count{return Some(-22);}
+                let mut next=[0u8;TEXT_CELLS];
+                for (i,b) in next.iter_mut().enumerate(){
+                    *b=unsafe{read_volatile((data+i as u64) as *const u8)};
+                    if !(32..=126).contains(b){return Some(-22);}
+                }
+                let Some(rev)=self.revision.checked_add(1) else{return Some(-75);};
+                self.text=Some(next);self.revision=rev;Some(0)
+            },
             abi::GUI_WAIT if buffer==0 && count==0=>{
                 if self.len==0{return None;}
                 let event=self.events[self.head];self.events[self.head]=0;
@@ -54,12 +73,13 @@ impl Surface {
     }
     pub(crate) fn revision(&self)->u64{self.revision}
     pub(crate) fn pixels(&self)->&[u32;PIXELS]{&self.pixels}
+    pub(crate) fn text(&self)->Option<&[u8;TEXT_CELLS]>{self.text.as_ref()}
 }
 impl TaskTable {
     pub(crate) fn spawn_alpha_client(&mut self,frames:&mut crate::allocator::Frames,role:usize)->Option<u64>{
         self.guard();let raw=*CLIENTS.get(role)?;
         let pid=self.spawn_runtime_elf(frames,raw)?;
-        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.surface=Some(Surface::new());
+        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.surface=Some(Surface::new(role==3));
         Some(pid)
     }
     pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
@@ -131,6 +151,24 @@ impl TaskTable {
         if self.console_finished(24000)!=Some(("EXITED",Some(0))) || self.reap_for(frames,Some(24000))!=1
             || !self.cancel(24002) || self.gui_surface(24002).is_some() || self.reap_for(frames,Some(24002))!=1
             || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        // A real text client plus the same unadmitted ELF exercises the new
+        // copied-cell capability without changing the existing RGB gate.
+        if self.spawn_alpha_client(frames,3)!=Some(24004) || self.spawn_runtime_elf(frames,&NOTE)!=Some(24005) || frames.remaining()!=before-12{return false;}
+        let mut blank=[b' ';TEXT_CELLS];blank[..18].copy_from_slice(b"NOTEPAD / VOLATILE");
+        for _ in 0..64{
+            self.wake_blocked();
+            if self.gui_surface(24004).is_some_and(|s|s.revision()==1) && self.console_finished(24005)==Some(("EXITED",Some(77))) && matches!(self.slots[0].as_ref().unwrap().blocked,Some(Block::Gui(_))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if !self.gui_surface(24004).is_some_and(|s|s.revision()==1 && s.text()==Some(&blank)) || self.console_finished(24005)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24005))!=1 || self.gui_event(24005,1u64<<32|97){return false;}
+        if !self.gui_event(24004,1u64<<32|97) || !self.gui_event(24004,1u64<<32|98) || !self.gui_event(24004,1u64<<32|8){return false;}
+        blank[32]=b'a';
+        for _ in 0..32{
+            self.wake_blocked();
+            if self.gui_surface(24004).is_some_and(|s|s.revision()==4) && matches!(self.slots[0].as_ref().unwrap().blocked,Some(Block::Gui(_))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if !self.gui_surface(24004).is_some_and(|s|s.revision()==4 && s.text()==Some(&blank) && s.len==0) || !self.cancel(24004) || self.gui_surface(24004).is_some() || self.reap_for(frames,Some(24004))!=1 || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
         serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
     }
 }

@@ -641,7 +641,7 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
             if let Some(f) = cursor { f.toggle_cursor(pointer.x,pointer.y); }
             pointer.apply_scaled(p,config.speed);
             if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){
-                a.pointer(f,&mut tasks,pointer.x,pointer.y,old.2&1!=0,pointer.buttons&1!=0);
+                a.pointer(f,&mut tasks,frames,pointer.x,pointer.y,old.2&1!=0,pointer.buttons&1!=0);
             } else if gfx_active { /* cursor only */ } else if settings_active {
                 if old.2&1==0 && pointer.buttons&1!=0 {
                     if let (Some(f),Some(l))=(console.frame,settings_layout){
@@ -725,11 +725,11 @@ pub fn run(frame: Option<Frame>, frames: &mut Frames, app: &[u8], catalog: &mut 
         }
         if alpha.is_some(){
             if let Some(byte)=incoming{
-                let paired_lf=editor.after_cr && byte==b'\n';editor.after_cr=false;
+                let paired_lf=editor.after_cr && byte==b'\n';editor.after_cr=byte==b'\r';
                 if paired_lf{continue;}
                 if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
-                if byte==27{alpha.take().unwrap().stop(&mut tasks,frames);console.restore();alpha_discard=true;serial::line("ZEROOS_P6_ALPHA_RETURN");}
-                else if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){a.key(f,&mut tasks,byte);}
+                let exit=if let (Some(a),Some(f))=(alpha.as_mut(),console.frame){a.key(f,&mut tasks,frames,byte)}else{false};
+                if exit{alpha.take().unwrap().stop(&mut tasks,frames);console.restore();alpha_discard=true;serial::line("ZEROOS_P6_ALPHA_RETURN");}
                 if let Some(c)=cursor{c.toggle_cursor(pointer.x,pointer.y);}
             }else if !raw_input && !scheduled{idle.wait();}
             continue;

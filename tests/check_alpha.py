@@ -39,6 +39,37 @@ def validate(data):
     if not end<data.index('pkg bad',end): raise ValueError('package phase ordering')
 
 
+DESKTOP='ZEROOS_P6_DESKTOP_'
+def digest(text):
+    h=0xcbf29ce484222325
+    for b in b'NOTEPAD / VOLATILE'.ljust(32)+text.ljust(160):
+        h=((h^b)*0x100000001b3)&((1<<64)-1)
+    return h
+
+def desktop_expected(p,q):
+    texts=[b'',b'a',b'ab',b'abc',b'ab',b'abd',b'abd',b'abd'+b' '*29+b'e']
+    visible=[f'NOTE_VISIBLE PID={p} REV={i+1} DIGEST={digest(t)}' for i,t in enumerate(texts)]
+    restored=f'NOTE_RESTORED PID={p} REV=8 DIGEST={digest(texts[-1])}'
+    return ['MENU_OPEN',f'LAUNCH SLOT=3 PID={p}',*visible,
+            'MENU_OPEN','MENU_CLOSED','MENU_OPEN','RESIZE SLOT=3 W=288 H=216',restored,
+            'MENU_OPEN','MINIMIZE SLOT=3','MENU_OPEN',f'ACTIVATE SLOT=3 PID={p}',restored,
+            'CONFIRM_DISCARD','KEEP_NOTE',restored,'CONFIRM_DISCARD',f'NOTE_END PID={p} STATE=CANCELLED',
+            'MENU_OPEN',f'LAUNCH SLOT=3 PID={q}',f'NOTE_VISIBLE PID={q} REV=1 DIGEST={digest(b"")}',
+            'CONFIRM_DISCARD',f'NOTE_END PID={q} STATE=CANCELLED']
+
+def validate_desktop(data):
+    if 'DESKTOP LAUNCH REFUSED' in data: raise ValueError('desktop launch refused')
+    rows=re.findall(r'(?m)^'+DESKTOP+r'([^\r\n]+)\r?$',data)
+    launched=[re.fullmatch(r'LAUNCH SLOT=3 PID=([1-9][0-9]*)',s) for s in rows if s.startswith('LAUNCH ')]
+    if len(launched)!=2 or not all(launched):raise ValueError('two independent note admissions required')
+    p,q=(int(m[1]) for m in launched)
+    probes={int(x) for x in re.findall(r'(?m)^'+PREFIX+r'CLIENT SLOT=[0-2] PID=([1-9][0-9]*)\r?$',data)}
+    if p==q or p in probes or q in probes:raise ValueError('desktop PID reuse')
+    want=desktop_expected(p,q)
+    if rows!=want:raise ValueError(f'desktop trace mismatch: {next(((i,a,b) for i,(a,b) in enumerate(zip(rows,want)) if a!=b),(len(rows),len(want)))}')
+    if not data.index(PREFIX+'CLIENT_END SLOT=2 STATE=EXITED')<data.index(DESKTOP+'MENU_OPEN')<data.rindex(DESKTOP+f'NOTE_END PID={q} STATE=CANCELLED')<data.index(PREFIX+'SESSION_CLEAN'):raise ValueError('desktop phase or reclaim order')
+
+
 def static():
     with tempfile.TemporaryDirectory() as td:
         for name,color in zip('abc',COLORS):
@@ -47,6 +78,11 @@ def static():
             subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(raw)],check=True)
             assert raw.read_bytes()==(ROOT/f'apps/alpha_{name}.bin').read_bytes() and len(raw.read_bytes())==308
             assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(obj)],text=True)
+        obj=Path(td)/'note.o';raw=Path(td)/'note.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(ROOT/'apps/alpha_note.S'),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(raw)],check=True)
+        assert raw.read_bytes()==(ROOT/'apps/alpha_note.bin').read_bytes() and len(raw.read_bytes())==492
+        assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(obj)],text=True)
     u=(ROOT/'src/user.rs').read_text();g=(ROOT/'src/user_surface.rs').read_text();a=(ROOT/'src/alpha.rs').read_text();t=(ROOT/'src/terminal.rs').read_text()
     assert 'Some(Block::Gui(lease.generation))' in u and 'self.service_gui()' in u and 't.surface=None' in u
     assert 't.process.uid==abi::UID_GUEST && t.surface.is_some()' in u and 'self.surface.is_some(){return false;}' in u
@@ -72,11 +108,37 @@ def static():
         try:validate(x)
         except ValueError:continue
         raise AssertionError('malformed Alpha trace accepted')
-    print('PASS: independently rebuilt 3 clients, surface/focus/reclaim contracts, 4 geometry models and 8 negative parser cases (static only)')
+    note=(ROOT/'apps/alpha_note.S').read_text();k=(ROOT/'src/keyboard.rs').read_text()
+    assert 'GUI_TEXT if count==TEXT_CELLS as u64 && self.text.is_some()' in g and 'Surface::new(role==3)' in g
+    assert 'self.text.is_none()' in g and g.index('if !(32..=126).contains(b)')<g.index('self.text=Some(next)')
+    assert 'cmp rax,-38' in note and 'cmp rax,-14' in note and 'cmp rax,-22' in note
+    assert 'self.text_visible(f,a,cells)' in a and 'crate::screen::glyph(b)' in a and 'f.rgb_at(x,y)' in a
+    assert 'self.menu=Some(Menu::new())' in a and 'm.first()' in a and 'self.note_restored(f,tasks)' in a
+    assert 'if self.windows[NOTE].is_some()' in a and 'self.ask_discard(f,tasks)' in a and 'if !tasks.cancel(a.pid)' in a
+    assert 'self.spawn_runtime_elf(frames,&NOTE)!=Some(24005)' in g and 's.text()==Some(&blank)' in g and 'self.reap_for(frames,Some(24004))' in g
+    assert '0x0f => 9' in k and 'Drag::Resize(i)' in a and 'self.windows[..3]' in a
+    assert 'a.key(f,&mut tasks,frames,byte)' in t and 'a.pointer(f,&mut tasks,frames,' in t
+    for w,h in [(640,480),(800,600),(1024,768),(1280,720)]:
+        mh=min(h-50-12-56,410);assert 24+400<=w and h-50-12-mh>=56 and mh>=330
+        for x,y in [(0,56),(w-192,h-50-168),(w//2,h//2)]:
+            for ww,hh in [(192,168),(288,216),(w,h)]:
+                ww=min(max(ww,192),w);hh=min(max(hh,168),h-50-56)
+                xx=min(x,w-ww);yy=min(max(y,56),h-50-hh)
+                assert xx+ww<=w and yy+hh<=h-50 and yy>=56
+    dseq=desktop_expected(10,11)
+    desktop_data=data.replace(PREFIX+'SESSION_CLEAN','\n'.join(DESKTOP+x for x in dseq)+'\n'+PREFIX+'SESSION_CLEAN')
+    validate_desktop(desktop_data)
+    mutations=[desktop_data.replace('LAUNCH SLOT=3 PID=11','LAUNCH SLOT=3 PID=10'),desktop_data.replace('LAUNCH SLOT=3 PID=10','LAUNCH SLOT=3 PID=1'),desktop_data.replace('STATE=CANCELLED','STATE=EXITED',1),desktop_data.replace('W=288 H=216','W=192 H=168'),desktop_data.replace('KEEP_NOTE','DISCARD_NOTE'),desktop_data.replace('REV=8 DIGEST=','REV=9 DIGEST=',1),desktop_data.replace(f'DIGEST={digest(b"abd")}', 'DIGEST=0',1),desktop_data.replace('MENU_CLOSED','MENU_OPEN',1),desktop_data.replace('ACTIVATE SLOT=3 PID=10','LAUNCH SLOT=3 PID=12'),desktop_data.replace(DESKTOP+'NOTE_RESTORED','MISSING_RESTORED',1)]
+    for x in mutations:
+        try:validate_desktop(x)
+        except ValueError:continue
+        raise AssertionError('malformed desktop trace accepted')
+    print('PASS: independently rebuilt four clients, legacy Alpha contracts, launcher/resize/text and 18 negative parser cases (static only)')
 
 if __name__=='__main__':
     if len(sys.argv)==2:
-        try:validate(Path(sys.argv[1]).read_text(encoding='utf-8-sig'))
+        try:
+            data=Path(sys.argv[1]).read_text(encoding='utf-8-sig');validate(data);validate_desktop(data)
         except (ValueError,OSError) as exc:sys.exit(f'FAIL: Alpha trace: {exc}')
         print('PASS: normal Alpha live client/visible/fault/cleanup trace')
     else:static()

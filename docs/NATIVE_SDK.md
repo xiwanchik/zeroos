@@ -76,3 +76,7 @@ CI 48488505907 failed at the legacy graphics Process literal before VM execution
 ## P4 closure and Alpha extension
 
 P4 qualified and closed at 0d2af63 / CI 48489420421 (see STATUS.md). Optional GUI_PRESENT/GUI_WAIT wrappers and explicit admission are the next P6-alpha candidate, documented in [ALPHA_SURFACE_ABI.md](ALPHA_SURFACE_ABI.md). Base ABI version 1.0 is unchanged.
+
+## Alpha text-capable surface candidate
+
+The RGB-only surface/session is qualified at 1650402. `gui_text(&[u8;192])` is an optional role-specific copied-cell extension of 0x5b06; exact length, printable ASCII and private nonoverlapping stack range are checked. The independent Notepad candidate is volatile and has no storage/IPC/stdio capability. See [ALPHA_SURFACE_ABI.md](ALPHA_SURFACE_ABI.md) for admission, modal input and lifecycle. Fresh FULL pending.

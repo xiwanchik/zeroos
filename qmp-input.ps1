@@ -777,6 +777,25 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('3'); Wait-Guest 'ZEROOS_P6_ALPHA_FOCUS SLOT=2'
             Send-Keys @('x'); Wait-Guest 'ZEROOS_P6_ALPHA_PRESENT SLOT=2 REV=2'
             Send-Keys @('q'); Wait-Guest 'ZEROOS_P6_ALPHA_CLIENT_END SLOT=2 STATE=EXITED'
+            # Real Ring 3 text editor through the modal launcher, no private input replay.
+            Send-Keys @('tab','n','o','t','e','ret'); Wait-Guest 'REV=1 DIGEST=8078197951840761313'
+            Send-Keys @('a'); Wait-Guest 'REV=2 DIGEST=10105399803863029536'
+            Send-Keys @('b'); Wait-Guest 'REV=3 DIGEST=11927112175658972054'
+            Send-Keys @('c'); Wait-Guest 'REV=4 DIGEST=217964361721926269'
+            Send-Keys @('backspace'); Wait-Guest 'REV=5 DIGEST=11927112175658972054'
+            Send-Keys @('d'); Wait-Guest 'REV=6 DIGEST=14762010211717204914'
+            Send-Keys @('ret'); Wait-Guest 'REV=7 DIGEST=14762010211717204914'
+            Send-Keys @('e'); Wait-Guest 'REV=8 DIGEST=15562750597307291127'
+            Send-Keys @('tab','z','ret','esc'); Wait-Guest 'ZEROOS_P6_DESKTOP_MENU_CLOSED'
+            Send-Keys @('tab','r','e','s','i','z','e','ret'); Wait-Guest 'ZEROOS_P6_DESKTOP_RESIZE SLOT=3 W=288 H=216'
+            Wait-Guest 'ZEROOS_P6_DESKTOP_NOTE_RESTORED PID='
+            Send-Keys @('tab','m','i','n','ret'); Wait-Guest 'ZEROOS_P6_DESKTOP_MINIMIZE SLOT=3'
+            Send-Keys @('tab','n','o','t','e','ret'); Wait-Guest 'ZEROOS_P6_DESKTOP_ACTIVATE SLOT=3 PID='
+            Send-Keys @('esc','n'); Wait-Guest 'ZEROOS_P6_DESKTOP_KEEP_NOTE'
+            Send-Keys @('esc','y'); Wait-Guest 'ZEROOS_P6_DESKTOP_NOTE_END PID='
+            $noteStart=(Get-Content -LiteralPath $Log -Raw).Length
+            Send-Keys @('tab','n','o','t','e','ret'); Wait-Guest 'REV=1 DIGEST=8078197951840761313' 1 $noteStart
+            Send-Keys @('esc','y'); Wait-Guest 'ZEROOS_P6_DESKTOP_NOTE_END PID=' 1 $noteStart
             Send-Keys @('esc'); Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'
             Send-Keys @('p','k','g','spc','b','a','d','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_REJECTED'
             Send-Keys @('p','k','g','spc','s','e','r','v','i','c','e','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_READY'

@@ -1,4 +1,4 @@
-# Desktop Alpha — native copied surface candidate
+# Desktop Alpha — native copied surfaces and launcher
 
 The existing terminal `ALPHA` command opens a new GOP session with three independently assembled ELF clients. It requires a free task table and a framebuffer at least 640x480. Each client owns a surface in its task slot; the compositor owns position, focus, damage and lifecycle. The legacy desktop/window demos remain for regression testing. The colors follow the approved graphite/mint tokens; this is a functional foundation, not the finished visual reference.
 
@@ -14,4 +14,14 @@ Native INT 0x80, RDX = private stack address, R8 = 32. Four little-endian u64 wo
 
 1/2/3 or task buttons focus/restore a client, X changes a pixel, Q exits it, F intentionally triggers a Ring 3 fault in the qualification clients, Esc closes the session and reaps remaining clients. Mouse title drag, minimize, close and content click are implemented. The first client tile is verified through actual framebuffer readback when exposed; content updates redraw only the damaged body region, full scene redraw for geometry/focus/lifecycle. Decoded-input-to-visible timestamps are latest accepted event samples, not hardware input p95. No claim of qualified performance until FULL and later repeated measurements.
 
-This is not yet a launcher or real Files/Terminal/Settings/Editor. Window sizes fixed; no arbitrary client buffers, GPU mirroring, persistence or default boot into Alpha. Next implement real GUI applications and durable state according to the unchanged product plan. The exact candidate is pending CI.
+The original RGB-only version is qualified at 1650402 / CI 48493242072. The following extension is pending exact FULL; the original GUI probe and all safety gates remain.
+
+## Text-capable admission and launcher candidate
+
+GUI_TEXT (3) uses the same 32-byte request, exactly 192 bytes (32 columns x 6 rows), all bytes printable ASCII 32..126. A text-capable task cannot use RGB PRESENT, and RGB-only tasks cannot use GUI_TEXT. All existing private-stack, overlap, reserved, UID, BSP and revision checks apply; rejected requests leave the previous surface and revision unchanged. `sdk::gui_text` copies a bounded stack buffer. WAIT is unchanged.
+
+`ALPHA` opens three original qualification clients; Tab or the ZeroOS panel button opens a 400px-wide local launcher. Type a prefix, press Enter only for a unique match, or click a matched entry; Escape/outside click dismisses. Search, resize/minimize actions and confirmation are modal, never sent to client input. The four installed entries are the three explicitly labelled test clients and independent Notepad; no fake system apps. Clicking the panel launches a closed entry or restores the same PID. Drag a title to move; drag the bottom-right corner to resize within the work area (or use RESIZE in the launcher).
+
+Notepad is a native ELF, not kernel-rendered application logic. Its private document is a 160-cell append-only scratch grid with backspace and newline; its 32x6 visible surface has a status row. Printable ASCII only, limited keyboard decoder, no cursor navigation, scrolling, file access or persistence. Escape/close opens explicit discard confirmation; Keep preserves text, Discard cancels/reaps, fresh launch starts empty. Diagnostic serial logs contain noncryptographic surface fingerprints to verify exact test data and glyph readback, not literal document text. There is no general login, save/open or finished desktop claim.
+
+The approved reference remains the visual target; this candidate uses simple integer ribbon bands, graphite/mint palette, panel and responsive left launcher, not a pixel-perfect rendering. No default graphical boot, Cyrillic font, GPU mirroring, persistent settings/data, real Files/Terminal/Settings/Apps clients or performance qualification yet.

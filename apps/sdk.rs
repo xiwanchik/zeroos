@@ -161,3 +161,10 @@ pub fn gui_present(pixels:&[u32;abi::GUI_PIXELS])->Result<()> {
 pub fn gui_wait()->Result<u64>{
     let req=[abi::GUI_WAIT,0,0,0];result(unsafe{raw_syscall(abi::GUI,req.as_ptr() as u64,abi::GUI_REQUEST_BYTES)})
 }
+
+/// Submit a bounded copied text surface; RGB-only clients cannot use it.
+pub fn gui_text(cells:&[u8;abi::GUI_TEXT_CELLS])->Result<()> {
+    let mut bounce=[0u8;abi::GUI_TEXT_CELLS];bounce.copy_from_slice(cells);
+    let req=[abi::GUI_TEXT,bounce.as_ptr() as u64,abi::GUI_TEXT_CELLS as u64,0];
+    if result(unsafe{raw_syscall(abi::GUI,req.as_ptr() as u64,abi::GUI_REQUEST_BYTES)})?!=0{return Err(Error(-5));}Ok(())
+}
