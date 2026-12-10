@@ -1162,6 +1162,10 @@ impl Runtime {
         if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}
         result
     }
+    pub(crate) fn desktop_files(&mut self,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32])->Result<usize,crate::vfs::Error>{
+        let result=self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::desktop_files(disk,command,out));
+        if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}result
+    }
     pub(crate) fn ext2_workspace_attach(&mut self)->bool{
         if self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::fixture_workspace_attach(disk)).is_err(){
             self.invalidate_cache();self.failed=true;return false;

@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence,[ValidateSet("none","old","new")][string]$DesktopCut="none") {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence,[ValidateSet("none","old","new","files")][string]$DesktopCut="none") {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -604,6 +604,28 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             End-Stage 'software_3d_live' 
         }
         Send-Qmp @{execute='qmp_capabilities'}
+        if ($DesktopPersistence -and $DesktopCut -eq 'files') {
+            if ($PersistencePhase -notin @('write','read')){throw 'Invalid desktop Files phase'}
+            Wait-Guest 'IDLE_TIMER_WAKE_OK'
+            Send-Keys @('a','l','p','h','a','spc','f','i','l','e','s','ret'); Wait-Guest 'ZEROOS_P6_FILES_DATA_MODE'
+            Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'
+            Send-Keys @('tab','f','i','l','e','s','ret'); Wait-Guest 'ZEROOS_P6_FILES_LAUNCH PID='
+            $revision=1; Wait-Guest "REV=$revision DIGEST="
+            $commands=if ($PersistencePhase -eq 'write'){@('d hello.bin','c user-a hello','c user-a again','p user-a user-b','c user-z extra','r user-b user-c','d user-a','o user-a','l 0','o user-c')}else{@('l 0','o user-c','o user-a','l 1')}
+            foreach($command in $commands){
+                foreach($ch in $command.ToCharArray()){
+                    $key=switch ([string]$ch){' ' {'spc'} '-' {'minus'} '.' {'dot'} default {[string]$ch}}
+                    Send-Keys @($key);$revision++;Wait-Guest "REV=$revision DIGEST="
+                }
+                Send-Keys @('ret');$revision++;Wait-Guest "REV=$revision DIGEST="
+            }
+            Send-Keys @('q');$revision++;Wait-Guest "REV=$revision DIGEST="
+            Send-Keys @('ret');Wait-Guest 'ZEROOS_P6_FILES_END PID='
+            Send-Keys @('esc');Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'
+            Send-Qmp @{execute='quit'}
+            End-Stage ('desktop_files_' + $PersistencePhase)
+            return
+        }
         if ($DesktopPersistence) {
             if (($DesktopCut -eq 'none' -and $PersistencePhase -notin @('write','read')) -or ($DesktopCut -ne 'none' -and $PersistencePhase -notin @('cut','recover','reject')) -or ($PersistencePhase -eq 'reject' -and $DesktopCut -ne 'old')){throw 'Invalid desktop persistence phase'}
             Wait-Guest 'IDLE_TIMER_WAKE_OK'

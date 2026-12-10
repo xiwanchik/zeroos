@@ -13,6 +13,7 @@ static C:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_
 const SIZE:usize=include_bytes!("../apps/alpha_a.bin").len();
 static NOTE:[u8;4096+include_bytes!("../apps/alpha_note.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_note.bin"));
 static FILES:[u8;4096+include_bytes!("../apps/alpha_files.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_files.bin"));
+static FILE_DATA:[u8;4096+include_bytes!("../apps/alpha_file_data.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_file_data.bin"));
 const CLIENTS:[&[u8];5]=[&A,&B,&C,&NOTE,&FILES];
 static DOCUMENT:[u8;4096+include_bytes!("../apps/alpha_document.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_document.bin"));
 pub(crate) const TEXT_COLS:usize=32;
@@ -25,10 +26,10 @@ pub(crate) fn text_digest(cells:&[u8;TEXT_CELLS])->u64{
 
 pub(crate) struct Surface {
     pixels:[u32;PIXELS], text:Option<[u8;TEXT_CELLS]>, revision:u64,
-    events:[u64;8], head:usize, len:usize, document:bool, document_cut:bool,
+    events:[u64;8], head:usize, len:usize, document:bool, document_cut:bool, namespace:bool,
 }
 impl Surface {
-    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false,document_cut:false}}
+    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false,document_cut:false,namespace:false}}
     fn push(&mut self,event:u64)->bool{
         if self.len==self.events.len(){return false;}
         self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
@@ -73,6 +74,7 @@ impl Surface {
             _=>Some(-22),
         }
     }
+    pub(super) fn namespace(&self)->bool{self.namespace}
     pub(super) fn document(&self)->bool{self.document}
     pub(super) fn document_cut(&self)->bool{self.document_cut}
     pub(crate) fn revision(&self)->u64{self.revision}
@@ -89,6 +91,12 @@ impl TaskTable {
         // No workspace mutation plan, device mapping or AP placement.
         if role==4{t.file_probe=true;}
         Some(pid)
+    }
+    pub(crate) fn spawn_alpha_file_data(&mut self,frames:&mut crate::allocator::Frames)->Option<u64>{
+        self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.namespace())){return None;}
+        let pid=self.spawn_runtime_elf(frames,&FILE_DATA)?;
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        let mut surface=Surface::new(true);surface.namespace=true;t.surface=Some(surface);t.file_probe=true;Some(pid)
     }
     pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames,cut:bool)->Option<u64>{
         self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.document())){return None;}
@@ -194,6 +202,16 @@ impl TaskTable {
         for _ in 0..16{if self.dispatch()==Some((24007,"EXITED")){break;}}
         if self.console_finished(24007)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24007))!=1
             || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        // The scoped writer cannot be enabled by loading the same ELF directly.
+        if self.spawn_runtime_elf(frames,&FILE_DATA)!=Some(24008){return false;}
+        for _ in 0..16{if self.dispatch()==Some((24008,"EXITED")){break;}}
+        if self.console_finished(24008)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24008))!=1
+            || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        use crate::vfs::DesktopFileCommand as C;
+        if !matches!(C::parse(b"c user-a hello"),Ok(C::Create("user-a",data)) if data==b"hello") || !matches!(C::parse(b"p user-a user-b"),Ok(C::Copy("user-a","user-b")))
+            || !matches!(C::parse(b"r user-b user-c"),Ok(C::Rename("user-b","user-c"))) || !matches!(C::parse(b"d user-a"),Ok(C::Delete("user-a")))
+            || !matches!(C::parse(b"o user-c"),Ok(C::Open("user-c"))) || !matches!(C::parse(b"l 0"),Ok(C::List(0))){return false;}
+        for bad in [b"d hello.bin".as_slice(),b"d user-a/../hello.bin",b"p user-a user-a",b"r user-a desktop.txt",b"l 100",b"o USER-A",b"d user-",b"c user-a\x00"]{if C::parse(bad).is_ok(){return false;}}
         serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
     }
 }

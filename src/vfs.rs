@@ -76,6 +76,30 @@ impl<'a> MutationBatch<'a>{
     pub(crate) fn len(&self)->usize{self.len}
     pub(crate) fn operations(&self)->impl Iterator<Item=Mutation<'a>>+'_ {self.ops[..self.len].iter().flatten().copied()}
 }
+// Separate GUI file capability, not a general shell or writable mount.
+#[derive(Clone,Copy)]
+pub(crate) enum DesktopFileCommand<'a>{Create(&'a str,&'a [u8]),Copy(&'a str,&'a str),Rename(&'a str,&'a str),Delete(&'a str),Open(&'a str),List(usize)}
+pub(crate) fn desktop_file_name(name:&str)->bool{
+    (6..=16).contains(&name.len()) && name.starts_with("user-") && name.as_bytes()[5..].iter().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(*b,b'-'|b'_'|b'.')) && valid_relative(name)
+}
+impl<'a> DesktopFileCommand<'a>{
+    pub(crate) fn parse(raw:&'a [u8])->Result<Self,Error>{
+        if raw.is_empty()||raw.len()>32||!raw.iter().all(|b|(32..=126).contains(b)){return Err(Error::Path);}
+        let text=core::str::from_utf8(raw).map_err(|_|Error::Path)?;
+        let mut words=text.splitn(3,' ');let op=words.next().ok_or(Error::Path)?;let a=words.next().ok_or(Error::Path)?;let b=words.next();
+        if op=="l" && b.is_none() && !a.is_empty() && a.len()<=2 && a.bytes().all(|v|v.is_ascii_digit()){
+            return Ok(Self::List(a.parse::<usize>().map_err(|_|Error::Path)?));
+        }
+        if !desktop_file_name(a){return Err(Error::Path);}
+        match (op,b){
+            ("c",None)=>Ok(Self::Create(a,b"")),
+            ("c",Some(data))=>Ok(Self::Create(a,data.as_bytes())),
+            ("p",Some(dst)) if desktop_file_name(dst)&&a!=dst=>Ok(Self::Copy(a,dst)),
+            ("r",Some(dst)) if desktop_file_name(dst)&&a!=dst=>Ok(Self::Rename(a,dst)),
+            ("d",None)=>Ok(Self::Delete(a)),("o",None)=>Ok(Self::Open(a)),_=>Err(Error::Path),
+        }
+    }
+}
 pub trait Filesystem {
     fn nested_paths(&self)->bool{false}
     fn root_entry(&mut self, index: usize) -> Result<Option<DirEntry>, Error>;

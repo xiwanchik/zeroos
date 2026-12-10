@@ -112,6 +112,8 @@ expected_added = {
     "apps/alpha_files.bin",
     "apps/alpha_document.S",
     "apps/alpha_document.bin",
+    "apps/alpha_file_data.S",
+    "apps/alpha_file_data.bin",
     "apps/shell.S",
     "apps/shell.bin",
     "apps/stdio_probe.S",

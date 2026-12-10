@@ -791,6 +791,21 @@ fn serve_ext2_metadata(space:&paging::UserSpace,raw:&[u8],storage:&mut crate::nv
         Err(E::ReadOnly)=>-30,Err(E::Mount|E::Unsupported)=>-95,Err(_)=>-5,
     }
 }
+fn serve_desktop_files_request(space:&paging::UserSpace,ptr:u64,len:u64,storage:&mut crate::nvme::Runtime)->i64{
+    use crate::vfs::{DesktopFileCommand as C,Error as E};
+    if len!=64{return -22;}
+    let Some(alias)=file_stack_alias(space,ptr,len) else{return -14;};
+    let mut raw=[0u8;64];for (i,b) in raw.iter_mut().enumerate(){*b=unsafe{read_volatile((alias+i as u64) as *const u8)};}
+    let word=|i:usize|u64::from_le_bytes(raw[i..i+8].try_into().unwrap());
+    if word(0)!=27{return -38;}let n=word(8);
+    if !(1..=32).contains(&n)||raw[16+n as usize..].iter().any(|&b|b!=0){return -22;}
+    let Ok(command)=C::parse(&raw[16..16+n as usize]) else{return -22;};
+    let mut out=[0u8;32];
+    match storage.desktop_files(command,&mut out){
+        Ok(size)=>{if matches!(command,C::Open(_)|C::List(_)){for (i,&b) in out.iter().enumerate(){unsafe{write_volatile((alias+16+i as u64) as *mut u8,b);}}}size as i64},
+        Err(E::Missing)=>-2,Err(E::Full)=>-28,Err(E::Path|E::Buffer)=>-22,Err(E::Unsupported)=>-95,Err(_)=>-5,
+    }
+}
 fn serve_document_request(space:&paging::UserSpace,ptr:u64,len:u64,storage:&mut crate::nvme::Runtime,cut:bool)->i64{
     use crate::{ext2::DOCUMENT_BYTES,vfs::Error as E};
     if len!=64{return -22;}
@@ -1459,14 +1474,16 @@ impl TaskTable {
         if !c.valid(&t.process) || c.frame[14]!=0 {crate::halt();}
         serial::line("");
         let document=t.surface.as_ref().is_some_and(|s|s.document());
-        let result=if document{serve_document_request(&t.process.space,c.frame[12],c.frame[7],storage,t.surface.as_ref().is_some_and(|s|s.document_cut()))}
+        let namespace=t.surface.as_ref().is_some_and(|s|s.namespace());
+        let result=if namespace{serve_desktop_files_request(&t.process.space,c.frame[12],c.frame[7],storage)}
+        else if document{serve_document_request(&t.process.space,c.frame[12],c.frame[7],storage,t.surface.as_ref().is_some_and(|s|s.document_cut()))}
         else if let Some(committed)=t.file_mutation.as_mut() {
             serve_mutation_request(&t.process.space,committed,c.frame[12],storage)
         } else {serve_file_request(&t.process.space,&mut t.file_handles,c.frame[12],storage,workspace_writer)};
         c.frame[14]=result as u64;
         t.blocked=None;t.process.state=ProcessState::Ready;
         t.ready_since=unsafe {crate::timer::tsc()};
-        serial::line("");serial::write(if document{"ZEROOS_P6_DOCUMENT_RET PID="}else if t.file_mutation.is_some() {"ZEROOS_P3_USER_MUTATION_RET PID="} else if t.file_pair {"ZEROOS_P3_FILE_PAIR_RET PID="} else {"ZEROOS_P3_USER_FILE_RET PID="});serial::number(t.process.pid);
+        serial::line("");serial::write(if namespace{"ZEROOS_P6_FILES_DATA_RET PID="}else if document{"ZEROOS_P6_DOCUMENT_RET PID="}else if t.file_mutation.is_some() {"ZEROOS_P3_USER_MUTATION_RET PID="} else if t.file_pair {"ZEROOS_P3_FILE_PAIR_RET PID="} else {"ZEROOS_P3_USER_FILE_RET PID="});serial::number(t.process.pid);
         serial::write(" TOKEN=");serial::number(token);serial::write(" RESULT=");serial::number(result as u64);serial::line("");
         true
     }

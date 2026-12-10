@@ -645,3 +645,37 @@ pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,wr
     let verified=document_decode(&actual)?;if write && verified!=*record{return Err(Error::Io);}*record=verified;
     serial::line(if write{"ZEROOS_P6_DOCUMENT_SAVE_VERIFIED"}else{"ZEROOS_P6_DOCUMENT_OPEN_VERIFIED"});Ok(())
 }
+
+// GUI namespace admission is separate from document and diagnostic cut modes.
+// A pending/foreign journal is rejected, never recovered by this capability.
+#[inline(never)]
+pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32])->Result<usize,Error>{
+    use crate::vfs::{DesktopFileCommand as C,Mutation as M,desktop_file_name};
+    intent_nvme_admit(disk)?;
+    let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
+    let name=b"ZEROOS DESKTOP FILES V1";
+    if &marker[..name.len()]!=name || marker[name.len()..].iter().any(|&v|v!=0){return Err(Error::Unsupported);}
+    let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
+    {let mut volume=Device::new(Volume{disk,workspace:true,reject_only:true,writes:0,flushes:0}).map_err(|_|Error::Io)?;virgin(&mut volume)?;}
+    let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    {
+        let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;let mut fs=Ext2::mount(&mut d)?;
+        fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;
+        match command{
+            C::List(index)=>{
+                let mut n=0usize;
+                for i in 0..64{
+                    let Some(entry)=fs.entry_metadata("",Some(i))? else{break;};let raw=entry.encode();
+                    let bytes=&raw[16..16+raw[9] as usize];let Ok(s)=core::str::from_utf8(bytes) else{continue;};
+                    if raw[8]==1 && desktop_file_name(s){if n==index{out[..bytes.len()].copy_from_slice(bytes);return Ok(bytes.len());}n+=1;}
+                }return Ok(0);
+            },
+            C::Open(path)=>{let size=fs.stat_file(path)?;if size>32{return Err(Error::Unsupported);}let n=fs.read_range(path,0,&mut out[..size as usize])?;if n!=size as usize || !out[..n].iter().all(|v|(32..=126).contains(v)){return Err(Error::Format);}return Ok(n);},
+            C::Copy(path,_)|C::Rename(path,_)|C::Delete(path)=>{let size=fs.stat_file(path)?;if size>32{return Err(Error::Unsupported);}},
+            C::Create(_,_)=>{},
+        }
+    }
+    let op=match command{C::Create(a,b)=>M::Create(a,b),C::Copy(a,b)=>M::Copy(a,b),C::Rename(a,b)=>M::Rename(a,b),C::Delete(a)=>M::RemoveFile(a),_=>return Err(Error::Unsupported)};
+    if workspace_commit(disk,core::iter::once(op))?!=1{return Err(Error::Format);}
+    serial::line("ZEROOS_P6_FILES_MUTATION_VERIFIED");Ok(0)
+}

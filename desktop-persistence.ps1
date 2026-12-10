@@ -1,8 +1,9 @@
 # Two cold boots on a private disk: clean save/read or forced editor cut/recovery.
-function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new")][string]$Cut="none") {
+function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new","files")][string]$Cut="none") {
     $expected=Get-Content -LiteralPath 'tests/desktop-document-expected.json' -Raw | ConvertFrom-Json
-    $caseName=if ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
-    $casePin=if ($Cut -eq 'none'){$expected}else{$expected.cuts.$Cut}
+    if ($Cut -eq 'files'){$expected=Get-Content -LiteralPath 'tests/desktop-files-expected.json' -Raw | ConvertFrom-Json}
+    $caseName=if ($Cut -eq 'files'){'desktop-files'}elseif ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
+    $casePin=if ($Cut -in @('none','files')){$expected}else{$expected.cuts.$Cut}
     $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -11,11 +12,12 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
         if ($expected.base -cne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.bytes -ne 74727936){throw 'Desktop data pin mismatch'}
         $flash=New-ZeroFlash -Pair $Pair
         $base="$($flash.Folder)/nvme-ext2-test.img"; $private="$($flash.Folder)/desktop-document.img"
-        if ($Cut -eq "none"){& python tests/check_desktop_document.py --build $base $private}
+        if ($Cut -eq "files"){& python tests/check_desktop_files.py --build $base $private}
+        elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --build $base $private}
         else {& python tests/check_desktop_document.py --build-cut $base $private $Cut}
         if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $private).Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $casePin.initial){throw 'Desktop data image preparation failed'}
         $reject="$($flash.Folder)/desktop-document-reject.img"
-        $phases=if ($Cut -eq 'none'){@('write','read')}elseif ($Cut -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
+        $phases=if ($Cut -in @('none','files')){@('write','read')}elseif ($Cut -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
         foreach ($phase in $phases) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
             if ($phase -in @('read','reject','recover')) { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
@@ -69,7 +71,8 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
             if (($phase -eq "cut" -and $exitCode -eq 0) -or ($phase -ne "cut" -and $exitCode -ne 0)) { throw "Desktop document $phase QEMU unexpected exit code $exitCode" }
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Desktop document $phase QEMU stderr is not empty" }
-            if ($Cut -eq "none"){& python tests/check_desktop_document.py --trace $log $phase}
+            if ($Cut -eq "files"){& python tests/check_desktop_files.py --trace $log $phase}
+            elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --trace $log $phase}
             else {& python tests/check_desktop_document.py --trace-cut $log $phase $Cut}
             if ($LASTEXITCODE -ne 0){throw "Desktop document $phase trace failed"}
             $hash=(Get-FileHash -LiteralPath $activeDisk -Algorithm SHA256).Hash

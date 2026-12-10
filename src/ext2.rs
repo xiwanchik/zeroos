@@ -11,6 +11,7 @@ pub(crate) const DOCUMENT_BYTES:usize=162;
 pub(crate) fn desktop_document_payload(raw:&[u8;DOCUMENT_BYTES])->bool{sector_journal::document_payload(raw)}
 pub(crate) fn desktop_document_write_allowed(lba:u64)->bool{sector_journal::document_allowed(lba)}
 pub(crate) fn desktop_document<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES],cut:bool)->Result<(),Error>{sector_journal::document_io(disk,write,record,cut)}
+pub(crate) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32])->Result<usize,Error>{sector_journal::desktop_files(disk,command,out)}
 pub(crate) fn fixture_workspace_attach<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{sector_journal::workspace_attach(disk)}
 pub(crate) fn fixture_workspace_commit<'a,Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,ops:impl Iterator<Item=crate::vfs::Mutation<'a>>)->Result<usize,Error>{sector_journal::workspace_commit(disk,ops)}
 pub(crate) fn fixture_workspace_readback<Bk:Backend>(disk:&mut Device<Bk>)->Result<(),Error>{sector_journal::workspace_readback(disk)}
