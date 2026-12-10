@@ -109,6 +109,7 @@ jobs:
           python3 tests/check_alpha.py | tee evidence/native-alpha-model.txt
           python3 tests/check_desktop_document.py | tee evidence/native-desktop-document-model.txt
           python3 tests/check_desktop_files.py | tee evidence/native-desktop-files-model.txt
+          python3 tests/check_desktop_home.py | tee evidence/desktop-home-model.txt
           python3 tests/check_package_trace.py --self-test | tee evidence/native-package-trace-model.txt
       - name: Verify raw fixtures and all preserved read-only gates
         run: |
@@ -436,11 +437,33 @@ jobs:
               if ($LASTEXITCODE -ne 0){throw "Desktop Files cut aggregate trace failed: $case $phase"}
             }
           }
+          $homePin=Get-Content tests/desktop-home-expected.json -Raw | ConvertFrom-Json
+          foreach($homeMode in @('home','home-doc','home-files','home-reject')){
+            $case="desktop-$homeMode"; $casePin=$homePin.cases.$homeMode
+            $phases=if ($homeMode -eq 'home'){@('write','read')}else{@('read')}
+            Assert-Report $first $case $phases
+            $report=@(Get-Content -LiteralPath "$first/$case-result.txt")
+            foreach($required in @("cut_mode=$homeMode","source_sha256=$($homePin.base)","initial_disk_sha256=$($casePin.initial)","expected_disk_sha256=$($casePin.final)","efi_sha256=$($manifest.efi)")){
+              if (@($report|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Home evidence missing: $case $required"}
+            }
+            $pids=@($report|Where-Object {$_ -match '^(write|read)_pid=[1-9][0-9]*$'}|ForEach-Object {($_ -split '=')[1]})
+            if ($pids.Count -ne $phases.Count -or @($pids|Sort-Object -Unique).Count -ne $phases.Count){throw "Home process identity mismatch: $case"}
+            foreach($phase in $phases){
+              foreach($required in @("${phase}_process_handle=retained","${phase}_wait_for_exit=True","${phase}_qmp_quit_ack=1","${phase}_exit_code=0","${phase}_disk_sha256=$($casePin.final)")){
+                if (@($report|Where-Object {$_ -ceq $required}).Count -ne 1){throw "Home phase evidence missing: $case $required"}
+              }
+              if ((Get-Item -LiteralPath "$first/$case-$phase.stderr.log").Length -ne 0){throw "Home QEMU stderr: $case $phase"}
+              & python tests/check_desktop_home.py --trace "$first/$case-$phase.serial.log" $homeMode $phase
+              if ($LASTEXITCODE -ne 0){throw "Home aggregate trace failed: $case $phase"}
+            }
+          }
+          if (-not (Test-Path -LiteralPath 'full-offline/desktop-home-model.txt' -PathType Leaf) -or (Get-Item -LiteralPath 'full-offline/desktop-home-model.txt').Length -eq 0){throw 'Independent Home evidence missing'}
           New-Item -ItemType Directory -Force logs | Out-Null
           Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force
           Copy-Item -Path "$first/desktop-document-*" -Destination logs
           Copy-Item -Path "$second/desktop-document-cut-new-*" -Destination logs
           Copy-Item -Path "$first/desktop-files-cut-old-*" -Destination logs
+          Copy-Item -Path "$first/desktop-home-*" -Destination logs
           Copy-Item -Path "$second/desktop-files-*" -Destination logs
           Copy-Item -Path "$matrix/*" -Destination logs -Recurse -Force
           foreach($shard in @('Recovery1','Recovery2')){
@@ -459,8 +482,8 @@ jobs:
           }
           # Aggregation is explicit: do not present summed shard times as wall time.
           $mode=@(Get-Content logs/test-mode.txt | Where-Object {$_ -notmatch '^(qualification_shard|shard_status|recovery)='})
-          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'desktop_document=PASS';'desktop_document_cut_old=PASS';'desktop_document_cut_new=PASS';'desktop_document_reject=PASS';'desktop_files=PASS';'desktop_files_cut_old=PASS';'desktop_files_cut_new=PASS';'desktop_files_forgery_reject=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
-          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','desktop_document=1/1','desktop_document_cuts=2/2','desktop_document_reject=1/1','desktop_files=1/1','desktop_files_cuts=2/2','desktop_files_forgery_reject=1/1','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
+          @($mode; 'qualification_shard=Aggregate';'recovery=PASS';'full_aggregate=PASS';'desktop_document=PASS';'desktop_document_cut_old=PASS';'desktop_document_cut_new=PASS';'desktop_document_reject=PASS';'desktop_files=PASS';'desktop_files_cut_old=PASS';'desktop_files_cut_new=PASS';'desktop_files_forgery_reject=PASS';'desktop_home=PASS';'recovery_execution=isolated_runners') | Set-Content logs/test-mode.txt
+          @('final_status=PASS',('source='+$manifest.source),('efi_sha256='+$manifest.efi),'matrix=6/6','persistence=3/3','recovery=21/21','desktop_document=1/1','desktop_document_cuts=2/2','desktop_document_reject=1/1','desktop_files=1/1','desktop_files_cuts=2/2','desktop_files_forgery_reject=1/1','desktop_home=1/1','desktop_home_cross_recovery=2/2','desktop_home_mixed_reject=1/1','timing=see_per_shard_files_and_workflow_wall_time') | Set-Content logs/full-aggregate.txt
           Write-Host 'FULL AGGREGATE PASS: 6 matrix profiles, 3 original persistence pairs, 1 desktop pair, 2 desktop cut pairs, 1 desktop corruption rejection, 1 desktop Files pair, 21 original recovery cases'
       - uses: actions/upload-artifact@v4
         if: success()

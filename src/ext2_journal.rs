@@ -526,7 +526,7 @@ fn probe_inner(stage:&Scratch)->Result<(),Error>{
 pub(super) fn probe()->Result<(),Error>{
     if crc(b"123456789")!=0xcbf43926{return Err(Error::Format);}
     let mut stage=Scratch::new(STAGE_SECTORS);stage.stage_direct(11,4090,&[0x5a;12])?;
-    probe_inner(&stage)?;document_cut_probe()?;desktop_files_cut_probe()?;
+    probe_inner(&stage)?;document_cut_probe()?;desktop_files_cut_probe()?;home_marker_probe()?;
     serial::line("ZEROOS_P3_EXT2_SECTOR_JOURNAL_OK CUTS=3 REJECTS=3");Ok(())
 }
 
@@ -535,6 +535,7 @@ pub(super) fn probe()->Result<(),Error>{
 // This marker is a format discriminator, not authentication.
 const DOCUMENT_MARKER_LBA:u64=111041;
 const DOCUMENT_MARKER:&[u8]=b"ZEROOS DESKTOP DATA V1";
+const HOME_MARKER:&[u8]=b"ZEROOS DESKTOP HOME V1";
 const DOCUMENT_CUT_OLD:&[u8]=b"ZEROOS DESKTOP CUT OLD V1";
 const DOCUMENT_CUT_NEW:&[u8]=b"ZEROOS DESKTOP CUT NEW V1";
 const DOCUMENT_SECTOR:u64=254*8;
@@ -583,10 +584,10 @@ fn document_cut_probe()->Result<(),Error>{
     if document_cut_mode(&[0;512],false)!=Err(Error::Unsupported)||document_cut_mode(&[0;512],true)!=Err(Error::Unsupported){return Err(Error::Format);}
     Ok(())
 }
-fn document_admit<Bk:Backend>(disk:&mut Device<Bk>,cut_enabled:bool)->Result<u8,Error>{
+fn document_admit<Bk:Backend>(disk:&mut Device<Bk>,cut_enabled:bool,home:bool)->Result<u8,Error>{
     intent_nvme_admit(disk)?;
     let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
-    let cut=document_cut_mode(&marker,cut_enabled)?;
+    let cut=if home{if cut_enabled || !home_marker(&marker){return Err(Error::Unsupported);}0}else{document_cut_mode(&marker,cut_enabled)?};
     let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
     let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
     let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
@@ -604,10 +605,10 @@ fn document_journal<Bk:Backend>(v:&mut Device<Bk>,h:&Header)->Result<(),Error>{
     document_decode(old)?;document_decode(new)?;Ok(())
 }
 #[inline(never)]
-pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES],cut_enabled:bool)->Result<(),Error>{
+pub(super) fn document_io<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,write:bool,record:&mut [u8;DOCUMENT_BYTES],cut_enabled:bool,home:bool)->Result<(),Error>{
     // Reject malformed user data before any I/O. Only a copied payload arrives.
     let next=if write{Some(document_encode(record)?)}else{None};
-    let cut=document_admit(disk,cut_enabled)?;
+    let cut=document_admit(disk,cut_enabled,home)?;
     let expected={
         let mut v=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
         let mut h=[0;512];get(&mut v,PART,&mut h)?;
@@ -746,6 +747,71 @@ fn desktop_namespace_attach<Bk:crate::block::WriteBackend>(volume:&mut Device<Bk
     Ok(Some((before,target,count(&h))))
 }
 
+fn home_marker(marker:&[u8;512])->bool{
+    &marker[..HOME_MARKER.len()]==HOME_MARKER && marker[HOME_MARKER.len()..].iter().all(|&b|b==0)
+}
+fn home_marker_probe()->Result<(),Error>{
+    let mut m=[0;512];m[..HOME_MARKER.len()].copy_from_slice(HOME_MARKER);
+    if !home_marker(&m) || document_cut_mode(&m,false).is_ok() || desktop_files_cut_mode(&m,false).is_ok(){return Err(Error::Format);}
+    m[511]=1;if home_marker(&m) || home_marker(&[0;512]){return Err(Error::Format);}
+    for name in [DOCUMENT_MARKER,DOCUMENT_CUT_OLD,DOCUMENT_CUT_NEW,b"ZEROOS DESKTOP FILES V1".as_slice(),b"ZEROOS DESKTOP FILES CUT OLD V1",b"ZEROOS DESKTOP FILES CUT NEW V1"]{
+        let mut m=[0;512];m[..name.len()].copy_from_slice(name);if home_marker(&m){return Err(Error::Format);}
+    }Ok(())
+}
+// Check the fixed document mapping and its entire record in either read-only
+// endpoint. The namespace capability may never alter this protected record.
+#[inline(never)]
+fn home_document<Bk:Backend>(fs:&mut Ext2<'_,Bk>,raw:&[u8;512])->Result<(),Error>{
+    let (ino,file)=fs.lookup_entry("desktop.txt")?;
+    if ino!=14 || file.mode!=0x8000 || file.links!=1 || file.size!=DOCUMENT_SIZE as u64 || file.used!=1 || file.blocks[0]!=254 || file.indirect!=0{return Err(Error::Format);}
+    let mut actual=[0u8;DOCUMENT_SIZE];if fs.read_range("desktop.txt",0,&mut actual)?!=DOCUMENT_SIZE || actual[..]!=raw[..DOCUMENT_SIZE]{return Err(Error::Format);}
+    document_decode(raw)?;Ok(())
+}
+#[inline(never)]
+fn home_recover<Bk:crate::block::WriteBackend>(v:&mut Device<Bk>)->Result<Option<(bool,u32,u32,usize)>,Error>{
+    let mut h=[0;512];get(v,PART,&mut h)?;
+    if h==[0;512]{virgin(v)?;return Ok(None);}
+    let (h,before)=workspace_inspect(v)?;
+    for new in [false,true]{
+        let mut view=Device::new(Endpoint{volume:&mut *v,header:&h,new}).map_err(|_|Error::Io)?;
+        let mut raw=[0;512];get(&mut view,DOCUMENT_SECTOR,&mut raw)?;
+        let mut fs=Ext2::mount(&mut view)?;home_document(&mut fs,&raw)?;
+    }
+    let doc=count(&h)==1 && entry(&h,0).0==DOCUMENT_SECTOR;
+    if doc{document_journal(v,&h)?;}
+    else{
+        let mut old=[DesktopEntry::EMPTY;64];let mut new=[DesktopEntry::EMPTY;64];
+        let n=desktop_endpoint(v,&h,false,&mut old)?;let m=desktop_endpoint(v,&h,true,&mut new)?;
+        desktop_replay(v,&h,&old[..n],&new[..m])?;
+    }
+    let n=count(&h);let after=if before==full(n){before}else{0};
+    if recover(v)?!=Some((before,after,n)){return Err(Error::Format);}virgin(v)?;
+    Ok(Some((doc,before,after,n)))
+}
+#[inline(never)]
+pub(super) fn home_attach<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>)->Result<(),Error>{
+    intent_nvme_admit(disk)?;let mut marker=[0;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
+    if !home_marker(&marker){return Err(Error::Unsupported);}
+    let mut legacy=[0;1024];get(disk,8128,&mut legacy)?;if legacy!=[0;1024]{return Err(Error::Format);}
+    let mut v=Device::new(Volume{disk,workspace:true,reject_only:false,writes:0,flushes:0}).map_err(|_|Error::Io)?;
+    let recovery=home_recover(&mut v);let adapter=v.into_inner();
+    if recovery.is_err() && adapter.writes==0 && adapter.flushes==0{serial::line("ZEROOS_P6_HOME_REJECT WRITES=0 FLUSHES=0");}
+    let receipt=recovery?;
+    if let Some((_,before,after,n))=receipt{
+        let writes=1+2*n as u32+if before!=after{before.count_ones()}else{0};
+        if adapter.writes!=writes || adapter.flushes!=3{return Err(Error::Format);}
+    }else if adapter.writes!=0 || adapter.flushes!=0{return Err(Error::Format);}
+    let disk=adapter.disk;let part=crate::gpt::runtime_partition(disk,4).ok_or(Error::Format)?;
+    let mut raw=[0;512];get(disk,NVME_EXT2_FIRST+DOCUMENT_SECTOR,&mut raw)?;
+    let mut d=crate::gpt::volume(disk,part).map_err(|_|Error::Io)?;
+    let mut fs=Ext2::mount(&mut d)?;fs.audit_ownership()?;fs.audit_backup_metadata()?;fs.free_plan()?;home_document(&mut fs,&raw)?;
+    if let Some((doc,before,after,_))=receipt{
+        serial::write(if doc{"ZEROOS_P6_HOME_RECOVER DOCUMENT BEFORE="}else{"ZEROOS_P6_HOME_RECOVER FILES BEFORE="});serial::number(before as u64);
+        serial::write(" AFTER=");serial::number(after as u64);serial::line("");
+    }
+    serial::line("ZEROOS_P6_HOME_ATTACHED");Ok(())
+}
+
 fn desktop_files_cut_mode(marker:&[u8;512],enabled:bool)->Result<u8,Error>{
     let matches_marker=|name:&[u8]| &marker[..name.len()]==name && marker[name.len()..].iter().all(|&b|b==0);
     if !enabled && matches_marker(b"ZEROOS DESKTOP FILES V1"){Ok(0)}
@@ -770,11 +836,11 @@ fn desktop_files_cut_probe()->Result<(),Error>{
 // GUI namespace admission is separate from document and diagnostic cut modes.
 // Recover only a fully audited and exactly replayable scoped mutation.
 #[inline(never)]
-pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32],cut_enabled:bool)->Result<usize,Error>{
+pub(super) fn desktop_files<Bk:crate::block::WriteBackend>(disk:&mut Device<Bk>,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32],cut_enabled:bool,home:bool)->Result<usize,Error>{
     use crate::vfs::{DesktopFileCommand as C,Mutation as M,desktop_file_name};
     intent_nvme_admit(disk)?;
     let mut marker=[0u8;512];get(disk,DOCUMENT_MARKER_LBA,&mut marker)?;
-    let cut=desktop_files_cut_mode(&marker,cut_enabled)?;
+    let cut=if home{if cut_enabled || !home_marker(&marker){return Err(Error::Unsupported);}home_attach(disk)?;0}else{desktop_files_cut_mode(&marker,cut_enabled)?};
     if cut!=0{match command{
         C::Open(_)|C::List(_)=>{},
         C::Create(name,data) if name=="user-a" && data==b"hello"=>{},

@@ -26,10 +26,10 @@ pub(crate) fn text_digest(cells:&[u8;TEXT_CELLS])->u64{
 
 pub(crate) struct Surface {
     pixels:[u32;PIXELS], text:Option<[u8;TEXT_CELLS]>, revision:u64,
-    events:[u64;8], head:usize, len:usize, document:bool, document_cut:bool, namespace:bool, namespace_cut:bool,
+    events:[u64;8], head:usize, len:usize, document:bool, document_cut:bool, namespace:bool, namespace_cut:bool, home:bool,
 }
 impl Surface {
-    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false,document_cut:false,namespace:false,namespace_cut:false}}
+    fn new(text:bool)->Self{Self{pixels:[0;PIXELS],text:if text{Some([b' ';TEXT_CELLS])}else{None},revision:0,events:[0;8],head:0,len:0,document:false,document_cut:false,namespace:false,namespace_cut:false,home:false}}
     fn push(&mut self,event:u64)->bool{
         if self.len==self.events.len(){return false;}
         self.events[(self.head+self.len)%self.events.len()]=event;self.len+=1;true
@@ -74,6 +74,7 @@ impl Surface {
             _=>Some(-22),
         }
     }
+    pub(super) fn home(&self)->bool{self.home}
     pub(super) fn namespace(&self)->bool{self.namespace}
     pub(super) fn namespace_cut(&self)->bool{self.namespace_cut}
     pub(super) fn document(&self)->bool{self.document}
@@ -93,17 +94,17 @@ impl TaskTable {
         if role==4{t.file_probe=true;}
         Some(pid)
     }
-    pub(crate) fn spawn_alpha_file_data(&mut self,frames:&mut crate::allocator::Frames,cut:bool)->Option<u64>{
+    pub(crate) fn spawn_alpha_file_data(&mut self,frames:&mut crate::allocator::Frames,cut:bool,home:bool)->Option<u64>{
         self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.namespace())){return None;}
         let pid=self.spawn_runtime_elf(frames,&FILE_DATA)?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        let mut surface=Surface::new(true);surface.namespace=true;surface.namespace_cut=cut;t.surface=Some(surface);t.file_probe=true;Some(pid)
+        let mut surface=Surface::new(true);surface.namespace=true;surface.namespace_cut=cut;surface.home=home;t.surface=Some(surface);t.file_probe=true;Some(pid)
     }
-    pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames,cut:bool)->Option<u64>{
+    pub(crate) fn spawn_alpha_document(&mut self,frames:&mut crate::allocator::Frames,cut:bool,home:bool)->Option<u64>{
         self.guard();if self.slots.iter().flatten().any(|t|t.surface.as_ref().is_some_and(|s|s.document())){return None;}
         let pid=self.spawn_runtime_elf(frames,&DOCUMENT)?;
         let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
-        let mut surface=Surface::new(true);surface.document=true;surface.document_cut=cut;t.surface=Some(surface);t.file_probe=true;Some(pid)
+        let mut surface=Surface::new(true);surface.document=true;surface.document_cut=cut;surface.home=home;t.surface=Some(surface);t.file_probe=true;Some(pid)
     }
     pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
         self.guard();self.slots.iter().flatten().find(|t|t.process.pid==pid && t.owner.is_none() && !finished(t.process.state))?.surface.as_ref()

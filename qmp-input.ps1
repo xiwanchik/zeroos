@@ -52,7 +52,7 @@ namespace ZeroOS {
     }
     return [ZeroOS.QmpKeyTimer]::new()
 }
-function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence,[ValidateSet("none","old","new","files","files-old","files-new")][string]$DesktopCut="none") {
+function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, [switch]$NormalOnly, [switch]$VerifyWhpx, [switch]$Endurance, [ValidateSet("write","update","read","cut","recover","recut","reject")][string]$PersistencePhase,[int]$RecoveryCutWrites=5,[switch]$BinaryPersistence,[switch]$BinaryIntent,[switch]$SectorJournal,[switch]$BatchPersistence,[switch]$WorkspaceJournal,[switch]$WorkspaceUser,[switch]$DesktopPersistence,[ValidateSet("none","old","new","files","files-old","files-new","home","home-doc","home-files","home-reject")][string]$DesktopCut="none") {
     # Real PS/2 input remains mandatory. Preserve baseline pacing for
     # endurance/explicit comparisons and slow pacing for troubleshooting.
     $keyHold = 7; $keyGap = 10
@@ -604,6 +604,50 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             End-Stage 'software_3d_live' 
         }
         Send-Qmp @{execute='qmp_capabilities'}
+        if ($DesktopPersistence -and $DesktopCut -in @('home','home-doc','home-files','home-reject')) {
+            if ($PersistencePhase -notin @('write','read') -or ($DesktopCut -ne 'home' -and $PersistencePhase -ne 'read')){throw 'Invalid desktop Home phase'}
+            Wait-Guest 'IDLE_TIMER_WAKE_OK'
+            Send-Keys @('a','l','p','h','a','spc','h','o','m','e','ret'); Wait-Guest 'ZEROOS_P6_HOME_MODE'
+            Wait-Guest 'ZEROOS_P6_ALPHA_THREE_VISIBLE'
+            $write=$PersistencePhase -eq 'write';$noteFirst=$write -or $DesktopCut -eq 'home-files'
+            function Open-HomeNote($digest){
+                Send-Keys @('tab','n','o','t','e','p','a','d','ret');Wait-Guest 'ZEROOS_P6_DESKTOP_LAUNCH SLOT=3 PID='
+                Wait-Guest "REV=1 DIGEST=$digest"
+            }
+            if ($noteFirst){
+                Open-HomeNote '9815071378817622844'
+                if ($write){Send-Keys @('z');Wait-Guest 'REV=2 DIGEST=13689905535205470410';Send-Keys @('f2');Wait-Guest 'REV=3 DIGEST=12755576918706692982'}
+                else {Wait-Guest 'ZEROOS_P6_HOME_RECOVER FILES BEFORE=7 AFTER=0'}
+            }
+            Send-Keys @('tab','f','i','l','e','s','ret');Wait-Guest 'ZEROOS_P6_FILES_LAUNCH PID='
+            $filePid=[regex]::Match([string](Get-Content -LiteralPath $Log -Raw),'(?m)^ZEROOS_P6_FILES_LAUNCH PID=([1-9][0-9]*)\r?$').Groups[1].Value
+            if (!$filePid){throw 'Home Files PID missing'}
+            $rev=1;Wait-Guest "ZEROOS_P6_FILES_VISIBLE PID=$filePid REV=$rev DIGEST="
+            $commands=if ($write){@('d desktop.txt','c user-a hello','p user-a user-b','r user-a user-b','o user-b','l 0')}
+                elseif ($DesktopCut -eq 'home'){@('l 0','o user-b','o user-a')}
+                elseif ($DesktopCut -eq 'home-reject'){@('l 0')}
+                else {@('l 0','o user-a')}
+            foreach($command in $commands){
+                foreach($ch in $command.ToCharArray()){
+                    $key=switch ([string]$ch){' ' {'spc'} '-' {'minus'} '.' {'dot'} default {[string]$ch}}
+                    Send-Keys @($key);$rev++;Wait-Guest "ZEROOS_P6_FILES_VISIBLE PID=$filePid REV=$rev DIGEST="
+                }
+                Send-Keys @('ret');$rev++;Wait-Guest "ZEROOS_P6_FILES_VISIBLE PID=$filePid REV=$rev DIGEST="
+            }
+            if ($DesktopCut -eq 'home-doc'){Wait-Guest 'ZEROOS_P6_HOME_RECOVER DOCUMENT BEFORE=1 AFTER=1'}
+            Send-Keys @('q');$rev++;Wait-Guest "ZEROOS_P6_FILES_VISIBLE PID=$filePid REV=$rev DIGEST="
+            Send-Keys @('ret');Wait-Guest "ZEROOS_P6_FILES_END PID=$filePid STATE=EXITED"
+            if ($DesktopCut -ne 'home-reject'){
+                if (!$noteFirst){Open-HomeNote '16123026263165549670'}
+                if ($write){Send-Keys @('f3');Wait-Guest 'REV=4 DIGEST=2469663678488518034'}
+                Send-Keys @('esc');Wait-Guest 'ZEROOS_P6_DESKTOP_CONFIRM_DISCARD'
+                Send-Keys @('y');Wait-Guest 'ZEROOS_P6_DESKTOP_NOTE_END PID='
+            }
+            Send-Keys @('esc');Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'
+            Send-Qmp @{execute='quit'}
+            End-Stage ($DesktopCut + '_' + $PersistencePhase)
+            return
+        }
         if ($DesktopPersistence -and $DesktopCut -in @('files','files-old','files-new')) {
             $filesCut=$DesktopCut -ne 'files';$old=$DesktopCut -eq 'files-old'
             if ((-not $filesCut -and $PersistencePhase -notin @('write','read')) -or ($filesCut -and $PersistencePhase -notin @('cut','recover','reject')) -or ($PersistencePhase -eq 'reject' -and -not $old)){throw 'Invalid desktop Files phase'}

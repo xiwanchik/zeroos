@@ -53,8 +53,16 @@ QEMU-only derived image is produced with `python tests/check_desktop_document.py
 
 The new FULL cold pair checks all four actual mutations, denied scope, duplicate/ENOSPC, actual open/list and missing file after a fresh QEMU process, exact full-image SHA-256, journal CRC/sector inventory and framebuffer evidence. All former modes remain mandatory. Qualified at 74abd55 / CI 48582745225.
 
-## Scoped Files recovery candidate
+## Scoped Files recovery (qualified at 2cb2f2f / CI 48588423853)
 
 The ordinary `ALPHA FILES` marker and op27 request stay unchanged. A pending journal is no longer automatically refused: both reconstructed ext2 endpoints must audit successfully, and their scoped root namespace delta must replay exactly as one legal create/copy/rename/delete command from the old read-only view. The complete staged changed-sector set must match the journal old/new pairs byte-for-byte, before any recovery write. A zero header with nonzero body remains refused. This is scope checking, not cryptographic authentication of the starting image.
 
 `ALPHA FILES CUT` is a separate operator-only test mode requiring one of two dedicated disposable disk markers. It cannot interrupt normal data images; only the exact test create `c user-a hello` can cut. OLD flushes three of nine records; NEW flushes all nine. Host kills QEMU, checks exact partial disk and cold boots the same image. First valid native list request recovers before mounting the live namespace. A separate clone with a valid CRC and additional protected-file mutation must fail scope replay without writes or flushes. Full disk equality, framebuffer/return/reap evidence and original qualification remain mandatory. No change to native ABI version or ordinary app binary. Separate document/namespace images remain; exact new FULL pending.
+
+## Shared Home volume candidate
+
+`ALPHA HOME` admits both existing native clients on one explicitly provisioned private image with exact `ZEROOS DESKTOP HOME V1` marker. Launch Notepad and Files from the same launcher. Each retains only its own file ABI, with the original private-stack validation. No new operations, data pointers, raw device access or cross-app inheritance. The image is derived from the pinned fixture by `python tests/check_desktop_home.py --build BASE OUTPUT home`; existing document and Files test modes and pins are unchanged.
+
+Every Home operation first checks the shared journal. A nonzero journal must reconstruct two fully audited ext2 endpoints and preserve a valid `desktop.txt` mapping/record. A one-sector document record is validated as before; any other journal must exactly replay one scoped namespace mutation, so a mixed document + namespace transaction is refused before writing or flushing. A common BSP storage attach performs recovery; actual document writes retain their prior narrow transport target. Namespace transactions cannot rename/delete or overwrite the protected document. Markers discriminate formats, not authentication. Both applications still have bounded ASCII interfaces. The 1 MiB ext2 fixture leaves one nonempty user-file block after the document is allocated, and ENOSPC is intentional. No new settings persistence yet.
+
+FULL adds a clean mixed-client cold pair, two separately seeded cross-recovery cases and a CRC-valid mixed-journal refusal with unchanged disk and zero writes/flushes. The seeded cases are not forced kills; earlier real forced-cut gates remain mandatory. New exact FULL pending.

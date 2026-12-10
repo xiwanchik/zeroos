@@ -1,26 +1,30 @@
 # Two cold boots on a private disk: clean save/read or forced editor cut/recovery.
-function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new","files","files-old","files-new")][string]$Cut="none") {
+function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout,[ValidateSet("none","old","new","files","files-old","files-new","home","home-doc","home-files","home-reject")][string]$Cut="none") {
     $expected=Get-Content -LiteralPath 'tests/desktop-document-expected.json' -Raw | ConvertFrom-Json
+    $home=$Cut -in @('home','home-doc','home-files','home-reject')
     $filesCut=$Cut -in @('files-old','files-new')
     $cutName=if ($filesCut){$Cut.Substring(6)}else{$Cut}
     if ($Cut -eq 'files' -or $filesCut){$expected=Get-Content -LiteralPath 'tests/desktop-files-expected.json' -Raw | ConvertFrom-Json}
-    $caseName=if ($Cut -eq 'files'){'desktop-files'}elseif ($filesCut){"desktop-files-cut-$cutName"}elseif ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
-    $casePin=if ($Cut -in @('none','files')){$expected}else{$expected.cuts.$cutName}
+    if ($home){$expected=Get-Content -LiteralPath 'tests/desktop-home-expected.json' -Raw | ConvertFrom-Json}
+    $caseName=if ($home){"desktop-$Cut"}elseif ($Cut -eq 'files'){'desktop-files'}elseif ($filesCut){"desktop-files-cut-$cutName"}elseif ($Cut -eq 'none'){'desktop-document'}else{"desktop-document-cut-$Cut"}
+    $casePin=if ($home){$expected.cases.$Cut}elseif ($Cut -in @('none','files')){$expected}else{$expected.cuts.$cutName}
     $report="logs/$caseName-result.txt"
     $flash=$null; $proc=$null; $ok=$false
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    @('status=RUNNING','profile=ram256-cpu1-normal','mode=two_separate_qemu_processes','scope=private_marked_desktop_raw_nvme',"cut_mode=$Cut","source_sha256=$($expected.base)","initial_disk_sha256=$($casePin.initial)","expected_disk_sha256=$($casePin.final)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
+    $bootMode=if ($home -and $Cut -ne 'home'){'single_qemu_seeded_recovery'}else{'two_separate_qemu_processes'}
+    @('status=RUNNING','profile=ram256-cpu1-normal',"mode=$bootMode",'scope=private_marked_desktop_raw_nvme',"cut_mode=$Cut","source_sha256=$($expected.base)","initial_disk_sha256=$($casePin.initial)","expected_disk_sha256=$($casePin.final)","efi_sha256=$EfiHash") | Set-Content -LiteralPath $report
     try {
         if ($expected.base -cne $Pin.fixtures.'nvme-ext2-test.img' -or $expected.bytes -ne 74727936){throw 'Desktop data pin mismatch'}
         $flash=New-ZeroFlash -Pair $Pair
         $base="$($flash.Folder)/nvme-ext2-test.img"; $private="$($flash.Folder)/desktop-document.img"
-        if ($Cut -eq "files"){& python tests/check_desktop_files.py --build $base $private}
+        if ($home){& python tests/check_desktop_home.py --build $base $private $Cut}
+        elseif ($Cut -eq "files"){& python tests/check_desktop_files.py --build $base $private}
         elseif ($filesCut){& python tests/check_desktop_files.py --build-cut $base $private $cutName}
         elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --build $base $private}
         else {& python tests/check_desktop_document.py --build-cut $base $private $Cut}
         if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $private).Length -ne $expected.bytes -or (Get-FileHash -LiteralPath $private -Algorithm SHA256).Hash -cne $casePin.initial){throw 'Desktop data image preparation failed'}
         $reject="$($flash.Folder)/desktop-document-reject.img"
-        $phases=if ($Cut -in @('none','files')){@('write','read')}elseif ($cutName -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
+        $phases=if ($home -and $Cut -ne 'home'){@('read')}elseif ($Cut -in @('none','files','home')){@('write','read')}elseif ($cutName -eq 'old'){@('cut','reject','recover')}else{@('cut','recover')}
         foreach ($phase in $phases) {
             # Fresh UEFI VARS and QEMU process, same disk; no disk replacement.
             if ($phase -in @('read','reject','recover')) { Copy-Item -LiteralPath $Pair.Vars -Destination "$($flash.Folder)/vars.fd" -Force; (Get-Item -LiteralPath "$($flash.Folder)/vars.fd").IsReadOnly=$false }
@@ -75,7 +79,8 @@ function Invoke-ZeroDesktopPersistence($Pair,$Pin,[string]$EfiHash,[int]$Timeout
             if (($phase -eq "cut" -and $exitCode -eq 0) -or ($phase -ne "cut" -and $exitCode -ne 0)) { throw "Desktop document $phase QEMU unexpected exit code $exitCode" }
             $proc.Dispose();$proc=$null
             if ((Get-Item -LiteralPath $err).Length -ne 0) { throw "Desktop document $phase QEMU stderr is not empty" }
-            if ($Cut -eq "files"){& python tests/check_desktop_files.py --trace $log $phase}
+            if ($home){& python tests/check_desktop_home.py --trace $log $Cut $phase}
+            elseif ($Cut -eq "files"){& python tests/check_desktop_files.py --trace $log $phase}
             elseif ($filesCut){& python tests/check_desktop_files.py --trace-cut $log $phase $cutName}
             elseif ($Cut -eq "none"){& python tests/check_desktop_document.py --trace $log $phase}
             else {& python tests/check_desktop_document.py --trace-cut $log $phase $Cut}

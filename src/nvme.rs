@@ -1156,14 +1156,18 @@ impl Runtime {
         if result.is_err(){self.invalidate_cache();self.failed=true;return false;}
         self.quiesce().is_ok()
     }
-    pub(crate) fn desktop_document(&mut self,write:bool,record:&mut [u8;crate::ext2::DOCUMENT_BYTES],cut:bool)->Result<(),crate::vfs::Error>{
+    pub(crate) fn desktop_document(&mut self,write:bool,record:&mut [u8;crate::ext2::DOCUMENT_BYTES],cut:bool,home:bool)->Result<(),crate::vfs::Error>{
         if write && !crate::ext2::desktop_document_payload(record){return Err(crate::vfs::Error::Buffer);}
-        let result=self.with_session(EXT2_DOCUMENT_TARGET,false,false,|disk|crate::ext2::desktop_document(disk,write,record,cut));
+        if home && cut{return Err(crate::vfs::Error::Unsupported);}
+        // Shared recovery has its own audited workspace transport. Actual
+        // document I/O retains the narrow, three-journal-sector target.
+        let result=(||{if home{self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::desktop_home_attach(disk))?;}
+            self.with_session(EXT2_DOCUMENT_TARGET,false,false,|disk|crate::ext2::desktop_document(disk,write,record,cut,home))})();
         if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}
         result
     }
-    pub(crate) fn desktop_files(&mut self,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32],cut:bool)->Result<usize,crate::vfs::Error>{
-        let result=self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::desktop_files(disk,command,out,cut));
+    pub(crate) fn desktop_files(&mut self,command:crate::vfs::DesktopFileCommand<'_>,out:&mut [u8;32],cut:bool,home:bool)->Result<usize,crate::vfs::Error>{
+        let result=self.with_session(EXT2_WORKSPACE_TARGET,false,false,|disk|crate::ext2::desktop_files(disk,command,out,cut,home));
         if matches!(result,Err(crate::vfs::Error::Io|crate::vfs::Error::Format)){self.invalidate_cache();self.failed=true;}result
     }
     pub(crate) fn ext2_workspace_attach(&mut self)->bool{
