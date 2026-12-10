@@ -429,9 +429,18 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             if ($Data.Substring($errRows[$pair[0]].Index,$errRows[$pair[1]].Index-$errRows[$pair[0]].Index) -notmatch '(?s)TASK REAPED: 1\r?\n.*TASK TABLE EMPTY') {return $false}
         }
 
+        # P4 adds storage operations after the complete P3 and boot-shell
+        # sequence. Keep the old exact P3 accounting; the independent package
+        # trace gate validates every additional DMA and file return separately.
+        $legacyData=$Data
+        if ($Data -match '(?m)^BOOT_MODE_NORMAL\r?$') {
+            $boundary=@([regex]::Matches($Data,'(?m)^(?:zero> )?pkg bad\r?$'))
+            if ($boundary.Count -ne 1){Write-Host 'Missing/duplicate P4 trace boundary';return $false}
+            $legacyData=$Data.Substring(0,$boundary[0].Index)
+        }
         $cacheBegin=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BEGIN CID=32\r?$'))
         $cacheRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_READ INDEX=([0-9]+) LBA=([0-9]+) HIT=([01]) START=([0-9]+) END=([0-9]+)\r?$'))
-        $cacheDma=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DMA_CMDS: ([0-9]+)\r?$'))
+        $cacheDma=@([regex]::Matches($legacyData,'(?m)^ZEROOS_P3_CACHE_DMA_CMDS: ([0-9]+)\r?$'))
         $cacheDrop=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_INVALIDATE CID=36\r?$'))
         $cacheBound=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BOUNDS_OK\r?$'))
         $cacheEnd=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_DONE CID=37\r?$'))
@@ -518,7 +527,7 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $last=$r[0].Index
         }
         $ub=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_BEGIN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)\r?$'))
-        $ur=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)\r?$'))
+        $ur=@([regex]::Matches($legacyData,'(?m)^ZEROOS_P3_USER_FILE_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)\r?$'))
         $uc=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_USER_FILE_CLEAN PID=([1-9][0-9]*) FREE=([1-9][0-9]*)\r?$'))
         $expectedUser=@('700','200','0','18446744073709551614','18446744073709551611','18446744073709551602','18446744073709551602','18446744073709551594','18446744073709551578','18446744073709551594','900','144','18','12','256','5000','256','120','18446744073709551611','18446744073709551521','18446744073709551602','1','2','3','4','18446744073709551592','0','200','0','256','18446744073709551611','0','256','18446744073709551602','256','0','18446744073709551607','5','0','0','0','0','0','18446744073709551607','4294967313','6','0','17','0','0','256','0','18446744073709551607','18446744073709551614','18446744073709551594')
         if ($ub.Count -ne 1 -or $ur.Count -ne $expectedUser.Count -or $uc.Count -ne 1 -or $ub[0].Index -le $last -or
@@ -884,8 +893,14 @@ foreach ($case in $cases) {
                     $data = [string](Get-Content -LiteralPath $log -Raw)
                     $serialLines = $data -split '\r?\n'
                     $unexpected = @($forbidden | Where-Object { $serialLines -ccontains $_ })
-                    $pass = ((Test-RuntimeSmp $data $case.Cpu $expectedXstateMode) -and (Test-PersistentNvme $data $true) -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 0 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [0-9]+\r?$').Count -eq 5 -and $unexpected.Count -eq 0 -and $data -notmatch 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED')
-                    $pass = ($pass -and (Test-PackageLifecycle $data))
+                    $runtimeOk = (Test-RuntimeSmp $data $case.Cpu $expectedXstateMode)
+                    $nvmeOk = (Test-PersistentNvme $data $true)
+                    $packageOk = (Test-PackageLifecycle $data)
+                    # Run even if another gate fails, so the first cause is
+                    # visible instead of a short-circuited generic FAIL.
+                    & python tests/check_package_trace.py $log
+                    $packageTraceOk = ($LASTEXITCODE -eq 0)
+                    $pass = ($runtimeOk -and $nvmeOk -and $packageOk -and $packageTraceOk -and [regex]::Matches($data,'(?m)^STORAGE_LIVE_STOP_OK\r?$').Count -eq 0 -and [regex]::Matches($data,'(?m)^STORAGE LIVE DMA COMMANDS: [0-9]+\r?$').Count -eq 5 -and $unexpected.Count -eq 0 -and $data -notmatch 'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED')
                     foreach ($phase in @('PCI_GPU','STORAGE','SMP','PROCESSES','TERMINAL')) {
                         $pass = ($pass -and [regex]::Matches($data,"(?m)^BOOT PROFILE $phase TSC: [1-9][0-9]*\r?$").Count -eq 1)
                     }
@@ -911,7 +926,7 @@ foreach ($case in $cases) {
                         }
                         $pass=$pass -and $stressOk -and $guiOk
                     }
-                    $reason = "Normal runtime/profile verification failed; unexpected=$unexpected"
+                    $reason = "Normal runtime/profile verification failed; runtime=$runtimeOk nvme=$nvmeOk package=$packageOk packageTrace=$packageTraceOk unexpected=$unexpected"
                     ("{0} boot={1:F2}s qmp={2:F2}s" -f $name,$bootSeconds,$inputElapsed.Elapsed.TotalSeconds) | Add-Content 'logs/test-timing.txt'
                     break
                 }

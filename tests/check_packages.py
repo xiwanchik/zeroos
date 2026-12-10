@@ -79,3 +79,13 @@ assert 'BOOT_MODE_NORMAL' in host and 'ENTRIES=8' in host and 'ENTRIES=3' in hos
 assert 'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8' in ci
 assert "Wait-Guest 'zsh> ' 1 $shellStart" in q
 print('PASS: exact three-entry P3 / eight-entry P4 directory layouts, pinned host and fresh prompt contracts')
+
+# Preserve both old exact P3 counts and separate, mandatory P4 evidence.
+assert "$legacyData=$Data.Substring(0,$boundary[0].Index)" in host
+assert "$cacheDma=@([regex]::Matches($legacyData," in host and "$ur=@([regex]::Matches($legacyData," in host
+assert '$cacheDma.Count -ne 101' in host and '$ur.Count -ne $expectedUser.Count' in host
+assert '& python tests/check_package_trace.py $log' in host and '$packageTraceOk = ($LASTEXITCODE -eq 0)' in host
+assert '$runtimeOk -and $nvmeOk -and $packageOk -and $packageTraceOk' in host
+assert 'python3 tests/check_package_trace.py --self-test' in ci and '& python tests/check_package_trace.py "$matrix/$profile.serial.log"' in ci
+assert 'Independent package trace failed' in ci
+print('PASS: independent legacy/package trace accounting wired into normal FULL and aggregate')

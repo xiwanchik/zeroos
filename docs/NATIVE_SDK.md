@@ -58,3 +58,7 @@ P4 candidate: native disk packages for shell, read-only cat utility and one back
 ## P4 package qualification correction
 
 The first package candidate a2f4f74 failed normal FULL before package launch because IOFILE expected exactly three FAT32 root files. The unchanged derived package image has eight. The corrected probe validates the three legacy files and exact appended names/sizes, distinguishes the profile-specific directory markers, and rejects unexpected entries. Host requires the new shell prompt after disk package admission. Package payload and SHA-256 pins are unchanged. Service, file and shell runtime are not qualified until corrected FULL; see STATUS.md for the separate SMP failure and mitigation.
+
+## P4 normal trace accounting
+
+The FAT32/SMP correction 1288321 executed disk shell, CAT and SERVICE in all three normal guests; FULL still failed because the prior P3 host parser counted the later package DMA and file calls. The candidate retains 101 DMA / 55 file returns for P3, and separately requires 10 DMA / 5 CAT returns and ordered disk-shell/service events in normal FULL and aggregate. This is a host evidence correction, not a new ABI or a qualified release. See STATUS.md for exact evidence and limitations.
