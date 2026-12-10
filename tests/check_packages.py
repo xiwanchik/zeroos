@@ -55,3 +55,27 @@ assert 'Err(crate::vfs::Error::Format)=>console.line("ZEROOS_P4_PACKAGE_REJECTED
 assert 'tasks.reap_for(frames,Some(pid))' in t and 'ZEROOS_P4_SERVICE_WAITING' in q
 assert 'Test-PackageLifecycle $data' in (r/'smoke.ps1').read_text() and '.package-integrity.txt' in (r/'.github/workflows/ci.yml').read_text()
 print('PASS: independently rebuilt native packages, SHA-256 envelope, exact private FAT32 derivative, role and blocking-service wiring (static/model)')
+
+# The old P3 probe rejected entry 3 on the new disk. Check both complete
+# layouts from raw FAT directory records, including end-of-directory.
+def root_files(image):
+    rows=[]
+    for c in (2,7):
+        for at in range(cluster(c),cluster(c)+512,32):
+            entry=image[at:at+32]
+            if entry[0]==0:return rows
+            if entry[0]==0xe5 or entry[11]&0x18 or entry[11]==0x0f:continue
+            name=entry[:8].rstrip()+b'.'+entry[8:11].rstrip()
+            rows.append((name.decode(),struct.unpack_from('<I',entry,28)[0]))
+    return rows
+old=[('HELLO.TXT',900),('EMPTY.TXT',0),('BAD.BIN',512)]
+new=old+[(name,64+4096+(r/f'apps/{app}.bin').stat().st_size) for name,app in [('SHELL.ZPK','shell'),('CAT.ZPK','package_cat'),('SERVICE.ZPK','package_service'),('BAD.ZPK','shell')]]+[('PKGINFO.TXT',29)]
+assert root_files(base)==old and root_files(disk)==new
+nv=(r/'src/nvme.rs').read_text();host=(r/'smoke.ps1').read_text();ci=(r/'.github/workflows/ci.yml').read_text()
+assert 'let packages=v.root_entry("fat32",3)?.is_some()' in nv
+assert 'v.root_entry("fat32",8)?.is_some()' in nv and 'e.name()?!=name || e.size!=size' in nv
+for name,_ in new[3:]:assert name in nv
+assert 'BOOT_MODE_NORMAL' in host and 'ENTRIES=8' in host and 'ENTRIES=3' in host and '$otherDirectory' in host
+assert 'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8' in ci
+assert "Wait-Guest 'zsh> ' 1 $shellStart" in q
+print('PASS: exact three-entry P3 / eight-entry P4 directory layouts, pinned host and fresh prompt contracts')

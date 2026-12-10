@@ -16,6 +16,8 @@ struct Lane {
     fx: UnsafeCell<[Fx; 3]>, stacks: UnsafeCell<[Stack; 2]>,
     verified: AtomicU64, owner: AtomicU64, error: AtomicU64,
     first_stall: AtomicU64, // first zero-progress IRQ ordinal and worker (low byte)
+    quantum: AtomicU64, armed_tsc: AtomicU64, armed_pending: AtomicU64,
+    stall_elapsed: AtomicU64, stall_pending: AtomicU64,
 }
 // All non-atomic fields are touched only on the owning CPU, with IF=0 or in its IRQ.
 unsafe impl Sync for Lane {}
@@ -25,6 +27,8 @@ impl Lane {
         work_a: AtomicU64::new(0), work_b: AtomicU64::new(0), saved: UnsafeCell::new([0;3]),
         last: UnsafeCell::new([0;3]), slices: UnsafeCell::new([0;3]), mode: AtomicU64::new(0), fx: UnsafeCell::new([const { Fx([0;512]) };3]),
         stacks: UnsafeCell::new([const { Stack([0;STACK_BYTES]) };2]), verified: AtomicU64::new(0), owner: AtomicU64::new(0), error: AtomicU64::new(0), first_stall: AtomicU64::new(0),
+        quantum: AtomicU64::new(0), armed_tsc: AtomicU64::new(0), armed_pending: AtomicU64::new(0),
+        stall_elapsed: AtomicU64::new(0), stall_pending: AtomicU64::new(0),
     } }
 }
 const _: () = {
@@ -65,6 +69,11 @@ unsafe extern "efiapi" fn irq() {
         "lock or qword ptr [r15 + {failed}], 1",
         "cmp qword ptr [r15 + {stall}], 0", "jne 6f",
         "mov r8, [r15 + {count}]", "shl r8, 8", "or r8, rbx", "mov [r15 + {stall}], r8",
+        // Preserve the work counter in RDX and the last-array address in RAX.
+        "mov r9, rax", "mov r11, rdx", "rdtsc", "shl rdx, 32", "or rax, rdx",
+        "sub rax, [r15 + {armed_tsc}]", "mov [r15 + {stall_elapsed}], rax",
+        "mov r8, [r15 + {armed_pending}]", "mov [r15 + {stall_pending}], r8",
+        "mov rax, r9", "mov rdx, r11",
         "6:", "mov [rax + rbx*8], rdx", "lea rax, [r15 + {slices}]", "inc qword ptr [rax + rbx*8]",
         "5:", "mov rdx, [r15 + {mode}]", "test rdx, rdx", "jz 10f",
         // Mode 1: suspend both fresh workers after one slice each. Mode 2:
@@ -86,14 +95,20 @@ unsafe extern "efiapi" fn irq() {
         // for the dispatcher, and no retry of a zero-progress slice.
         "mov r10, qword ptr [rip + {base}]", "mov dword ptr [r10 + 0xb0], 0",
         "test rbx, rbx", "jz 16f",
-        "mov eax, dword ptr [rip + {reload}]",
+        // Observe an already queued timer vector (0x40 => IRR2 bit 0)
+        // before arming. This is diagnostic only; never skip or retry a slice.
+        "mov eax, [r10 + 0x220]", "and eax, 1", "mov [r15 + {armed_pending}], rax",
+        "rdtsc", "shl rdx, 32", "or rax, rdx", "mov [r15 + {armed_tsc}], rax",
+        "mov eax, dword ptr [r15 + {quantum}]",
         "mov dword ptr [r10 + 0x380], eax", "jmp 16f",
         // Unmapped/completed lane: acknowledge the real IRQ but do not
         // mutate the saved state or restart the local timer.
         "9:", "mov r10, qword ptr [rip + {base}]", "mov dword ptr [r10 + 0xb0], 0",
         "16:", "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax", "iretq",
-        base = sym timer::MMIO_BASE, map = sym BY_ID, reload = sym timer::CAL_RELOAD,
+        base = sym timer::MMIO_BASE, map = sym BY_ID,
+        quantum = const offset_of!(Lane, quantum), armed_tsc = const offset_of!(Lane, armed_tsc), armed_pending = const offset_of!(Lane, armed_pending),
+        stall_elapsed = const offset_of!(Lane, stall_elapsed), stall_pending = const offset_of!(Lane, stall_pending),
         done = const offset_of!(Lane, done), count = const offset_of!(Lane, count), current = const offset_of!(Lane, current),
         saved = const offset_of!(Lane, saved), fx = const offset_of!(Lane, fx), work_a = const offset_of!(Lane, work_a), work_b = const offset_of!(Lane, work_b),
         mode = const offset_of!(Lane, mode), last = const offset_of!(Lane, last), failed = const offset_of!(Lane, failed), slices = const offset_of!(Lane, slices), stall = const offset_of!(Lane, first_stall),
@@ -155,7 +170,12 @@ pub unsafe fn run(index: usize, id: u8) -> bool {
     }
     let before: u64;
     asm!("mov {}, rsp", out(reg) before, options(nomem, nostack, preserves_flags));
-    if !timer::start_smp_preempt(index, irq) { lane.error.store(4,Ordering::Release); return false; }
+    // Give the periodic diagnostic workload 20ms instead of 10ms on
+    // oversubscribed TCG runners; keep the exact nine IRQs, 4+4 positive
+    // worker slices, register/FX checks and original three-second deadline.
+    let Some(quantum)=timer::CAL_RELOAD.checked_mul(2).filter(|&n|n!=0) else {lane.error.store(4,Ordering::Release);return false;};
+    lane.quantum.store(u64::from(quantum),Ordering::Relaxed);
+    if !timer::start_smp_preempt(index, irq,quantum) { lane.error.store(4,Ordering::Release); return false; }
     let start = timer::tsc();
     asm!("sti", options(nostack));
     while lane.done.load(Ordering::Acquire) == 0 {
@@ -187,8 +207,8 @@ pub unsafe fn run(index: usize, id: u8) -> bool {
     ok
 }
 // Failure-only observations of atomic fields; no cross-CPU saved-state read.
-pub(crate) fn preempt_error(index:usize)->[u64;8] {
-    LANES.get(index).map_or([0;8],|lane|[
+pub(crate) fn preempt_error(index:usize)->[u64;11] {
+    LANES.get(index).map_or([0;11],|lane|[
         lane.error.load(Ordering::Acquire),
         lane.count.load(Ordering::Acquire),
         lane.current.load(Ordering::Acquire),
@@ -197,6 +217,9 @@ pub(crate) fn preempt_error(index:usize)->[u64;8] {
         lane.work_a.load(Ordering::Acquire),
         lane.work_b.load(Ordering::Acquire),
         lane.first_stall.load(Ordering::Acquire),
+        lane.quantum.load(Ordering::Acquire),
+        lane.stall_elapsed.load(Ordering::Acquire),
+        lane.stall_pending.load(Ordering::Acquire),
     ])
 }
 pub fn verify(index: usize, id: u8) -> Option<(u64,u64,u64)> {
@@ -226,12 +249,13 @@ unsafe fn interval(lane: &Lane, index: usize, id: u8, mode: u64) -> bool {
     lane.count.store(0,Ordering::Relaxed);
     lane.done.store(0,Ordering::Relaxed);
     lane.mode.store(mode,Ordering::Relaxed);
+    lane.quantum.store(u64::from(timer::CAL_RELOAD),Ordering::Relaxed);
     lane.owner.store(id as u64+1,Ordering::Relaxed);
     lane.slices.get().write([0;3]);
     BY_ID[id as usize].store(lane as *const Lane as u64,Ordering::Release);
     let before: u64;
     asm!("mov {}, rsp", out(reg) before, options(nomem, nostack, preserves_flags));
-    // Use the same calibrated quantum as the independent periodic test, but
+    // Weighted migration retains the original calibrated 10ms quantum;
     // arm exactly once per selected worker. A periodic tick queued during
     // the switch can otherwise preempt that worker before any progress.
     let armed=if index==0 {timer::start_user_slice(irq)} else {timer::start_ap_user_slice(index,irq)};

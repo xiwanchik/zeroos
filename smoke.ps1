@@ -121,7 +121,7 @@ if ($QualificationShard -in @('Recovery1','Recovery2')){
     return
 }
 function Test-PackageLifecycle([string]$Data) {
-    $required=@('ZEROOS_P4_PACKAGE_REJECTED','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE','ZEROOS_P4_SERVICE_READY','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL','ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT','ZEROOS_P4_DISK_FILE_CONTENT','ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0','SERVICE: STOPPED')
+    $required=@('ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8','ZEROOS_P4_PACKAGE_REJECTED','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE','ZEROOS_P4_SERVICE_READY','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL','ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT','ZEROOS_P4_DISK_FILE_CONTENT','ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0','SERVICE: STOPPED')
     $last=-1
     foreach($marker in $required){
         $hits=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
@@ -493,7 +493,12 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $last=$r[0].Index
         }
 
-        foreach ($marker in @('ZEROOS_P3_FAT32_API_BEGIN','ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3','ZEROOS_P3_FAT32_API_RANGE_OK OFFSET=500 BYTES=256','ZEROOS_P3_FAT32_API_TAIL_OK OFFSET=756 BYTES=144','ZEROOS_P3_FAT32_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_FAT32_API_CHAIN_OK','ZEROOS_P3_FAT32_API_HANDLES_OK','ZEROOS_P3_FAT32_API_DONE')) {
+        # Normal FULL has the exact pinned P4 package derivative; diagnostic
+        # FULL still requires the original three-entry P3 disk.
+        $fat32Directory=if ($Data -match '(?m)^BOOT_MODE_NORMAL\r?$') {'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8'} else {'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3'}
+        $otherDirectory=if ($fat32Directory.EndsWith('8')) {'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3'} else {'ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8'}
+        if ([regex]::Matches($Data,('(?m)^'+[regex]::Escape($otherDirectory)+'\r?$')).Count -ne 0){return $false}
+        foreach ($marker in @('ZEROOS_P3_FAT32_API_BEGIN',$fat32Directory,'ZEROOS_P3_FAT32_API_RANGE_OK OFFSET=500 BYTES=256','ZEROOS_P3_FAT32_API_TAIL_OK OFFSET=756 BYTES=144','ZEROOS_P3_FAT32_API_EOF_OK OFFSET=18446744073709551615','ZEROOS_P3_FAT32_API_CHAIN_OK','ZEROOS_P3_FAT32_API_HANDLES_OK','ZEROOS_P3_FAT32_API_DONE')) {
             $r=@([regex]::Matches($Data,('(?m)^'+[regex]::Escape($marker)+'\r?$')))
             if ($r.Count -ne 1 -or $r[0].Index -le $last) {return $false}
             if ($marker -ceq 'ZEROOS_P3_FAT32_API_DONE' -and ($cacheDma[10].Index -le $last -or $cacheDma[10].Index -ge $r[0].Index -or [int]$cacheDma[10].Groups[1].Value -le 0)) {return $false}

@@ -102,7 +102,7 @@ print("AP phase/IRQ and SMP preempt failure reporting contracts; no VM claim")
 irq=preempt.split('unsafe extern "efiapi" fn irq() {',1)[1].split("\n}\n",1)[0]
 interval=preempt.split("unsafe fn interval(",1)[1].split("/// Prime all pairs",1)[0]
 periodic=preempt.split("pub unsafe fn run(index: usize, id: u8)",1)[1].split("pub(crate) fn preempt_error",1)[0]
-assert "timer::start_smp_preempt(index, irq)" in periodic
+assert "timer::start_smp_preempt(index, irq,quantum)" in periodic and "timer::CAL_RELOAD.checked_mul(2)" in periodic
 assert "timer::start_user_slice(irq)" in interval and "timer::start_ap_user_slice(index,irq)" in interval
 assert "start_smp_preempt" not in interval
 rearm='"mov dword ptr [r10 + 0x380], eax"'
@@ -121,7 +121,10 @@ assert 'lane.first_stall.load(Ordering::Acquire)' in preempt
 timer=(root/"src/timer.rs").read_text()
 assert 'PERIODIC | VECTOR as u32' in timer.split('fn start_smp_preempt(',1)[1].split('fn start_ap_user_slice(',1)[0]
 assert 'PERIODIC | VECTOR as u32' in timer.split('fn start_preempt(',1)[1].split('fn start_user_slice(',1)[0]
-assert "reload = sym timer::CAL_RELOAD" in irq
+assert 'quantum = const offset_of!(Lane, quantum)' in irq
+assert 'lane.quantum.store(u64::from(timer::CAL_RELOAD),Ordering::Relaxed)' in interval
+assert '"mov eax, [r10 + 0x220]"' in irq and '"mov [r15 + {stall_elapsed}], rax"' in irq
+assert '" STALL_ELAPSED_TSC="' in src and '" STALL_PENDING_BEFORE_ARM="' in src
 assert '"lock or qword ptr [r15 + {failed}], 1"' in irq
 assert '"lock or qword ptr [rax + {failed}], 2"' in preempt
 assert "lane.failed.load(Ordering::Acquire)==0" in periodic and "lane.failed.load(Ordering::Acquire)==0" in interval

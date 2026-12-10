@@ -910,10 +910,25 @@ impl Runtime {
                 let e=v.root_entry("fat32",i)?.ok_or(E::Missing)?;
                 if e.name()?!=name || e.size!=size{return Err(E::Format);}
             }
-            if v.root_entry("fat32",3)?.is_some() || v.stat("/fat32/hello.txt")!=Ok(900)
+            // The pinned P3 disk has exactly three files. The private P4
+            // derivative appends exactly five known files; do not accept
+            // arbitrary extras, missing packages, or altered metadata.
+            let packages=v.root_entry("fat32",3)?.is_some();
+            if packages {
+                const SHELL:u64=64+4096+include_bytes!("../apps/shell.bin").len() as u64;
+                const CAT:u64=64+4096+include_bytes!("../apps/package_cat.bin").len() as u64;
+                const SERVICE:u64=64+4096+include_bytes!("../apps/package_service.bin").len() as u64;
+                for (i,(name,size)) in [("SHELL.ZPK",SHELL),("CAT.ZPK",CAT),("SERVICE.ZPK",SERVICE),("BAD.ZPK",SHELL),("PKGINFO.TXT",29)].into_iter().enumerate(){
+                    let e=v.root_entry("fat32",i+3)?.ok_or(E::Missing)?;
+                    if e.name()?!=name || e.size!=size{return Err(E::Format);}
+                }
+                if v.root_entry("fat32",8)?.is_some(){return Err(E::Format);}
+            }
+            if v.stat("/fat32/hello.txt")!=Ok(900)
                 || v.stat("/fat32/missing.txt")!=Err(E::Missing)
                 || v.open("/fat32/hello.txt",true)!=Err(E::ReadOnly){return Err(E::Format);}
-            serial::line("ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3");
+            if packages{serial::line("ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8");}
+            else{serial::line("ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=3");}
             let h=v.open("/fat32/hello.txt",false)?;
             let peer=v.open("/fat32/HELLO.TXT",false)?;
             let empty=v.open("/fat32/empty.txt",false)?;

@@ -111,7 +111,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                 }
             }
         }
-        function Wait-Guest([string]$Marker, [int]$Occurrences = 1) {
+        function Wait-Guest([string]$Marker, [int]$Occurrences = 1, [int]$StartAt = 0) {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $waitStats.Calls++
             if ($env:ZEROOS_QMP_PER_WAIT_LOG_CACHE -eq '1') {
@@ -139,6 +139,7 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                         }
                     } catch { $waitCache.Data = ''; $waitCache.Length = -1; $waitCache.Stamp = -1 }
                     $data = $waitCache.Data
+                    if ($StartAt -gt 0) { $data=if ($data.Length -ge $StartAt) {$data.Substring($StartAt)} else {''} }
                     if ($data -and $data.Contains($Marker)) {
                         if ($Occurrences -eq 1 -or [regex]::Matches($data, '(?m)^' + [regex]::Escape($Marker) + '\r?$').Count -ge $Occurrences) { return }
                     }
@@ -772,8 +773,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             Send-Keys @('p','k','g','spc','s','e','r','v','i','c','e','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_READY'
             Send-Keys @('s','v','c','spc','s','t','a','t','u','s','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_WAITING'
             Send-Keys @('s','v','c','spc','p','i','n','g','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_PONG'
+            $shellStart=(Get-Content -LiteralPath $Log -Raw).Length
             Send-Keys @('p','k','g','spc','s','h','e','l','l','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL'
-            Wait-Guest 'zsh> '
+            Wait-Guest 'zsh> ' 1 $shellStart
             Send-Keys @('e','c','h','o','spc','d','i','s','k','ret'); Wait-Guest "echo disk`r`ndisk"
             Send-Keys @('e','x','i','t','ret'); Wait-Guest 'ZEROOS_P4_FOREGROUND_RETURN STATE=EXITED STATUS=0' 2
             Wait-Guest 'ZEROOS_P4_FOREGROUND_READY' 2

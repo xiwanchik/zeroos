@@ -950,7 +950,7 @@ fn preempt_failure(code:u64,index:usize,cpus:usize)->bool {
     serial::write("SMP_PREEMPT_ERROR CODE=");serial::number(code);
     line(" LANE=",index as u64);
     for lane in 0..cpus {
-        let [detail,count,current,done,failed,a,b,stall]=smp_preempt::preempt_error(lane);
+        let [detail,count,current,done,failed,a,b,stall,quantum,elapsed,pending]=smp_preempt::preempt_error(lane);
         serial::write("SMP_PREEMPT_LANE_ERROR LANE=");serial::number(lane as u64);
         serial::write(" DETAIL=");serial::number(detail);
         serial::write(" IRQ=");serial::number(count);
@@ -960,7 +960,10 @@ fn preempt_failure(code:u64,index:usize,cpus:usize)->bool {
         serial::write(" A=");serial::number(a);
         serial::write(" B=");serial::number(b);
         serial::write(" STALL_IRQ=");serial::number(stall>>8);
-        line(" STALL_WORKER=",stall&255);
+        serial::write(" STALL_WORKER=");serial::number(stall&255);
+        serial::write(" QUANTUM_RELOAD=");serial::number(quantum);
+        serial::write(" STALL_ELAPSED_TSC=");serial::number(elapsed);
+        line(" STALL_PENDING_BEFORE_ARM=",pending);
     }
     false
 }

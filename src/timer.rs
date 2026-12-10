@@ -246,16 +246,14 @@ pub(crate) unsafe fn stop_preempt() {
 
 pub(crate) unsafe fn calibrated_tsc_rate() -> u64 { CAL_TSC_RATE }
 
-// Per-CPU timer, same calibrated divisor/reload on QEMU xAPIC. Caller IF=0.
-pub(crate) unsafe fn start_smp_preempt(index: usize, handler: unsafe extern "efiapi" fn()) -> bool {
-    if index == 0 { return start_preempt(handler).is_some(); }
-    let reload = CAL_RELOAD;
-    if reload == 0 || MMIO_BASE == 0 { return false; }
+// Per-CPU diagnostic timer, calibrated divisor and caller-selected reload. Caller IF=0.
+pub(crate) unsafe fn start_smp_preempt(index: usize, handler: unsafe extern "efiapi" fn(),reload:u32) -> bool {
+    if reload == 0 || CAL_TSC_RATE==0 || MMIO_BASE == 0 { return false; }
     let apic = Lapic { base: MMIO_BASE };
     apic.write(LVT_TIMER, MASK | VECTOR as u32);
     apic.write(INITIAL, 0);
-    apic.write(DIVIDE, 0x3);
-    cpu::install_ap_irq(index-1, VECTOR, handler);
+    if index==0 {cpu::install_irq(VECTOR, handler);}
+    else{apic.write(DIVIDE, 0x3);cpu::install_ap_irq(index-1, VECTOR, handler);}
     apic.write(LVT_TIMER, PERIODIC | VECTOR as u32);
     apic.write(INITIAL, reload);
     true

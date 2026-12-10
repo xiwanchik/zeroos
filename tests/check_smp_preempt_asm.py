@@ -10,7 +10,10 @@ def instr(body, symbols):
     return [re.sub(r'\{(\w+)\}',lambda m:str(symbols[m[1]]),json.loads(t)) for t in re.findall(r'"(?:[^"\\]|\\.)*"',body)]
 irq=re.search(r'fn irq\(\) \{\s*naked_asm!\((.*?)\n\s*\);',s,re.S).group(1)
 worker=re.search(r'macro_rules! worker.*?naked_asm!\((.*?)\n\s*\);',s,re.S).group(1)
-code=instr(irq,dict(off,base='test_base',map='test_map'))
+# Fx and two 32KiB stacks precede the per-lane diagnostic words.
+end=off['fx']+3*512+2*32768
+extra=dict(stall=end+3*8,quantum=end+4*8,armed_tsc=end+5*8,armed_pending=end+6*8,stall_elapsed=end+7*8,stall_pending=end+8*8)
+code=instr(irq,dict(off,**extra,base='test_base',map='test_map'))
 push=[x[5:] for x in code if x.startswith('push ')]
 pop=[x[4:] for x in code if x.startswith('pop ')]
 assert len(push)==15 and push==pop[::-1] and push[0]=='rax'

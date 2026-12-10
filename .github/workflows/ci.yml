@@ -80,6 +80,7 @@ jobs:
           python3 tests/check_ext2_binary_persistence.py | tee evidence/binary-persistence-model.txt
           python3 tests/check_test_modes.py | tee evidence/test-modes.txt
           python3 tests/check_smp_runtime_failure.py | tee evidence/smp-runtime-failure.txt
+          python3 tests/check_smp_preempt_asm.py | tee evidence/smp-preempt-assembly.txt
           python3 tests/check_native_elf.py | tee evidence/native-sdk-model.txt
           python3 tests/check_tasktable_pair.py | tee evidence/native-abi-pair-model.txt
           python3 tests/check_ipc.py | tee evidence/native-ipc-model.txt
@@ -285,7 +286,7 @@ jobs:
               $pkgPin=(Get-Content tests/p4-packages.sha256 -Raw).Trim()
               if ((Get-Content -LiteralPath "$matrix/$profile.package-integrity.txt" -Raw).Trim() -cne "package_backing_sha256=$pkgPin"){throw "Package disk integrity missing: $profile"}
               $data=Get-Content -LiteralPath "$matrix/$profile.serial.log" -Raw
-              foreach($marker in @('ZEROOS_P4_PACKAGE_REJECTED','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL','ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT','ZEROOS_P4_DISK_FILE_CONTENT','ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0')){
+              foreach($marker in @('ZEROOS_P3_FAT32_API_DIRECTORY_OK ENTRIES=8','ZEROOS_P4_PACKAGE_REJECTED','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SERVICE','ZEROOS_P4_PACKAGE_ADMITTED ROLE=SHELL','ZEROOS_P4_PACKAGE_ADMITTED ROLE=CAT','ZEROOS_P4_DISK_FILE_CONTENT','ZEROOS_P4_SERVICE_RETURN STATE=EXITED STATUS=0')){
                 if ([regex]::Matches($data,('(?m)^'+[regex]::Escape($marker)+'\r?$')).Count -ne 1){throw "Package lifecycle evidence missing: $profile $marker"}
               }
             }
