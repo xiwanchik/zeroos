@@ -796,6 +796,14 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
             $noteStart=(Get-Content -LiteralPath $Log -Raw).Length
             Send-Keys @('tab','n','o','t','e','ret'); Wait-Guest 'REV=1 DIGEST=8078197951840761313' 1 $noteStart
             Send-Keys @('esc','y'); Wait-Guest 'ZEROOS_P6_DESKTOP_NOTE_END PID=' 1 $noteStart
+            Send-Keys @('tab','f','i','l','e','s','ret'); Wait-Guest 'ZEROOS_P6_FILES_LAUNCH PID='
+            Wait-Guest 'REV=1 DIGEST=953846675998304368'
+            Send-Keys @('ret'); Wait-Guest 'REV=2 DIGEST=2247672140135848244'
+            Send-Keys @('n'); Wait-Guest 'REV=3 DIGEST=5622253842784076460'
+            Send-Keys @('n'); Wait-Guest 'REV=4 DIGEST=14346006119841482314'
+            Send-Keys @('ret'); Wait-Guest 'REV=5 DIGEST=5678714393575936955'
+            Send-Keys @('b'); Wait-Guest 'REV=6 DIGEST=953846675998304368'
+            Send-Keys @('q'); Wait-Guest 'ZEROOS_P6_FILES_END PID='
             Send-Keys @('esc'); Wait-Guest 'ZEROOS_P6_ALPHA_PROMPT_READY'
             Send-Keys @('p','k','g','spc','b','a','d','ret'); Wait-Guest 'ZEROOS_P4_PACKAGE_REJECTED'
             Send-Keys @('p','k','g','spc','s','e','r','v','i','c','e','ret'); Wait-Guest 'ZEROOS_P4_SERVICE_READY'

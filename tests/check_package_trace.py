@@ -38,6 +38,14 @@ def validate(data):
     require(len(boundary) == 1, 'missing/duplicate package phase boundary')
     cut = boundary[0].start()
     legacy, tail = data[:cut], data[cut:]
+    # The Alpha parser independently verifies every operation inside this
+    # exact interval. Do not ignore any unrelated storage outside it.
+    starts=rows(legacy,r'ZEROOS_P6_FILES_LAUNCH PID=([1-9][0-9]*)')
+    if starts:
+        require(len(starts)==1,'Files launch inventory')
+        ends=rows(legacy,r'ZEROOS_P6_FILES_END PID='+starts[0][1]+r' STATE=EXITED')
+        require(len(ends)==1 and starts[0].start()<ends[0].start(),'Files phase boundary')
+        legacy=legacy[:starts[0].start()]+legacy[ends[0].end():]
     require(len(rows(legacy, DMA)) == 101 and len(rows(legacy, RET)) == 55, 'legacy P3 DMA/file count')
     require(len(rows(legacy, REAP)) == 1, 'legacy P3 reclaim count')
     require(one(legacy, 'ZEROOS_P3_EXT2_NVME_DONE') < one(legacy, 'ZEROOS_P3_EXT2_LIFE_DISK_OK SECTORS=11') < one(legacy, FG_READY), 'legacy phase incomplete or unordered')

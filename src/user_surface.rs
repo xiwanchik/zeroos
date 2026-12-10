@@ -12,7 +12,8 @@ static B:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_
 static C:[u8;4096+SIZE]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_c.bin"));
 const SIZE:usize=include_bytes!("../apps/alpha_a.bin").len();
 static NOTE:[u8;4096+include_bytes!("../apps/alpha_note.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_note.bin"));
-const CLIENTS:[&[u8];4]=[&A,&B,&C,&NOTE];
+static FILES:[u8;4096+include_bytes!("../apps/alpha_files.bin").len()]=crate::vfs::lifecycle_elf(include_bytes!("../apps/alpha_files.bin"));
+const CLIENTS:[&[u8];5]=[&A,&B,&C,&NOTE,&FILES];
 pub(crate) const TEXT_COLS:usize=32;
 pub(crate) const TEXT_ROWS:usize=6;
 pub(crate) const TEXT_CELLS:usize=TEXT_COLS*TEXT_ROWS;
@@ -79,7 +80,11 @@ impl TaskTable {
     pub(crate) fn spawn_alpha_client(&mut self,frames:&mut crate::allocator::Frames,role:usize)->Option<u64>{
         self.guard();let raw=*CLIENTS.get(role)?;
         let pid=self.spawn_runtime_elf(frames,raw)?;
-        self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?.surface=Some(Surface::new(role==3));
+        let t=self.slots.iter_mut().flatten().find(|t|t.process.pid==pid)?;
+        t.surface=Some(Surface::new(role>=3));
+        // Only Files receives the existing explicit read-only file ABI.
+        // No workspace mutation plan, device mapping or AP placement.
+        if role==4{t.file_probe=true;}
         Some(pid)
     }
     pub(crate) fn gui_surface(&self,pid:u64)->Option<&Surface>{
@@ -169,6 +174,12 @@ impl TaskTable {
             if self.dispatch().is_none(){return false;}
         }
         if !self.gui_surface(24004).is_some_and(|s|s.revision()==4 && s.text()==Some(&blank) && s.len==0) || !self.cancel(24004) || self.gui_surface(24004).is_some() || self.reap_for(frames,Some(24004))!=1 || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
+        // The very same file client without explicit admission must not
+        // enumerate the disk. Its first metadata syscall returns ENOSYS.
+        if self.spawn_runtime_elf(frames,&FILES)!=Some(24006){return false;}
+        for _ in 0..16{if self.dispatch()==Some((24006,"EXITED")){break;}}
+        if self.console_finished(24006)!=Some(("EXITED",Some(77))) || self.reap_for(frames,Some(24006))!=1
+            || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated) || self.list().next().is_some(){return false;}
         serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
     }
 }

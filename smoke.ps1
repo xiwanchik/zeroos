@@ -437,6 +437,9 @@ function Test-RuntimeSmp([string]$Data, [int]$Cpus, [string]$ExpectedXstateMode)
             $boundary=@([regex]::Matches($Data,'(?m)^(?:zero> )?pkg bad\r?$'))
             if ($boundary.Count -ne 1){Write-Host 'Missing/duplicate P4 trace boundary';return $false}
             $legacyData=$Data.Substring(0,$boundary[0].Index)
+            $files=@([regex]::Matches($legacyData,'(?m)^ZEROOS_P6_FILES_LAUNCH PID=[1-9][0-9]*\r?$'))
+            if ($files.Count -ne 1){Write-Host 'Missing/duplicate Files trace boundary';return $false}
+            $legacyData=$legacyData.Substring(0,$files[0].Index)
         }
         $cacheBegin=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_BEGIN CID=32\r?$'))
         $cacheRows=@([regex]::Matches($Data,'(?m)^ZEROOS_P3_CACHE_READ INDEX=([0-9]+) LBA=([0-9]+) HIT=([01]) START=([0-9]+) END=([0-9]+)\r?$'))

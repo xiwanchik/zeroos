@@ -14,7 +14,7 @@ Native INT 0x80, RDX = private stack address, R8 = 32. Four little-endian u64 wo
 
 1/2/3 or task buttons focus/restore a client, X changes a pixel, Q exits it, F intentionally triggers a Ring 3 fault in the qualification clients, Esc closes the session and reaps remaining clients. Mouse title drag, minimize, close and content click are implemented. The first client tile is verified through actual framebuffer readback when exposed; content updates redraw only the damaged body region, full scene redraw for geometry/focus/lifecycle. Decoded-input-to-visible timestamps are latest accepted event samples, not hardware input p95. No claim of qualified performance until FULL and later repeated measurements.
 
-The original RGB-only version is qualified at 1650402 / CI 48493242072. The following extension is pending exact FULL; the original GUI probe and all safety gates remain.
+The original RGB-only version is qualified at 1650402 / CI 48493242072. The following text/launcher extension qualified at c8126d7 / CI 48498553051; the original GUI probe and all safety gates remain.
 
 ## Text-capable admission and launcher candidate
 
@@ -25,3 +25,7 @@ GUI_TEXT (3) uses the same 32-byte request, exactly 192 bytes (32 columns x 6 ro
 Notepad is a native ELF, not kernel-rendered application logic. Its private document is a 160-cell append-only scratch grid with backspace and newline; its 32x6 visible surface has a status row. Printable ASCII only, limited keyboard decoder, no cursor navigation, scrolling, file access or persistence. Escape/close opens explicit discard confirmation; Keep preserves text, Discard cancels/reaps, fresh launch starts empty. Diagnostic serial logs contain noncryptographic surface fingerprints to verify exact test data and glyph readback, not literal document text. There is no general login, save/open or finished desktop claim.
 
 The approved reference remains the visual target; this candidate uses simple integer ribbon bands, graphite/mint palette, panel and responsive left launcher, not a pixel-perfect rendering. No default graphical boot, Cyrillic font, GPU mirroring, persistent settings/data, real Files/Terminal/Settings/Apps clients or performance qualification yet.
+
+## Native Files browser candidate
+
+Search FILES in the launcher. N/P select next/previous directory entry, Enter opens a directory or previews the first eight file bytes in hex, B returns to /ext2, Q exits. The 32x6 text surface displays path, type (F/D), name, preview or error/end. Path <=31 bytes, names <=24 printable ASCII bytes; longer or unsupported entries show error. The process owns the browsing state. Only the Files role additionally receives the existing read-only file ABI (0x5b02); this grant is not the exclusive workspace mutation capability and gives no raw device access. Normal FULL checks the denied mutation request, six actual reads, framebuffer evidence, exit and zero handles; diagnostic FULL checks the identical ELF without the grant. No write operation or saved-document claim.

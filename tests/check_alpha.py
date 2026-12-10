@@ -57,7 +57,7 @@ def desktop_expected(p,q):
             'MENU_OPEN',f'LAUNCH SLOT=3 PID={q}',f'NOTE_VISIBLE PID={q} REV=1 DIGEST={digest(b"")}',
             'CONFIRM_DISCARD',f'NOTE_END PID={q} STATE=CANCELLED']
 
-def validate_desktop(data):
+def validate_desktop(data, files=False):
     if 'DESKTOP LAUNCH REFUSED' in data: raise ValueError('desktop launch refused')
     rows=re.findall(r'(?m)^'+DESKTOP+r'([^\r\n]+)\r?$',data)
     launched=[re.fullmatch(r'LAUNCH SLOT=3 PID=([1-9][0-9]*)',s) for s in rows if s.startswith('LAUNCH ')]
@@ -65,10 +65,100 @@ def validate_desktop(data):
     p,q=(int(m[1]) for m in launched)
     probes={int(x) for x in re.findall(r'(?m)^'+PREFIX+r'CLIENT SLOT=[0-2] PID=([1-9][0-9]*)\r?$',data)}
     if p==q or p in probes or q in probes:raise ValueError('desktop PID reuse')
-    want=desktop_expected(p,q)
+    want=desktop_expected(p,q)+(['MENU_OPEN'] if files else [])
     if rows!=want:raise ValueError(f'desktop trace mismatch: {next(((i,a,b) for i,(a,b) in enumerate(zip(rows,want)) if a!=b),(len(rows),len(want)))}')
     if not data.index(PREFIX+'CLIENT_END SLOT=2 STATE=EXITED')<data.index(DESKTOP+'MENU_OPEN')<data.rindex(DESKTOP+f'NOTE_END PID={q} STATE=CANCELLED')<data.index(PREFIX+'SESSION_CLEAN'):raise ValueError('desktop phase or reclaim order')
 
+
+
+# Independent expected screen cells, not derived from the native assembly.
+FILES='ZEROOS_P6_FILES_'
+def file_digest(path,entry,preview=b''):
+    h=0xcbf29ce484222325
+    for b in b'FILES / READ ONLY'.ljust(32)+path.ljust(32)+entry.ljust(32)+preview.ljust(32)+b' '*32+b'N/P ENTER B:ROOT Q:EXIT'.ljust(32):
+        h=((h^b)*0x100000001b3)&((1<<64)-1)
+    return h
+FILE_DIGESTS=[file_digest(b'/ext2',b'F hello.bin'),file_digest(b'/ext2',b'F hello.bin',b'13 38 5D 82 A7 CC F1 16 '),file_digest(b'/ext2',b'F indirect.bin'),file_digest(b'/ext2',b'D games'),file_digest(b'/ext2/games',b'D data'),file_digest(b'/ext2',b'F hello.bin')]
+
+def validate_files(data):
+    start=list(re.finditer(r'(?m)^'+FILES+r'LAUNCH PID=([1-9][0-9]*)\r?$',data))
+    if len(start)!=1:raise ValueError('Files launch inventory')
+    pid=start[0][1]
+    other=re.findall(r'(?m)^(?:'+PREFIX+r'CLIENT SLOT=[0-2]|'+DESKTOP+r'LAUNCH SLOT=3) PID=([1-9][0-9]*)\r?$',data)
+    if pid in other:raise ValueError('Files PID reused')
+    end=list(re.finditer(r'(?m)^'+FILES+rf'END PID={pid} STATE=EXITED\r?$',data))
+    if len(end)!=1 or not start[0].start()<end[0].start()<data.index(PREFIX+'SESSION_CLEAN'):raise ValueError('Files lifecycle')
+    part=data[start[0].start():end[0].end()]
+    markers=re.findall(r'(?m)^'+FILES+r'([^\r\n]+)\r?$',data)
+    want=[f'LAUNCH PID={pid}',*[f'VISIBLE PID={pid} REV={i+1} DIGEST={d}' for i,d in enumerate(FILE_DIGESTS)],f'END PID={pid} STATE=EXITED']
+    if markers!=want:raise ValueError('Files framebuffer inventory')
+    ret=list(re.finditer(r'(?m)^ZEROOS_P3_USER_FILE_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)\r?$',part))
+    dma=list(re.finditer(r'(?m)^ZEROOS_P3_CACHE_DMA_CMDS: ([0-9]+)\r?$',part))
+    visible=list(re.finditer(r'(?m)^'+FILES+r'VISIBLE [^\r\n]+\r?$',part))
+    if len(ret)!=7 or [int(m[3]) for m in ret]!=[2**64-38,1,8,1,1,1,1] or any(m[1]!=pid for m in ret):raise ValueError('Files syscall results')
+    if not all(int(a[2])<int(b[2]) for a,b in zip(ret,ret[1:])):raise ValueError('Files token sequence')
+    if len(dma)!=6 or any(int(m[1])<=0 for m in dma):raise ValueError('Files DMA inventory')
+    for i in range(6):
+        before=ret[0].start() if i==0 else visible[i-1].start()
+        if not before<dma[i].start()<ret[i+1].start()<visible[i].start():raise ValueError('Files read/visible order')
+    exited=re.findall(r'(?m)^TASK ELF EXIT: '+pid+r' STATUS: ([0-9]+)\r?$',part)
+    reap=list(re.finditer(r'(?m)^ZEROOS_P3_USER_FILE_REAP PID='+pid+r' HANDLES=0\r?$',part))
+    if exited!=['0'] or len(reap)!=1 or not visible[-1].start()<part.index('TASK ELF EXIT: '+pid)<reap[0].start():raise ValueError('Files exit/reclaim')
+
+def files_static():
+    # The fixture contains actual entries and binary data at these paths.
+    import gzip, struct
+    disk=gzip.decompress((ROOT/'tests/nvme-ext2-test.img.gz').read_bytes())
+    u32=lambda o:struct.unpack_from('<I',disk,o)[0]
+    u64=lambda o:struct.unpack_from('<Q',disk,o)[0]
+    part=u64(u64(512+72)*512+4*128+32)*512
+    bs=1024<<u32(part+1024+24); table=part+u32(part+bs+8)*bs
+    inode=lambda n:table+(n-1)*128
+    def entries(n):
+        at=part+u32(inode(n)+40)*bs;end=at+bs;out=[]
+        while at<end:
+            ino,rec,size,kind=struct.unpack_from('<IHBB',disk,at)
+            name=disk[at+8:at+8+size]
+            if ino and name not in (b'.',b'..'):out.append((name,ino,kind))
+            at+=rec
+        return out
+    root=entries(2)
+    assert root[:3]==[(b'hello.bin',11,1),(b'indirect.bin',33,1),(b'games',12,2)]
+    assert entries(12)[0]==(b'data',13,2)
+    at=part+u32(inode(11)+40)*bs
+    assert disk[at:at+8].hex()=='13385d82a7ccf116'
+    with tempfile.TemporaryDirectory() as td:
+        obj=Path(td)/'files.o';raw=Path(td)/'files.bin'
+        subprocess.run(['clang','-c','-target','x86_64-unknown-linux-gnu',str(ROOT/'apps/alpha_files.S'),'-o',str(obj)],check=True)
+        subprocess.run(['objcopy','-O','binary','-j','.text',str(obj),str(raw)],check=True)
+        assert raw.read_bytes()==(ROOT/'apps/alpha_files.bin').read_bytes()
+        assert 'There are no relocations' in subprocess.check_output(['readelf','-r',str(obj)],text=True)
+        # Execute the real client instructions against an independent ABI
+        # stand-in on Linux x86-64; no kernel/VM success is inferred.
+        import platform
+        if sys.platform=='linux' and platform.machine()=='x86_64':
+            harness=Path(td)/'files-harness'
+            subprocess.run(['clang','-O2','-Wall','-Wextra','-Werror',str(ROOT/'tests/check_alpha_files_native.c'),'-o',str(harness)],check=True)
+            for denied in ('0','1'):
+                subprocess.run([str(harness),str(raw),denied],check=True,timeout=10)
+            print('PASS: native Files instructions with admitted/denied mock ABI (not ZeroOS)')
+        else:print('SKIP: native Files host harness requires Linux x86-64')
+    g=(ROOT/'src/user_surface.rs').read_text();u=(ROOT/'src/user.rs').read_text();a=(ROOT/'src/alpha.rs').read_text();q=(ROOT/'qmp-input.ps1').read_text();h=(ROOT/'smoke.ps1').read_text()
+    assert 'if role==4{t.file_probe=true;}' in g and 'spawn_runtime_elf(frames,&FILES)!=Some(24006)' in g
+    assert 'if !matches!(op,0|1|3|4|5|6) {return -38;}' in u
+    assert 'ZEROOS_P6_FILES_VISIBLE PID=' in a and 'self.text_visible(f,a,cells)' in a
+    assert '$legacyData=$legacyData.Substring(0,$files[0].Index)' in h
+    assert all(f'REV={i+1} DIGEST={d}' in q for i,d in enumerate(FILE_DIGESTS))
+    pid=42;seq=[FILES+f'LAUNCH PID={pid}',f'ZEROOS_P3_USER_FILE_RET PID={pid} TOKEN=1 RESULT={2**64-38}']
+    for i,d in enumerate(FILE_DIGESTS):seq.extend(['ZEROOS_P3_CACHE_DMA_CMDS: 71',f'ZEROOS_P3_USER_FILE_RET PID={pid} TOKEN={i+2} RESULT={8 if i==1 else 1}',FILES+f'VISIBLE PID={pid} REV={i+1} DIGEST={d}'])
+    seq.extend([f'TASK ELF EXIT: {pid} STATUS: 0',f'ZEROOS_P3_USER_FILE_REAP PID={pid} HANDLES=0',FILES+f'END PID={pid} STATE=EXITED',PREFIX+'SESSION_CLEAN'])
+    evidence='\n'.join(seq)+'\n';validate_files(evidence)
+    bad=[evidence.replace('RESULT=8','RESULT=7'),evidence.replace('HANDLES=0','HANDLES=1'),evidence.replace('TOKEN=2','TOKEN=1'),evidence.replace('DMA_CMDS: 71','DMA_CMDS: 0',1),evidence.replace('STATE=EXITED','STATE=FAULTED'),evidence.replace(f'DIGEST={FILE_DIGESTS[0]}','DIGEST=0',1)]
+    for case in bad:
+        try:validate_files(case)
+        except ValueError:continue
+        raise AssertionError('malformed Files evidence accepted')
+    print('PASS: independently rebuilt native Files client, actual ext2 fixture, 6 ordered reads and 6 negative parser cases (static only)')
 
 def static():
     with tempfile.TemporaryDirectory() as td:
@@ -109,7 +199,7 @@ def static():
         except ValueError:continue
         raise AssertionError('malformed Alpha trace accepted')
     note=(ROOT/'apps/alpha_note.S').read_text();k=(ROOT/'src/keyboard.rs').read_text()
-    assert 'GUI_TEXT if count==TEXT_CELLS as u64 && self.text.is_some()' in g and 'Surface::new(role==3)' in g
+    assert 'GUI_TEXT if count==TEXT_CELLS as u64 && self.text.is_some()' in g and 'Surface::new(role>=3)' in g
     assert 'self.text.is_none()' in g and g.index('if !(32..=126).contains(b)')<g.index('self.text=Some(next)')
     assert 'cmp rax,-38' in note and 'cmp rax,-14' in note and 'cmp rax,-22' in note
     assert 'self.text_visible(f,a,cells)' in a and 'crate::screen::glyph(b)' in a and 'f.rgb_at(x,y)' in a
@@ -138,7 +228,7 @@ def static():
 if __name__=='__main__':
     if len(sys.argv)==2:
         try:
-            data=Path(sys.argv[1]).read_text(encoding='utf-8-sig');validate(data);validate_desktop(data)
+            data=Path(sys.argv[1]).read_text(encoding='utf-8-sig');validate(data);validate_desktop(data,files=True);validate_files(data)
         except (ValueError,OSError) as exc:sys.exit(f'FAIL: Alpha trace: {exc}')
         print('PASS: normal Alpha live client/visible/fault/cleanup trace')
-    else:static()
+    else:static();files_static()
