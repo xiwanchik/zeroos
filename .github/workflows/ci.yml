@@ -149,6 +149,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force prepared | Out-Null
+          & .\tests\check_desktop_persistence_plan.ps1 | Tee-Object -FilePath prepared/desktop-persistence-plan.txt
           & .\build.ps1
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw 'Prepared build failed' }
           Copy-Item -LiteralPath esp/EFI/BOOT/BOOTX64.EFI -Destination prepared/BOOTX64.EFI

@@ -544,3 +544,24 @@ for broken in (
     except (AssertionError,ValueError):continue
     raise AssertionError('unsafe FULL gate accepted')
 print('PASS: explicit independent LTS/toolchain, all-job qualification and exact-source offline evidence contracts')
+
+# Windows PowerShell variables are case-insensitive; do not shadow read-only HOME.
+# Require the actual VM route planner to be exercised before building Windows EFI.
+def check_desktop_host_plan(host):
+    assert not re.search(r'(?i)\$(?:\{home\}|home\b)',host), 'automatic HOME variable collision'
+    assert 'function Get-ZeroDesktopPersistencePlan(' in host
+    assert '$plan=Get-ZeroDesktopPersistencePlan -Cut $Cut' in host
+    assert '$bootMode=$plan.BootMode; $phases=$plan.Phases' in host
+host=(r/'desktop-persistence.ps1').read_text()
+check_desktop_host_plan(host)
+for bad in (host.replace('$isHome','$home'),host.replace('$isHome','$HoMe'),host.replace('$isHome','${HOME}')):
+    try:check_desktop_host_plan(bad)
+    except AssertionError:continue
+    raise AssertionError('automatic variable collision accepted')
+prepare_ci=ci.split('  windows-prepare:\n',1)[1].split('  windows-shards:',1)[0]
+assert prepare_ci.index(r'& .\tests\check_desktop_persistence_plan.ps1')<prepare_ci.index(r'& .\build.ps1')
+plan_test=(r/'tests/check_desktop_persistence_plan.ps1').read_text()
+assert plan_test.count("|two_separate_qemu_processes'")==7 and plan_test.count("|single_qemu_seeded_recovery'")==3
+assert '$plan=Get-ZeroDesktopPersistencePlan -Cut $mode' in plan_test
+assert '$invalidRejected' in plan_test and 'Get-Variable -Name HOME -ValueOnly' in plan_test
+print('PASS: early Windows route preflight contract and 3 case-insensitive HOME collision regressions (static)')
