@@ -190,22 +190,44 @@ pub unsafe fn self_test() -> bool {
     serial::write("CAL RELOAD: "); serial::number(reload as u64); serial::line("");
     serial::line("TIMER_CALIBRATION_SELF_TEST_OK");
 
-    // Independent ~50 ms reference window: expect about five 100 Hz IRQs.
-    // TCG/host jitter and boundary ordering may shift counts; allow 4..=7.
+    // Independent ~50 ms PIT reference; preserve the 100 Hz / 4..=7 IRQ gate.
+    // Arm the periodic timer with IF already enabled, then start the reference.
+    // The old PIT-first ordering could consume the reference interval before
+    // APIC was armed or IRQs enabled, especially if the host descheduled us.
+    // Reject excessive arming skew rather than extend the window or retry.
     if !pit_prepare(CHECK_COUNT) { pit_stop(); return false; }
     TICKS.store(0, Ordering::Relaxed);
     apic.write(LVT_TIMER, PERIODIC | VECTOR as u32);
-    pit_start();
-    apic.write(INITIAL, reload);
     asm!("sti", options(nostack));
+    let arm_start = tsc();
+    apic.write(INITIAL, reload);
+    pit_start();
+    let reference_start = tsc();
+    let early = TICKS.load(Ordering::Relaxed);
     let ok = pit_wait();
     asm!("cli", options(nostack));
+    let reference_end = tsc();
+    let hits = TICKS.load(Ordering::Relaxed);
+    let current = apic.read(CURRENT);
+    let pending = apic.read(0x200 + u32::from(VECTOR / 32) * 0x10) & (1 << (VECTOR % 32)) != 0;
     apic.write(LVT_TIMER, MASK | VECTOR as u32);
     apic.write(INITIAL, 0);
     pit_stop();
-    let hits = TICKS.load(Ordering::Relaxed);
+    let stopped = apic.read(INITIAL) == 0;
+    let arm = reference_start.wrapping_sub(arm_start);
+    let elapsed = reference_end.wrapping_sub(reference_start);
+    let limit = tsc_rate / 1000; // At most 1 ms setup skew; no early IRQ credit.
+    serial::write("LAPIC IRQ WINDOW: ARM="); serial::number(arm);
+    serial::write(" LIMIT="); serial::number(limit);
+    serial::write(" ELAPSED="); serial::number(elapsed);
+    serial::write(" EARLY="); serial::number(early);
+    serial::write(" PIT="); serial::number(u64::from(ok));
+    serial::write(" CURRENT="); serial::number(current as u64);
+    serial::write(" PENDING="); serial::number(u64::from(pending));
+    serial::write(" STOPPED="); serial::number(u64::from(stopped)); serial::line("");
     serial::write("LAPIC TIMER IRQ COUNT: "); serial::number(hits); serial::line("");
-    if !ok || !(4..=7).contains(&hits) || apic.read(INITIAL) != 0 { return false; }
+    if !ok || !(4..=7).contains(&hits) || !stopped || early != 0
+        || arm == 0 || arm > limit || elapsed == 0 || current > reload { return false; }
     serial::line("LAPIC_TIMER_IRQ_SELF_TEST_OK");
     CAL_RELOAD = reload;
     CAL_TSC_RATE = tsc_rate;

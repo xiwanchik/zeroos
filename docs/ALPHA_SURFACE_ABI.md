@@ -70,3 +70,7 @@ FULL adds a clean mixed-client cold pair, two separately seeded cross-recovery c
 ### HOME task capacity correction
 
 The first real HOME write boot on `3fae961` saved the Notepad document but could not admit Files because the four-task table was full. The candidate reserves a fifth dedicated 32KiB BSP entry stack and task slot for the empty HOME session controller only, restores the ordinary four-task limit after exact reclaim, and never evicts a RGB client to launch the second native app. The existing diagnostic isolation gate now also executes five live ELF tasks, refuses a sixth, verifies private memory and distinct stacks/roles, and reclaims all five. Actual HOME write/read/recovery remains pending exact FULL; this is not general scheduler capacity expansion.
+
+### HOME coexistence evidence and remaining boot gate
+
+The five-task correction at `ff5ef22` / CI 48729872879 passed the real shared Home write/read pair and document-journal recovery via Files. The next seeded Files recovery boot halted at the LAPIC IRQ gate before HOME ran; corruption rejection was not reached. The corrective candidate synchronizes timer/reference arming and records actual window telemetry without lowering the four-to-seven IRQ requirement. Exact FULL and broader Home capacity remain open.
