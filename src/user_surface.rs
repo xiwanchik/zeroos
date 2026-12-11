@@ -214,6 +214,38 @@ impl TaskTable {
             || !matches!(C::parse(b"r user-b user-c"),Ok(C::Rename("user-b","user-c"))) || !matches!(C::parse(b"d user-a"),Ok(C::Delete("user-a")))
             || !matches!(C::parse(b"o user-c"),Ok(C::Open("user-c"))) || !matches!(C::parse(b"l 0"),Ok(C::List(0))){return false;}
         for bad in [b"d hello.bin".as_slice(),b"d user-a/../hello.bin",b"p user-a user-a",b"r user-a desktop.txt",b"l 100",b"o USER-A",b"d user-",b"c user-a\x00"]{if C::parse(bad).is_ok(){return false;}}
+        // HOME requires three RGB clients plus independent Notepad and Files.
+        // Execute all five before any storage I/O; the two file clients block
+        // on their first request. The fifth task must enter via its own TSS
+        // stack, not share another task's stack or silently evict a client.
+        if self.home_capacity || !self.set_home_capacity(true){return false;}
+        let first=self.next_pid;
+        for i in 0..3{if self.spawn_alpha_client(frames,i)!=Some(first+i as u64){return false;}}
+        if self.spawn_alpha_document(frames,false,true)!=Some(first+3) || self.spawn_alpha_file_data(frames,false,true)!=Some(first+4)
+            || frames.remaining()!=before-30 || self.list().count()!=5 || self.set_home_capacity(false)
+            || self.spawn_runtime_elf(frames,&A).is_some() || self.next_pid!=first+5{return false;}
+        for (i,a) in self.slots.iter().enumerate(){
+            let Some(a)=a else{return false;};
+            if a.owner.is_some() || a.ap_runtime || a.process.uid!=abi::UID_GUEST{return false;}
+            for (j,b) in self.slots.iter().enumerate().skip(i+1){
+                let Some(b)=b else{return false;};
+                if a.process.space.root==b.process.space.root || a.process.space.pages.iter().chain(a.process.space.extra.iter()).filter(|&&p|p!=0).any(|p|b.process.space.pages.contains(p)||b.process.space.extra.contains(p))
+                    || cpu::task_entry_stack_top(j).abs_diff(cpu::task_entry_stack_top(i))<32*1024{return false;}
+            }
+        }
+        for _ in 0..128{
+            if self.slots[..3].iter().flatten().all(|t|matches!(t.blocked,Some(Block::Gui(_)))) && self.slots[3..].iter().flatten().all(|t|matches!(t.blocked,Some(Block::FileRead(_)))){break;}
+            if self.dispatch().is_none(){return false;}
+        }
+        if !self.slots[..3].iter().flatten().all(|t|matches!(t.blocked,Some(Block::Gui(_))))
+            || !self.slots[3..].iter().flatten().all(|t|matches!(t.blocked,Some(Block::FileRead(_))))
+            || !self.gui_surface(first+3).is_some_and(|s|s.document()&&s.home()&&!s.namespace())
+            || !self.gui_surface(first+4).is_some_and(|s|s.namespace()&&s.home()&&!s.document())
+            || !cpu::default_entry_stack_selected(){return false;}
+        for pid in first..first+5{if !self.cancel(pid){return false;}}
+        if self.reap(frames)!=5 || frames.remaining()!=before || frames.audit_allocated()!=Some(allocated)
+            || !self.set_home_capacity(false) || self.home_capacity || self.list().next().is_some(){return false;}
+        serial::line("ZEROOS_P6_HOME_FIVE_TASKS_OK");
         serial::line("ZEROOS_P6_ALPHA_SURFACE_ISOLATION_OK");true
     }
 }

@@ -15,7 +15,8 @@ struct Stack<const N: usize>([u8; N]);
 // Loader-owned image data, never included in the conventional-frame pool.
 static mut BOOT_STACK: Stack<BOOT_STACK_BYTES> = Stack([0; BOOT_STACK_BYTES]);
 static mut RING0_STACK: Stack<STACK_BYTES> = Stack([0; STACK_BYTES]);
-pub const TASK_ENTRY_STACK_COUNT: usize = 4;
+// Four general slots plus one explicitly admitted HOME session slot.
+pub const TASK_ENTRY_STACK_COUNT: usize = 5;
 // BSP-only fixed slot pool in loader-owned supervisor image memory.
 static mut TASK_ENTRY_STACKS: [Stack<STACK_BYTES>; TASK_ENTRY_STACK_COUNT] =
     [const { Stack([0; STACK_BYTES]) }; TASK_ENTRY_STACK_COUNT];

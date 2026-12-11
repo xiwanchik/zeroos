@@ -93,6 +93,9 @@ jobs:
           set -euo pipefail
           mkdir -p evidence
           python3 tests/check_test_modes.py | tee evidence/test-modes.txt
+          python3 tests/check_task_table.py | tee evidence/task-table-model.txt
+          python3 tests/check_runtime_resume.py | tee evidence/task-resume-model.txt
+          python3 tests/check_task_lifecycle.py | tee evidence/task-lifecycle-model.txt
           python3 tests/check_ext2_user_mutation.py | tee evidence/user-mutation-model.txt
           python3 tests/check_ext2_persistence.py | tee evidence/persistence-model.txt
           python3 tests/check_ext2_lifecycle.py | tee evidence/lifecycle-model.txt
@@ -459,6 +462,9 @@ jobs:
             }
           }
           if (-not (Test-Path -LiteralPath 'full-offline/desktop-home-model.txt' -PathType Leaf) -or (Get-Item -LiteralPath 'full-offline/desktop-home-model.txt').Length -eq 0){throw 'Independent Home evidence missing'}
+          foreach ($receipt in @('task-table-model.txt','task-resume-model.txt','task-lifecycle-model.txt')) {
+            if (-not (Test-Path -LiteralPath "full-offline/$receipt" -PathType Leaf) -or (Get-Item -LiteralPath "full-offline/$receipt").Length -eq 0){throw "Independent task capacity evidence missing: $receipt"}
+          }
           New-Item -ItemType Directory -Force logs | Out-Null
           Copy-Item -LiteralPath full-offline -Destination logs/offline -Recurse -Force
           Copy-Item -Path "$first/desktop-document-*" -Destination logs

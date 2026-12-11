@@ -18,7 +18,7 @@ assert 'context: Option<ResumeContext>' in u and 'cpu::reset_task_entry_stack(in
 assert u.index('cpu::select_task_entry_stack(index)') < u.index('t.process.execute_inner(Some(c))') < u.index('cpu::restore_entry_stack();')
 assert 'read_volatile(addr_of!(CONTEXT_ENTRY_SP)) == expected' in u and 'f[5] == expected_sp' in u
 assert 'lea rax, [rsp + 120]' in u and 'entry_sp = sym CONTEXT_ENTRY_SP' in u
-assert 'TASK_ENTRY_STACK_COUNT: usize = 4' in c and 'STACK_BYTES: usize = 32 * 1024' in c
+assert 'TASK_ENTRY_STACK_COUNT: usize = 5' in c and 'STACK_BYTES: usize = 32 * 1024' in c
 assert 'write_unaligned([task_entry_stack_top(slot), 0, 0])' in c and 'write_unaligned([default_entry_stack_top(), 0, 0])' in c
 assert 'before + owned' in u and 'table.cancel(1002)' in u and 'table.reap(frames) != 0' in u
 assert 'Command::SpawnResume' in t and 'tasks.spawn_resume(frames)' in t

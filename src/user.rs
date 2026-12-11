@@ -642,6 +642,8 @@ pub unsafe fn process_fault_self_test(frames: &mut crate::allocator::Frames) -> 
 // Resident BSP process table. Trusted finite, cooperative or timed CPU-bound payloads.
 // A task owns its private address space until explicit reap. PIDs never wrap/reuse.
 const TASK_CAPACITY: usize = cpu::TASK_ENTRY_STACK_COUNT;
+const BASE_TASK_CAPACITY: usize = 4;
+const _: () = assert!(TASK_CAPACITY == BASE_TASK_CAPACITY + 1);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block { Until(u64), WaitPid(u64), IoRead(u64), FileRead(u64), Ipc(u64), Stdio(u64), Gui(u64) }
 
@@ -1165,6 +1167,7 @@ impl PerfLane {
 }
 pub struct TaskTable {
     slots: [Option<Task>; TASK_CAPACITY],
+    home_capacity: bool,
     next_pid: u64,
     last_pid: u64,
     kernel_root: u64,
@@ -1182,7 +1185,7 @@ impl ProcessState {
 }
 impl TaskTable {
     pub fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| None), next_pid: 1000, last_pid: 0,
+        Self { slots: core::array::from_fn(|_| None), home_capacity: false, next_pid: 1000, last_pid: 0,
             kernel_root: unsafe { paging::current_cr3() },
             controller_apic: execution_apic_id(), next_execution: 1, ap_flight:[None;crate::smp::MAX_CPUS], ap_last_pid:[0;crate::smp::MAX_CPUS], ap_overlap_reported:false, perf:[PerfLane::new();crate::smp::MAX_CPUS] }
     }
@@ -1194,6 +1197,17 @@ impl TaskTable {
             || !cpu::default_entry_stack_selected() || read_active_context_slot(execution_apic_id()) != Some(0) {
             serial::line("TASK_TABLE_CONTEXT_FAILED"); crate::halt();
         }
+    }
+    // Only the empty HOME session controller can extend admission; ordinary
+    // tasks and all existing non-HOME profiles retain the four-task limit.
+    pub(crate) fn set_home_capacity(&mut self, enabled:bool)->bool {
+        self.guard();
+        if self.slots.iter().any(Option::is_some) || self.ap_flight.iter().any(Option::is_some){return false;}
+        self.home_capacity=enabled;true
+    }
+    fn free_task_slot(&self)->Option<usize>{
+        let limit=if self.home_capacity{TASK_CAPACITY}else{BASE_TASK_CAPACITY};
+        self.slots[..limit].iter().position(Option::is_none)
     }
     pub fn spawn(&mut self, frames: &mut crate::allocator::Frames) -> Option<u64> {
         self.spawn_inner(frames, false)
@@ -1213,7 +1227,7 @@ impl TaskTable {
     }
     fn spawn_kind(&mut self, frames: &mut crate::allocator::Frames, fault_probe: bool, resumable: bool, timed: bool, block_target: Option<u64>, use_xsave:bool) -> Option<u64> {
         self.guard();
-        let index = self.slots.iter().position(Option::is_none)?;
+        let index = self.free_task_slot()?;
         let pid = self.next_pid;
         let next = pid.checked_add(1)?;
         if use_xsave && (fault_probe || !resumable || !timed || block_target.is_some()
@@ -1255,7 +1269,7 @@ impl TaskTable {
     }
     fn spawn_elf_mode(&mut self, frames: &mut crate::allocator::Frames, raw: &[u8], use_xsave:bool) -> Option<u64> {
         self.guard();
-        let index = self.slots.iter().position(Option::is_none)?;
+        let index = self.free_task_slot()?;
         let pid = self.next_pid;
         let next = pid.checked_add(1)?;
         let (entry, space) = unsafe {
@@ -1813,7 +1827,8 @@ pub fn task_table_self_test(frames: &mut crate::allocator::Frames) -> bool {
         || table.spawn(frames) != Some(1002) || table.spawn(frames) != Some(1003)
         || table.spawn(frames).is_some() || frames.remaining() != before - 24
         || table.reap(frames) != 0 || table.cancel(999) { return false; }
-    for (i, a) in table.slots.iter().enumerate() {
+    if table.slots[BASE_TASK_CAPACITY..].iter().any(Option::is_some){return false;}
+    for (i, a) in table.slots[..BASE_TASK_CAPACITY].iter().enumerate() {
         let Some(a) = a else { return false; };
         if a.process.state != ProcessState::Ready || unsafe { a.process.data() } != 0 { return false; }
         for b in table.slots.iter().skip(i+1).flatten() {

@@ -26,6 +26,7 @@ pub(crate) struct Session{w:usize,h:usize,windows:[Option<Window>;N],order:[usiz
 impl Session {
     pub(crate) fn start(f:Frame,tasks:&mut TaskTable,frames:&mut Frames,data_mode:bool,cut_mode:bool,files_mode:bool,files_cut:bool)->Option<Self>{
         let(w,h)=f.dimensions();if w<640||h<480||tasks.list().next().is_some(){return None;}
+        if data_mode && files_mode && !tasks.set_home_capacity(true){return None;}
         let mut session=Self{w,h,windows:[None;N],order:[0,1,2,3,4],drag:None,baseline:frames.remaining(),ready:false,menu:None,confirm:false,data_mode,cut_mode,files_mode,files_cut};
         for i in 0..3{
             let Some(pid)=tasks.spawn_alpha_client(frames,i) else{session.stop(tasks,frames);return None;};
@@ -181,6 +182,8 @@ impl Session {
     }
     pub(crate) fn stop(&mut self,tasks:&mut TaskTable,frames:&mut Frames){
         for a in self.windows.iter_mut(){if let Some(w)=a.take(){let _=tasks.cancel(w.pid);if tasks.reap_for(frames,Some(w.pid))!=1{crate::halt();}}}
-        if frames.remaining()!=self.baseline||tasks.list().next().is_some(){serial::line("ALPHA_RECLAIM_SELF_TEST_FAILED");crate::halt();}serial::line("ZEROOS_P6_ALPHA_SESSION_CLEAN");
+        if frames.remaining()!=self.baseline||tasks.list().next().is_some(){serial::line("ALPHA_RECLAIM_SELF_TEST_FAILED");crate::halt();}
+        if self.data_mode && self.files_mode && !tasks.set_home_capacity(false){crate::halt();}
+        serial::line("ZEROOS_P6_ALPHA_SESSION_CLEAN");
     }
 }

@@ -65,7 +65,15 @@ def validate(data,mode,phase):
         return rr[0]
     if re.search(r'ZEROOS PANIC|CPU_FATAL|SELF_TEST_FAILED|SMP [^\r\n]*FAILED|DESKTOP LAUNCH REFUSED|ALPHA INPUT QUEUE FULL',data):raise ValueError('guest failure')
     boot=one('BOOT_MODE_NORMAL');ready=one('ZEROOS_KERNEL_READY');home=one('ZEROOS_P6_HOME_MODE');fm=one('ZEROOS_P6_FILES_DATA_MODE');dm=one('ZEROOS_P6_DOCUMENT_MODE')
+    clients=rows(r'ZEROOS_P6_ALPHA_CLIENT SLOT=([0-2]) PID=([1-9][0-9]*)')
+    presents=rows(r'ZEROOS_P6_ALPHA_PRESENT SLOT=([0-2]) REV=1 RGB=([0-9]+)')
+    three=one('ZEROOS_P6_ALPHA_THREE_VISIBLE')
+    rgb_pids={m[2] for m in clients}
+    if [m[1] for m in clients]!=['0','1','2'] or len(rgb_pids)!=3 or any(not ready.start()<m.start()<home.start() for m in clients):raise ValueError('RGB client inventory')
+    if sorted((int(m[1]),int(m[2])) for m in presents)!=[(0,6665626),(1,9214920),(2,14268300)] or any(not home.start()<m.start()<three.start() for m in presents):raise ValueError('RGB framebuffer inventory')
+    if rows(r'ZEROOS_P6_ALPHA_CLIENT_END SLOT=.*'):raise ValueError('RGB client removed before session cleanup')
     fl=one(r'ZEROOS_P6_FILES_LAUNCH PID=([1-9][0-9]*)');fp=fl[1];fv=rows(r'ZEROOS_P6_FILES_VISIBLE PID=([1-9][0-9]*) REV=([0-9]+) DIGEST=([0-9]+)');exp,fr=f.states('read',cmds)
+    if fp in rgb_pids or not three.start()<fl.start():raise ValueError('Files identity/launcher order')
     if [(m[1],int(m[2]),int(m[3])) for m in fv]!=[(fp,i+1,x) for i,x in enumerate(exp)]:raise ValueError('files screen')
     ft=rows(r'ZEROOS_P6_FILES_DATA_RET PID=([1-9][0-9]*) TOKEN=([1-9][0-9]*) RESULT=([0-9]+)')
     if [(m[1],int(m[3])) for m in ft]!=[(fp,x%(1<<64)) for x in [-22]+[v for _,v,_ in cmds]]:raise ValueError('files ABI')
@@ -79,7 +87,7 @@ def validate(data,mode,phase):
     if len(nl)!=int(bool(notes)):raise ValueError('note inventory')
     if notes:
         np=nl[0][1]
-        if np==fp or (nl[0].start()<fl.start())!=note_first:raise ValueError('app identities/order')
+        if np==fp or np in rgb_pids or not three.start()<nl[0].start() or (nl[0].start()<fl.start())!=note_first:raise ValueError('app identities/order')
         if [(m[1],int(m[2]),int(m[3])) for m in nv]!=[(np,i+1,d.dig(*state)) for i,state in enumerate(notes)]:raise ValueError('note screen')
         results=[-22,-14,-22,-38,-22,162]+([162,162] if phase=='write' else [])
         if [(m[1],int(m[3])) for m in nt]!=[(np,x%(1<<64)) for x in results] or not all(int(a[2])<int(b[2]) for a,b in zip(nt,nt[1:])):raise ValueError('note ABI/tokens')
@@ -141,7 +149,7 @@ def trace_self_test():
     pins=json.loads(PIN.read_text());rejected=0;good=0
     for mode,phases in [('home',('write','read')),('home-doc',('read',)),('home-files',('read',)),('home-reject',('read',))]:
         for phase in phases:
-            cmds,notes,note_first=expected(mode,phase);seq=['BOOT_MODE_NORMAL','ZEROOS_KERNEL_READY','ZEROOS_P6_DOCUMENT_MODE','ZEROOS_P6_FILES_DATA_MODE','ZEROOS_P6_HOME_MODE'];token=0;attached=False
+            cmds,notes,note_first=expected(mode,phase);seq=['BOOT_MODE_NORMAL','ZEROOS_KERNEL_READY',*[f'ZEROOS_P6_ALPHA_CLIENT SLOT={i} PID={30+i}' for i in range(3)],'ZEROOS_P6_DOCUMENT_MODE','ZEROOS_P6_FILES_DATA_MODE','ZEROOS_P6_HOME_MODE',*[f'ZEROOS_P6_ALPHA_PRESENT SLOT={i} REV=1 RGB={rgb}' for i,rgb in enumerate((6665626,9214920,14268300))],'ZEROOS_P6_ALPHA_THREE_VISIBLE'];token=0;attached=False
             def ret(prefix,pid,value):
                 nonlocal token
                 token+=1;seq.append(f'{prefix} PID={pid} TOKEN={token} RESULT={value%(1<<64)}')
@@ -187,6 +195,7 @@ def trace_self_test():
                 seq.extend(['ZEROOS_P3_USER_FILE_REAP PID=42 HANDLES=0','ZEROOS_P6_DESKTOP_NOTE_END PID=42 STATE=CANCELLED'])
             seq.extend(['ZEROOS_P6_ALPHA_SESSION_CLEAN','ZEROOS_P6_ALPHA_RETURN','ZEROOS_P6_ALPHA_PROMPT_READY']);data='\n'.join(seq)+'\n';validate(data,mode,phase);good+=1
             bad=[data.replace('ZEROOS_P6_HOME_MODE','MISSING_MODE'),data.replace('ZEROOS_P3_WORKSPACE_DMA: 1','ZEROOS_P3_WORKSPACE_DMA: 0',1),data.replace('ZEROOS_P3_WORKSPACE_STOP_OK','MISSING_STOP',1),data.replace('HANDLES=0','HANDLES=1',1),data.replace('STATE=EXITED','STATE=FAULTED',1),data.replace('RESULT='+str(2**64-22),'RESULT=0',1),data.replace('DIGEST='+str(visible[0]),'DIGEST=0',1),data+'ZEROOS_P6_HOME_RECOVER FILES BEFORE=7 AFTER=0\n']
+            bad.extend([data.replace('SLOT=2 PID=32','SLOT=2 PID=31',1),data.replace('ZEROOS_P6_ALPHA_THREE_VISIBLE','MISSING_THREE',1),data.replace('RGB=9214920','RGB=0',1),data+'ZEROOS_P6_ALPHA_CLIENT_END SLOT=1 STATE=CANCELLED\n',data.replace('ZEROOS_P6_FILES_LAUNCH PID=43','ZEROOS_P6_FILES_LAUNCH PID=30',1)])
             if mode=='home-reject':bad.append(data.replace('WRITES=0 FLUSHES=0','WRITES=1 FLUSHES=0'))
             else:bad.append(data.replace('ZEROOS_P6_HOME_ATTACHED','MISSING_ATTACH',1))
             for sample in bad:

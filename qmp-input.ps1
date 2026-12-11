@@ -140,6 +140,9 @@ function Invoke-ZeroInputTest([int]$Port, [string]$Log, [switch]$BenchmarkOnly, 
                     } catch { $waitCache.Data = ''; $waitCache.Length = -1; $waitCache.Stamp = -1 }
                     $data = $waitCache.Data
                     if ($StartAt -gt 0) { $data=if ($data.Length -ge $StartAt) {$data.Substring($StartAt)} else {''} }
+                    if ($DesktopPersistence -and $data -and [regex]::IsMatch($data,'(?m)^DESKTOP LAUNCH REFUSED\r?$')) {
+                        throw ('Desktop launch refused before expected marker: ' + $Marker)
+                    }
                     if ($data -and $data.Contains($Marker)) {
                         if ($Occurrences -eq 1 -or [regex]::Matches($data, '(?m)^' + [regex]::Escape($Marker) + '\r?$').Count -ge $Occurrences) { return }
                     }
